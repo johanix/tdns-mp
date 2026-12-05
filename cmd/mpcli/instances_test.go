@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	mpcli "github.com/johanix/tdns-mp/v2/cli"
+	cli "github.com/johanix/tdns/v2/cli"
 )
 
 // deliberatelyAbsent are the canonical-tree subtrees an instance does not
@@ -106,67 +107,50 @@ func TestInstanceTreeMatchesCanonicalTree(t *testing.T) {
 }
 
 // TestInstanceWiringFromConfig: a config with one role: entry per kind
-// yields one instance word per kind; a name that collides with a built-in
-// role, with an existing command, or with an earlier entry is refused with
-// a message that says which; the name show-cmds, which is attached only
-// after wiring, is refused as reserved; an entry without a name is skipped.
+// yields one instance word per kind, through tdns's instance wiring; a name
+// that collides with a built-in role, with an existing command, or with an
+// earlier entry is refused with a message that says which; the name
+// show-cmds, which is attached only after wiring, is refused as reserved; an
+// entry without a name is skipped. A role tdns-mpcli has no tree for (imr,
+// which tdns has one for) is refused, and an entry with an old name is
+// refused with the edit that renames it.
 func TestInstanceWiringFromConfig(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "tdns-mpcli.yaml")
 	body := `apiservers:
-   - name: tdns-mpagent
-     baseurl: https://127.0.0.1:7054/api/v1
-     apikey: x
-     authmethod: X-API-Key
+   - name: agent
+     config-file: /etc/tdns/tdns-mpagent.yaml
+   - name: tdns-mpsigner
+     config-file: /etc/tdns/tdns-mpsigner.yaml
    - name: p2-agent
      role: agent
-     baseurl: https://127.0.0.1:7254/api/v1
-     apikey: x
-     authmethod: X-API-Key
+     config-file: /etc/tdns/p2/tdns-mpagent.yaml
    - name: p2-combiner
      role: combiner
-     baseurl: https://127.0.0.1:7255/api/v1
-     apikey: x
-     authmethod: X-API-Key
+     config-file: /etc/tdns/p2/tdns-mpcombiner.yaml
    - name: p2-signer
      role: signer
-     baseurl: https://127.0.0.1:7253/api/v1
-     apikey: x
-     authmethod: X-API-Key
+     config-file: /etc/tdns/p2/tdns-mpsigner.yaml
    - name: aud
      role: auditor
-     baseurl: https://127.0.0.1:7456/api/v1
-     apikey: x
-     authmethod: X-API-Key
+     config-file: /etc/tdns/p2/tdns-mpauditor.yaml
    - name: agent
      role: combiner
-     baseurl: https://127.0.0.1:1/api/v1
-     apikey: x
-     authmethod: X-API-Key
+     config-file: /etc/tdns/x.yaml
    - name: version
      role: agent
-     baseurl: https://127.0.0.1:1/api/v1
-     apikey: x
-     authmethod: X-API-Key
+     config-file: /etc/tdns/x.yaml
    - name: p2-agent
      role: agent
-     baseurl: https://127.0.0.1:1/api/v1
-     apikey: x
-     authmethod: X-API-Key
+     config-file: /etc/tdns/x.yaml
    - name: nobody
      role: imr
-     baseurl: https://127.0.0.1:1/api/v1
-     apikey: x
-     authmethod: X-API-Key
+     config-file: /etc/tdns/x.yaml
    - name: show-cmds
      role: agent
-     baseurl: https://127.0.0.1:1/api/v1
-     apikey: x
-     authmethod: X-API-Key
+     config-file: /etc/tdns/x.yaml
    - role: agent
-     baseurl: https://127.0.0.1:1/api/v1
-     apikey: x
-     authmethod: X-API-Key
+     config-file: /etc/tdns/x.yaml
 `
 	if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
@@ -174,14 +158,11 @@ func TestInstanceWiringFromConfig(t *testing.T) {
 
 	root := &cobra.Command{Use: "tdns-mpcli"}
 	root.AddCommand(&cobra.Command{Use: "agent"}, &cobra.Command{Use: "version"})
-	root.InitDefaultHelpCmd()
-	root.InitDefaultCompletionCmd()
 
-	entries := mpcli.EarlyApiServers(cfg)
-	if len(entries) != 11 {
-		t.Fatalf("EarlyApiServers: got %d entries, want 11", len(entries))
+	if entries := cli.EarlyApiServers(cfg); len(entries) != 12 {
+		t.Fatalf("EarlyApiServers: got %d entries, want 12", len(entries))
 	}
-	warnings := mpcli.WireInstanceTrees(root, entries)
+	warnings := mpcli.WireInstances(root, cfg)
 
 	for _, want := range []string{"p2-agent", "p2-combiner", "p2-signer", "aud"} {
 		c := findChild(root, want)
@@ -192,12 +173,21 @@ func TestInstanceWiringFromConfig(t *testing.T) {
 		if got := mpcli.RoleForCmd(c); got != want {
 			t.Errorf("instance %q targets %q", want, got)
 		}
+		if got := cli.GetClientKeyFromParent(want); got != want {
+			t.Errorf("instance %q: client key %q", want, got)
+		}
+	}
+	if c := findChild(root, "p2-signer"); c != nil {
+		if _, _, err := c.Find([]string{"zone", "mplist"}); err != nil {
+			t.Errorf("p2-signer is not tdns-mp's signer tree: %v", err)
+		}
 	}
 	wantWarnings := []string{
+		"apiservers entry \"tdns-mpsigner\" is the old name of the\nsigner entry",
 		`apiservers entry "agent": name collides with a built-in role`,
 		`apiservers entry "version": name collides with the existing "version" command`,
 		`apiservers entry "p2-agent": name collides with an earlier apiservers entry with the same name`,
-		`apiservers entry "nobody": role "imr" has no command tree`,
+		`apiservers entry "nobody": role "imr" has no command tree (known: agent, auditor, combiner, signer)`,
 		`apiservers entry "show-cmds": name is reserved`,
 		`apiservers entry with role but no name`,
 	}
@@ -215,6 +205,34 @@ func TestInstanceWiringFromConfig(t *testing.T) {
 	if len(warnings) != len(wantWarnings) {
 		t.Errorf("got %d warnings, want %d:\n  %s", len(warnings), len(wantWarnings), strings.Join(warnings, "\n  "))
 	}
+	// The old name's fix is an edit of this CLI config, not a tdns-ncli
+	// command (tdns-ncli does not edit tdns-mpcli's entries).
+	for _, got := range warnings {
+		if strings.Contains(got, "tdns-mpsigner") && (!strings.Contains(got, cfg) || !strings.Contains(got, "(name: signer)") || strings.Contains(got, "tdns-ncli")) {
+			t.Errorf("old-name warning does not say to edit %s:\n%s", cfg, got)
+		}
+	}
+}
+
+// An entry under its old name is not used: the command that needs it is
+// refused with the reason, whatever else the config has.
+func TestOldEntryNameIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "tdns-mpcli.yaml")
+	entries := []cli.ApiDetails{
+		{Name: "tdns-mpcombiner", ConfigFile: "/etc/tdns/tdns-mpcombiner.yaml"},
+		{Name: "auditor", ConfigFile: "/etc/tdns/tdns-mpauditor.yaml"},
+	}
+	if err := cli.InitApiClients(&cli.CliConf{ApiServers: entries, File: cfg}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := cli.GetApiClient("combiner", false)
+	if err == nil || !strings.Contains(err.Error(), `names it "tdns-mpcombiner", the old`) || !strings.Contains(err.Error(), cfg) {
+		t.Errorf("combiner under its old name: err = %v, want a refusal naming it and %s", err, cfg)
+	}
+	if got := cli.GetApiDetailsByClientKey("auditor"); got == nil {
+		t.Error("the auditor entry, under its new name, is not used")
+	}
 }
 
 func findChild(root *cobra.Command, name string) *cobra.Command {
@@ -227,8 +245,11 @@ func findChild(root *cobra.Command, name string) *cobra.Command {
 }
 
 // TestConfigPathPrecedence: --config beats $TDNS_MPCLI_CONFIG beats the
-// default.
+// default, and tdns's library is told the default, so the file it names in
+// a refusal is tdns-mpcli's.
 func TestConfigPathPrecedence(t *testing.T) {
+	saved := cli.DefaultCliConfigFile
+	t.Cleanup(func() { cli.DefaultCliConfigFile = saved })
 	t.Setenv(mpcli.ConfigEnvVar, "/from/env.yaml")
 	if got := mpcli.ConfigPathFromArgs([]string{"agent", "ping"}); got != "/from/env.yaml" {
 		t.Errorf("env: got %q", got)
@@ -242,5 +263,8 @@ func TestConfigPathPrecedence(t *testing.T) {
 	t.Setenv(mpcli.ConfigEnvVar, "")
 	if got := mpcli.ConfigPathFromArgs(nil); got != mpcli.DefaultConfigFile {
 		t.Errorf("default: got %q", got)
+	}
+	if cli.DefaultCliConfigFile != mpcli.DefaultConfigFile {
+		t.Errorf("tdns's default CLI config is %q, want %s", cli.DefaultCliConfigFile, mpcli.DefaultConfigFile)
 	}
 }

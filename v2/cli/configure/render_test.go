@@ -11,7 +11,6 @@ import (
 	"io"
 	"math/big"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -43,12 +42,22 @@ import (
 var mpOwnedKeys = map[string]bool{"multi-provider": true, "audit": true}
 
 // mpcliRoleNames are the apiservers names tdns-mpcli looks the built-in
-// command words up by (v2/cli/roles.go), and the config file each names.
+// command words up by (v2/cli/roles.go: an entry is named after its
+// command word), and the config file each names.
 var mpcliRoleNames = map[string]string{
-	"tdns-mpagent":    "tdns-mpagent.yaml",
-	"tdns-mpsigner":   "tdns-mpsigner.yaml",
-	"tdns-mpcombiner": "tdns-mpcombiner.yaml",
-	"tdns-mpauditor":  "tdns-mpauditor.yaml",
+	"agent":    "tdns-mpagent.yaml",
+	"signer":   "tdns-mpsigner.yaml",
+	"combiner": "tdns-mpcombiner.yaml",
+	"auditor":  "tdns-mpauditor.yaml",
+}
+
+// mpcliDaemonRoles are the daemon types of those entries, as
+// tdnscli.ReadDaemonApi is told them.
+var mpcliDaemonRoles = map[string]string{
+	"agent":    "mpagent",
+	"signer":   "mpsigner",
+	"combiner": "mpcombiner",
+	"auditor":  "mpauditor",
 }
 
 func testLayout(root string) fsLayout {
@@ -71,15 +80,14 @@ func testValues(root, internalIP, publicIP string, withAuditor bool) Coordinated
 		},
 		Agent: AgentValues{
 			Identity:         "agent.alpha.example.",
-			ApiKey:           "key-a",
 			LocalNameservers: []string{"ns1.alpha.example."},
 			LocalNotify:      []string{net.JoinHostPort(publicIP, "53")},
 		},
-		Signer:   SignerValues{Identity: "signer.alpha.example.", ApiKey: "key-s"},
-		Combiner: CombinerValues{Identity: "combiner.alpha.example.", ApiKey: "key-c"},
+		Signer:   SignerValues{Identity: "signer.alpha.example."},
+		Combiner: CombinerValues{Identity: "combiner.alpha.example."},
 	}
 	if withAuditor {
-		cv.Auditor = AuditorValues{Identity: "auditor.alpha.example.", ApiKey: "key-au"}
+		cv.Auditor = AuditorValues{Identity: "auditor.alpha.example."}
 	}
 	return cv
 }
@@ -244,6 +252,13 @@ func decodeMpcli(t *testing.T, name string, body []byte) mpcliFile {
 		if _, known := mpcliRoleNames[e.Name]; !known && e.Role == "" {
 			t.Errorf("%s: apiserver %q is neither a name tdns-mpcli looks up nor an instance with role:", name, e.Name)
 		}
+		// The socket model: the daemon is reached over the local admin
+		// socket its config names. A TCP entry would need pins and a
+		// client certificate, and the tdns-mp commands are served to the
+		// socket only.
+		if e.ConfigFile == "" || e.BaseURL != "" || len(e.Pins) != 0 {
+			t.Errorf("%s: apiserver %q: config-file %q, baseurl %q, pins %v; want a config-file: and no TCP address", name, e.Name, e.ConfigFile, e.BaseURL, e.Pins)
+		}
 	}
 	return f
 }
@@ -366,24 +381,22 @@ func checkMpcli(t *testing.T, l fsLayout, out map[string]string, cv CoordinatedV
 			t.Errorf("mpcli %s: config-file %q was not generated", e.Name, e.ConfigFile)
 			continue
 		}
-		u, err := url.Parse(e.BaseURL)
+		// tdns-mpcli finds the daemon's local admin socket in its config,
+		// as tdns does: the config must serve one.
+		info, err := tdnscli.ReadDaemonApi(e.ConfigFile, mpcliDaemonRoles[e.Name])
 		if err != nil {
-			t.Fatalf("mpcli %s: baseurl %q: %v", e.Name, e.BaseURL, err)
+			t.Errorf("mpcli %s: daemon config %s: %v", e.Name, e.ConfigFile, err)
+			continue
 		}
-		var d struct {
-			APIServer struct {
-				Addresses []string `yaml:"addresses"`
-			} `yaml:"apiserver"`
+		if info.Socket == "" || info.SocketError != "" {
+			t.Errorf("mpcli %s: daemon config %s serves no local admin socket (%s)", e.Name, e.ConfigFile, info.SocketError)
 		}
-		if err := yaml.Unmarshal([]byte(daemon), &d); err != nil {
-			t.Fatal(err)
-		}
-		if len(d.APIServer.Addresses) == 0 || d.APIServer.Addresses[0] != u.Host {
-			t.Errorf("mpcli %s dials %s; the daemon's apiserver binds %v", e.Name, u.Host, d.APIServer.Addresses)
+		if strings.Contains(daemon, "apikey") {
+			t.Errorf("mpcli %s: daemon config %s still has an API key", e.Name, e.ConfigFile)
 		}
 	}
-	if seen["tdns-mpauditor"] != (cv.Auditor.Identity != "") {
-		t.Errorf("mpcli tdns-mpauditor entry present=%v, auditor configured=%v", seen["tdns-mpauditor"], cv.Auditor.Identity != "")
+	if seen["auditor"] != (cv.Auditor.Identity != "") {
+		t.Errorf("mpcli auditor entry present=%v, auditor configured=%v", seen["auditor"], cv.Auditor.Identity != "")
 	}
 }
 

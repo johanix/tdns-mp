@@ -63,11 +63,11 @@ func (conf *Config) StartMPAgent(ctx context.Context, apirouter *mux.Router) err
 	// initialization fails, crash early rather than get nil panics later.
 	imrActive := conf.Config.Imr.Active == nil || *conf.Config.Imr.Active
 	if imrActive {
-		if err := conf.Config.InitImrEngine(ctx, true); err != nil {
+		if err := conf.Config.InitImrEngine(ctx); err != nil {
 			log.Fatalf("IMR initialization failed: %v", err)
 		}
 		tdns.StartEngine(&tdns.Globals.App, "ImrEngine", func() error {
-			return conf.Config.ImrEngine(ctx, true)
+			return conf.Config.ImrEngine(ctx)
 		})
 		conf.warnWhileDnssecNotEnforced(ctx, lgAgent)
 	} else {
