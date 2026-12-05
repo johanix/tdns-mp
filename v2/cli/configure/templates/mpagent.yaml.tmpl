@@ -111,11 +111,12 @@ listeners:
    # listeners.certfile/keyfile.
    transports:     [ do53 ]
 
-# Management API (used by tdns-mpcli for control/inspection).
+# Management API. tdns-mpcli, run as root on this host, uses the local
+# admin socket named after this file (no key, no certificate). The TCP
+# address is TLS 1.3 with client certificates, and turns every client
+# away until this file's access file lists it.
 apiserver:
    addresses:      [ '{{.AgentApiListen}}' ]
-   # Pre-shared key for X-API-Key auth; matches mpcli's config.
-   apikey:         {{.Agent.ApiKey}}
    certfile:       {{.Paths.AgentCert}}
    keyfile:        {{.Paths.AgentKey}}
 

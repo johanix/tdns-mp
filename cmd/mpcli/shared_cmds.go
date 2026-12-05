@@ -3,16 +3,17 @@
  *
  * Command registration for tdns-mpcli.
  * All role-specific commands are behind a prefix:
- *   signer   → mpsigner API
- *   combiner → mpcombiner API
- *   agent    → agent API
- *   auditor  → mpauditor API
+ *   signer   → tdns-mpsigner API
+ *   combiner → tdns-mpcombiner API
+ *   agent    → tdns-mpagent API
+ *   auditor  → tdns-mpauditor API
  *
- * Each prefix is one tree built by a factory in tdns-mp/v2/cli/trees.go.
- * The same factories build the per-instance trees that wireInstances()
- * (root.go) adds for apiservers entries carrying a role:, so
- * `tdns-mpcli agent ...` and `tdns-mpcli p2-agent ...` offer the same
- * commands by construction.
+ * Each prefix is one tree built by a factory in tdns-mp/v2/cli/trees.go,
+ * and reaches the apiservers entry named after it (signer, combiner,
+ * agent, auditor). The same factories build the per-instance trees that
+ * wireInstances() (root.go) adds, through tdns's instance wiring, for
+ * apiservers entries carrying a role:, so `tdns-mpcli agent ...` and
+ * `tdns-mpcli p2-agent ...` offer the same commands by construction.
  */
 package main
 
@@ -38,4 +39,10 @@ func init() {
 	rootCmd.AddCommand(mpcli.NewCombinerTree("combiner", "combiner"))
 	rootCmd.AddCommand(mpcli.NewAgentTree("agent", "agent"))
 	rootCmd.AddCommand(mpcli.NewAuditorTree("auditor", "auditor"))
+
+	// The factories guard their own daemon subtrees; tdns's AuthCmd under
+	// signer is not built by one. Its daemon start, stop and restart would
+	// otherwise fall back to the host's /etc/tdns/tdns-auth.yaml when this
+	// CLI config has no auth entry.
+	mpcli.GuardDaemonLifecycle(rootCmd)
 }
