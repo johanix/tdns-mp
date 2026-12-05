@@ -8,7 +8,9 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -216,7 +218,12 @@ func TestInstanceWiringFromConfig(t *testing.T) {
 
 // An entry under its old name is not used: the command that needs it is
 // refused with the reason, whatever else the config has.
+//
+// It builds tdns's CLI client table, so it runs in a child process.
 func TestOldEntryNameIsRefused(t *testing.T) {
+	if !inChildProcess(t) {
+		return
+	}
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "tdns-mpcli.yaml")
 	entries := []cli.ApiDetails{
@@ -233,6 +240,34 @@ func TestOldEntryNameIsRefused(t *testing.T) {
 	if got := cli.GetApiDetailsByClientKey("auditor"); got == nil {
 		t.Error("the auditor entry, under its new name, is not used")
 	}
+}
+
+// childTestEnv names, in a child process inChildProcess starts, the test it
+// is to run.
+const childTestEnv = "TDNSMP_CHILD_TEST"
+
+// inChildProcess runs the calling test again, alone, in a child process, and
+// fails it when the child fails. It returns true in the child, where the
+// caller runs the test's body, and false in the parent, which returns. For a
+// test that builds tdns's CLI client table (InitApiClients): tdns keeps it in
+// package variables with no way to reset them, so what one test leaves there
+// is used by the later tests of the package. As in v2/cli.
+func inChildProcess(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(childTestEnv) == t.Name() {
+		return true
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.count=1", "-test.v")
+	cmd.Env = append(os.Environ(), childTestEnv+"="+t.Name())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("in a child process: %v\n%s", err, out)
+	}
+	// A pattern that matched nothing would pass too.
+	if !strings.Contains(string(out), "--- PASS: "+t.Name()) {
+		t.Fatalf("the child process did not run %s:\n%s", t.Name(), out)
+	}
+	return false
 }
 
 func findChild(root *cobra.Command, name string) *cobra.Command {

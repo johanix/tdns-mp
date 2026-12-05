@@ -5,7 +5,9 @@ package cli
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -14,6 +16,37 @@ import (
 
 	tdnscli "github.com/johanix/tdns/v2/cli"
 )
+
+// childTestEnv names, in a child process inChildProcess starts, the test it
+// is to run.
+const childTestEnv = "TDNSMP_CHILD_TEST"
+
+// inChildProcess runs the calling test again, alone, in a child process, and
+// fails it when the child fails. It returns true in the child, where the
+// caller runs the test's body, and false in the parent, which returns.
+//
+// For a test that builds tdns's CLI client table (InitApiClients,
+// WireInstances): tdns keeps it in package variables with no way to reset
+// them, so an entry left there is used by every later test of the package
+// that resolves a client for its role (an entry with config-file: and no
+// baseurl is left to resolve on first use, and its refusal ends the process).
+func inChildProcess(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(childTestEnv) == t.Name() {
+		return true
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.count=1", "-test.v")
+	cmd.Env = append(os.Environ(), childTestEnv+"="+t.Name())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("in a child process: %v\n%s", err, out)
+	}
+	// A pattern that matched nothing would pass too.
+	if !strings.Contains(string(out), "--- PASS: "+t.Name()) {
+		t.Fatalf("the child process did not run %s:\n%s", t.Name(), out)
+	}
+	return false
+}
 
 // lifecycleTree is a tree for role with tdns's daemon subtree only, its
 // start, stop and restart replaced by stand-ins that record that they ran
@@ -39,7 +72,12 @@ func lifecycleTree(role string, ran *[]string) *cobra.Command {
 // stop` with the signer entry under its old name would have stopped the
 // host's tdns-auth (/etc/tdns/tdns-auth.yaml), and an instance with no
 // config-file: has no daemon of its own to fall back to.
+//
+// It builds tdns's CLI client table, so it runs in a child process.
 func TestDaemonLifecycleActsOnlyOnANamedDaemon(t *testing.T) {
+	if !inChildProcess(t) {
+		return
+	}
 	var refused []string
 	savedRefuse, savedCfg := refuseLifecycle, tdnscli.DefaultCliConfigFile
 	refuseLifecycle = func(err error) { refused = append(refused, err.Error()) }
