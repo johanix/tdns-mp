@@ -312,7 +312,6 @@ authengine:
 
 apiserver:
    addresses:   [ '127.0.0.1:7055' ]
-   apikey:      change-this-api-key
    certfile:    /etc/tdns/certs/combiner.crt
    keyfile:     /etc/tdns/certs/combiner.key
 
@@ -374,7 +373,6 @@ authengine:
 
 apiserver:
    addresses:  [ '127.0.0.1:7053' ]
-   apikey:     change-this-api-key
    certfile:   /etc/tdns/certs/signer.crt
    keyfile:    /etc/tdns/certs/signer.key
 
@@ -482,7 +480,6 @@ listeners:
 
 apiserver:
    addresses:  [ '127.0.0.1:7054' ]
-   apikey:     change-this-api-key
    certfile:   /etc/tdns/certs/agent.crt
    keyfile:    /etc/tdns/certs/agent.key
 
@@ -565,24 +562,15 @@ Left unset, the value is tdns's default of one hour.
 
 ```yaml
 apiservers:
-   - name:        tdns-mpagent
-     baseurl:     https://127.0.0.1:7054/api/v1
-     apikey:      change-this-api-key
-     authmethod:  X-API-Key
+   - name:        agent
      config-file: /etc/tdns/tdns-mpagent.yaml
      command:     /usr/local/libexec/tdns-mpagent
 
-   - name:        tdns-mpcombiner
-     baseurl:     https://127.0.0.1:7055/api/v1
-     apikey:      change-this-api-key
-     authmethod:  X-API-Key
+   - name:        combiner
      config-file: /etc/tdns/tdns-mpcombiner.yaml
      command:     /usr/local/libexec/tdns-mpcombiner
 
-   - name:        tdns-mpsigner
-     baseurl:     https://127.0.0.1:7053/api/v1
-     apikey:      change-this-api-key
-     authmethod:  X-API-Key
+   - name:        signer
      config-file: /etc/tdns/tdns-mpsigner.yaml
      command:     /usr/local/libexec/tdns-mpsigner
 
@@ -591,9 +579,11 @@ log:
    level: info
 ```
 
-The entry names are the lookup keys of the built-in
-command words (`tdns-mpcli agent ...` uses
-`tdns-mpagent`). See [tdns-mpcli](app-mpcli.md).
+An entry's name is its command word (`tdns-mpcli agent
+...` uses the entry named `agent`). Run as root on this
+host, tdns-mpcli reaches each daemon over the local admin
+socket its config names, with no API key. See
+[tdns-mpcli](app-mpcli.md).
 
 Check each daemon config before starting it:
 

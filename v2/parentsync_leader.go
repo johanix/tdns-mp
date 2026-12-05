@@ -2474,7 +2474,7 @@ func (lem *LeaderElectionManager) GetParentSyncStatus(zone ZoneName, zd *tdns.Zo
 		status.KeyPublication = make(map[string]bool)
 		for _, ns := range status.ChildNS {
 			ownerName := Sig0KeyOwnerName(string(zone), ns)
-			resp, err := imr.ImrQuery(context.Background(), ownerName, dns.TypeKEY, dns.ClassINET, nil)
+			resp, err := imr.ImrQuery(context.Background(), ownerName, dns.TypeKEY, dns.ClassINET)
 			published := err == nil && resp != nil && resp.RRset != nil && len(resp.RRset.RRs) > 0
 			status.KeyPublication[ownerName] = published
 		}

@@ -377,7 +377,7 @@ func TestAnOldRolloverMarkIsAskedAgain(t *testing.T) {
 	newRig := func(t *testing.T, zone string) *rig {
 		t.Helper()
 		r := &rig{freezeRig: newFreezeRig(t, zone)}
-		r.conf.InternalMp.MPZoneNames = []string{zone}
+		r.conf.InternalMp.mpZones.setForTest(zone)
 		r.mpzd, _ = Zones.Get(zone)
 		return r
 	}

@@ -75,10 +75,18 @@ func serverRoleOf(step InstrStep) (string, bool) {
 
 // serverRoleHolds: at the provider's own agent a server role's step is held
 // only once the transfer confirmation passes. Every other agent's part of
-// it is its parts holding the step's sets.
+// it is its parts holding the step's sets. An agent with no MP config (a
+// reload that dropped it) cannot tell whose role it is, and holds none.
 func serverRoleHolds(conf *Config, zone string, step InstrStep) bool {
 	id, ok := serverRoleOf(step)
-	if mp := conf.MpConfig(); !ok || mp == nil || !core.EqualNames(id, mp.Identity) {
+	if !ok {
+		return true
+	}
+	mp := conf.MpConfig()
+	if mp == nil {
+		return false
+	}
+	if !core.EqualNames(id, mp.Identity) {
 		return true
 	}
 	return conf.InternalMp.transfers.confirmed(conf, zone, step, func(context.Context) (uint32, error) { return copySerial(zone), nil })
@@ -237,14 +245,28 @@ func askUpstreamXfr(conf *Config, zone, upstream string) ([]string, error) {
 	return addrs, nil
 }
 
-// toldStepHeld: id's first-hand stamp tells that it holds step.
+// toldStepHeld: id's first-hand stamp tells that it holds step, of the
+// transition to the active serial this agent knows.
 func (conf *Config) toldStepHeld(zone, id string, step InstrStep) bool {
+	active, _ := conf.InternalMp.Instructions.activeSerial(zone)
+	if active == nil {
+		return false
+	}
 	var t *stampTable
 	if tm := conf.InternalMp.MPTransport; tm != nil {
 		t = tm.stamps
 	}
 	st, ok := t.firstHand(canonicalName(zone))[canonicalName(id)]
-	return ok && st.StepHeld && st.Step != nil && st.Step.Number == step.Number && st.Step.Digest == step.Digest
+	return ok && stampHoldsStep(st.InstrStamp, *active, step)
+}
+
+// stampHoldsStep: st tells that its member holds step of the transition to
+// active, read as stepWaits reads a stamp: at that active serial and digest
+// first, since a stamp of an earlier transition can tell the same step and
+// sets (a server role given again), and then the step and its sets.
+func stampHoldsStep(st InstrStamp, active SerialDigest, step InstrStep) bool {
+	return st.Known && st.Active == active.Serial && st.ActiveDigest == active.Digest &&
+		st.StepHeld && st.Step != nil && st.Step.Number == step.Number && st.Step.Digest == step.Digest
 }
 
 // copySerial is the SOA serial this agent's copy of the zone came in at from
@@ -292,21 +314,20 @@ func noProviderSigns(in *Instructions, id string) bool {
 // servingFromUpstream is the transfer confirmation's look at this provider's
 // nameservers: the SOA serial at min or later, signed by its upstream's keys
 // (servingChainOK); where no provider signs, the serial alone. An upstream or
-// a signer named whose keys have not reached this agent is waited for.
-func (conf *Config) servingFromUpstream(ctx context.Context, zone string, min uint32) (uint32, error) {
-	mp := conf.MpConfig()
+// a signer named whose keys have not reached this agent is waited for. mp is
+// the config the check read, never nil.
+func (conf *Config) servingFromUpstream(ctx context.Context, mp *MultiProviderConf, zone string, min uint32) (uint32, error) {
 	in := instructionsFor(ZoneName(zone))
 	if noProviderSigns(in, mp.Identity) {
 		return servingSerialOK(ctx, zone, mp.Local.Nameservers, min)
 	}
-	return servingChainOK(ctx, zone, mp.Local.Nameservers, conf.signerKeys(zone, upstreamOf(in, mp.Identity)), min, time.Now())
+	return servingChainOK(ctx, zone, mp.Local.Nameservers, conf.signerKeys(zone, mp.Identity, upstreamOf(in, mp.Identity)), min, time.Now())
 }
 
-// signerKeys are the DNSKEYs the providers ids publish, as this agent holds
-// them: its own provider's from its signer, another's as that provider's
-// agent distributed them.
-func (conf *Config) signerKeys(zone string, ids []string) []dns.RR {
-	self := conf.MpConfig().Identity
+// signerKeys are the DNSKEYs the providers ids publish, as this agent (self)
+// holds them: its own provider's from its signer, another's as that
+// provider's agent distributed them.
+func (conf *Config) signerKeys(zone, self string, ids []string) []dns.RR {
 	var keys []dns.RR
 	for _, id := range ids {
 		if core.EqualNames(id, self) {
@@ -430,15 +451,25 @@ func (b *transferBook) held(zone, name string) bool {
 // gives, signed by its upstream's keys where a provider signs. The outcome is
 // logged when it changes.
 func (conf *Config) checkTransfer(zone, name string, floor func(context.Context) (uint32, error)) {
+	b := &conf.InternalMp.transfers
+	mp := conf.MpConfig()
+	if mp == nil {
+		// a reload with no multi-provider block since the check was
+		// started: nothing is checked, and the step's next look starts one
+		b.mu.Lock()
+		if c := b.zones[canonicalName(zone)]; c != nil && c.step == name {
+			c.running = false
+		}
+		b.mu.Unlock()
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), transferCheckTimeout)
 	defer cancel()
-	mp := conf.MpConfig()
 	var served uint32
 	min, err := floor(ctx)
 	if err == nil {
-		served, err = conf.servingFromUpstream(ctx, zone, min)
+		served, err = conf.servingFromUpstream(ctx, mp, zone, min)
 	}
-	b := &conf.InternalMp.transfers
 	b.mu.Lock()
 	c := b.zones[canonicalName(zone)]
 	if c == nil || c.step != name {
@@ -529,10 +560,11 @@ func contributedTypes(in *Instructions, id string) []string {
 // contributes. Every agent asks it for its state (peer-role) in any case.
 func (conf *Config) putBack(zdr *ZoneDataRepo, zone ZoneName) {
 	tm := conf.InternalMp.MPTransport
-	if tm == nil {
+	mp := conf.MpConfig()
+	if tm == nil || mp == nil {
 		return
 	}
-	self := AgentId(conf.MpConfig().Identity)
+	self := AgentId(mp.Identity)
 	ops, toCombiner, types := conf.putBackOps(zdr, zone)
 	if len(ops) == 0 {
 		return
@@ -559,7 +591,11 @@ func (conf *Config) putBack(zdr *ZoneDataRepo, zone ZoneName) {
 // combiner; none when the provider contributes nothing or its answer
 // cannot be complete yet.
 func (conf *Config) putBackOps(zdr *ZoneDataRepo, zone ZoneName) (ops, toCombiner []core.RROperation, types []string) {
-	self := AgentId(conf.MpConfig().Identity)
+	mp := conf.MpConfig()
+	if mp == nil {
+		return nil, nil, nil
+	}
+	self := AgentId(mp.Identity)
 	types = contributedTypes(instructionsFor(zone), string(self))
 	if len(types) == 0 {
 		return nil, nil, nil

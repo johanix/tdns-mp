@@ -90,7 +90,8 @@ inherited: |
 use: reload
 short: Send config reload command to tdns-agent
 flags: |
-      --confirm   apply even if the reload would strand a signed zone by a same-name DNSSEC policy algorithm change
+      --confirm                apply even if the reload would strand a signed zone by a same-name DNSSEC policy algorithm change
+      --daemon-config string   reload the daemon of this config file, over its local admin socket (default: the role's entry's daemon)
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -679,6 +680,29 @@ inherited: |
   -v, --verbose         verbose output
   -z, --zone string     zone name
 
+=== tdns-mpcli agent debug withdraw
+use: withdraw
+short: Withdraw another provider's NS, DNSKEY or CDS records from a zone, as its leader
+long: |
+  Withdraw another provider's records of one type from a zone: an empty
+  replace in the provider's name, sent to this agent's combiner and to every
+  member. Refused unless this agent leads the zone and the active instructions
+  do not list the provider in servers= (NS) or signers= (DNSKEY, CDS).
+  
+    tdns-mpcli agent debug withdraw --zone <zone> --provider <identity> --rrtype NS|DNSKEY|CDS
+flags: |
+      --provider string   the identity of the provider whose records are withdrawn
+      --rrtype string     NS, DNSKEY or CDS
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+      --qname string    qname of rrset to examine
+      --qtype string    qtype of rrset to examine
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
 === tdns-mpcli agent debug zone-txlog
 use: zone-txlog
 short: Show staged-but-unpublished zone changes
@@ -769,7 +793,7 @@ inherited: |
 use: op [operation]
 short: Run an operation toward a peer
 long: |
-  Run an operation toward a peer by identity (e.g. ping to combiner or a peer agent). Use "distrib peers" to list identities. Supported operations: ping (use --dns or --api for combiner ping).
+  Run an operation toward a peer by identity (e.g. ping to combiner or a peer agent). Use "distrib peers" to list identities. Supported operations: ping, over DNS (--dns, the default) or the API (--api), and that transport only.
 flags: |
       --api         For ping: use HTTPS API ping
       --dns         For ping: use CHUNK-based DNS ping (default)
@@ -810,6 +834,18 @@ inherited: |
   -Z, --pzone string    parent zone name
   -v, --verbose         verbose output
   -z, --zone string     zone name
+
+=== tdns-mpcli agent distrib stamps
+use: stamps [--zone Z]
+short: Show each distribution's stamps per recipient: at its latest send, and in its latest confirmation
+flags: |
+  -z, --zone string   Only the distributions of this zone
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
 
 === tdns-mpcli agent gossip
 use: gossip
@@ -1121,10 +1157,13 @@ inherited: |
 use: add
 short: Add a new DNSSEC key pair to the keystore
 long: |
-  Add a new SIG(0) key pair to the keystore. Required arguments are the name of the file
-  containing either the private or the public SIG(0) key and the name of the zone.
+  Add a new DNSSEC key pair to the keystore. Required arguments are the name of the file
+  containing either the private or the public DNSSEC key and the name of the zone.
+  A file ending in .jwk is read as a DNSSEC JWK ("dnskey" parameter); the daemon
+  checks it and refuses a SIG(0) JWK ("sig0key").
 flags: |
-  -f, --file string   Name of file containing either pub or priv SIG(0) data
+  -f, --file string   Key file: the .key or .private of a pair, or a .jwk JWK
+      --force         Replace the key if it is already in the keystore (same zone and keyid); the replacement resets its state to created. Without it an identical key is reported unchanged and a differing one is refused
   -z, --zone string   Zone to add DNSSEC key for
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -1209,9 +1248,23 @@ long: |
   
   Re-exporting into a directory MERGES: entries for keys not covered by this
   run are left in place, so several exports can populate one directory.
+  
+  With --format jwk (DNSSEC and SIG(0)) each private key is written as a JWK
+  in K<name>+<alg>+<keyid>.jwk instead of a .private file. A key that has no
+  JWK form -- an algorithm without one, or an ML-DSA key stored without its
+  seed (by a tdns release before the seed form) -- fails the run; such a key
+  can still be exported with --format pem or --format bind, or replaced through
+  a rollover. --skip-unsupported leaves such keys out instead: it prints one
+  WARNING line per key on stderr (zone, keyid, algorithm, reason) and a closing
+  line with the number of keys NOT written by this run, and still exits 0; files
+  already in the directory from an earlier export are left as they are. A key written as
+  a JWK with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+  registry's numbers, not IANA's) gets a WARNING on stderr; the export
+  succeeds.
 flags: |
       --dest string         Directory to write keys and manifest to
-      --format string       Private key format to write: pem (PKCS#8, as stored) or bind (Private-key-format v1.3) (default "pem")
+      --format string       Private key format to write: pem (PKCS#8, as stored), bind (Private-key-format v1.3) or jwk (DNSSEC JWK, .jwk file) (default "pem")
+      --skip-unsupported    With --format jwk: leave out keys that have no JWK form instead of failing, with a WARNING per key on stderr
   -z, --zone stringArray    Zone to include (repeatable)
       --zones stringArray   Include this zone and everything below it (repeatable)
 inherited: |
@@ -1325,11 +1378,18 @@ long: |
   convention: K<zone>+<alg-num>+<keyid>.private and .key (zone-file DNSKEY RR).
   The private half is written as PKCS#8 PEM, or as bind's Private-key-format
   v1.3 with --format bind. The resulting pair is directly consumable by
-  'keystore dnssec import'.
+  'keystore dnssec import'. With --format jwk the private half is a DNSSEC JWK
+  ("dnskey" parameter) in K<zone>+<alg-num>+<keyid>.jwk instead of the .private
+  file.
+  An algorithm with no JWK form, and an ML-DSA key stored without its seed (by a
+  tdns release before the seed form), are refused with --format jwk; export them
+  with --format pem or --format bind, or replace the key through a rollover. A
+  key with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+  registry's numbers, not IANA's) is written with a WARNING on stderr.
 flags: |
-      --format string   Private key format to write: pem (PKCS#8, as stored) or bind (Private-key-format v1.3) (default "pem")
+      --format string   Private key format to write: pem (PKCS#8, as stored), bind (Private-key-format v1.3) or jwk (DNSSEC JWK, .jwk file) (default "pem")
       --keyid int       Key ID of key to export
-  -o, --outdir string   Directory to write .private and .key files to (default ".")
+  -o, --outdir string   Directory to write .private (or .jwk) and .key files to (default ".")
   -z, --zone string     Zone the key belongs to
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -1372,7 +1432,8 @@ inherited: |
 use: import
 short: Add a new DNSSEC key pair to the keystore
 flags: |
-  -f, --file string   Name of file containing either pub or priv SIG(0) data
+  -f, --file string   Key file: the .key or .private of a pair, or a .jwk JWK
+      --force         Replace the key if it is already in the keystore (same zone and keyid); the replacement resets its state to created. Without it an identical key is reported unchanged and a differing one is refused
   -z, --zone string   Zone to import DNSSEC key for
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -1541,8 +1602,11 @@ short: Add a new SIG(0) key pair to the keystore
 long: |
   Add a new SIG(0) key pair to the keystore. Required arguments are the name of the file
   containing either the private or the public SIG(0) key and the name of the zone.
+  A file ending in .jwk is read as a SIG(0) JWK ("sig0key" parameter); the daemon
+  checks it and refuses a DNSSEC JWK ("dnskey").
 flags: |
-  -f, --file string   Name of file containing either pub or priv SIG(0) data
+  -f, --file string   Key file: the .key or .private of a pair, or a .jwk JWK
+      --force         Replace the key if it is already in the keystore (same zone and keyid); the replacement resets its state to created. Without it an identical key is reported unchanged and a differing one is refused
   -z, --zone string   Zone to add SIG(0) key for
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -1576,29 +1640,19 @@ long: |
   .private.orig, and writes the manifest. The .key files are NOT touched: they
   already hold the public RR in exactly the form tdns exports.
   
-  Key state comes from bind's .state file (9.16+, dnssec-policy zones), mapped
-  onto tdns's states. A key with no .state file has no state to read, and it is
-  not guessed -- pass --state to say which one applies. Guessing wrong is how a
-  retired key gets published again.
+  SIG(0) keys are not managed by dnssec-policy, so there is no key state to
+  read: a .state file beside a key is ignored. --state names the state that
+  every key the run converts gets: created, published, active or retired. It is
+  required whenever there is a key to convert, because it is not guessed:
+  guessing wrong is how a retired key gets published again.
   
   Runs entirely locally: no daemon, no API, no keystore. That is the point --
   these directories are built and committed before the server that serves them
   exists. Re-running is safe; already-converted keys are left alone.
-  
-  --from cascade (DNSSEC only) converts the keys of zones signed by NLnet Labs'
-  Cascade, so a zone moves to tdns with the same keys and the parent's DS is left
-  as it is. Give each zone's dnst state file with --state-file (in Cascade's
-  keys-dir, <zone>.state) and a NEW directory with --dest: Cascade's files are
-  only read, never rewritten. The state file decides each key's tdns state, and
-  the conversion is refused unless the result reproduces the DNSKEY RRset and DS
-  set Cascade serves. A key roll in progress is refused unless
-  --allow-roll-in-progress; another signer's key in the DNSKEY RRset is refused
-  unless --multi-signer (the target is tdns-mpsigner, which takes such keys from
-  its incoming zone). See docs/2026-09-16-cascade-key-migration.md.
 flags: |
-      --dir string     Directory of bind9 key files to convert in place (--from bind)
-      --no-backup      Do not keep the original bind-format key as .private.orig (--from bind)
-      --state string   Key state for keys with no .state file (required only for those; --from bind)
+      --dir string     Directory of bind9 key files to convert in place
+      --no-backup      Do not keep the original bind-format key as .private.orig
+      --state string   Key state for every key converted: created, published, active or retired (required)
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -1621,9 +1675,23 @@ long: |
   
   Re-exporting into a directory MERGES: entries for keys not covered by this
   run are left in place, so several exports can populate one directory.
+  
+  With --format jwk (DNSSEC and SIG(0)) each private key is written as a JWK
+  in K<name>+<alg>+<keyid>.jwk instead of a .private file. A key that has no
+  JWK form -- an algorithm without one, or an ML-DSA key stored without its
+  seed (by a tdns release before the seed form) -- fails the run; such a key
+  can still be exported with --format pem or --format bind, or replaced through
+  a rollover. --skip-unsupported leaves such keys out instead: it prints one
+  WARNING line per key on stderr (zone, keyid, algorithm, reason) and a closing
+  line with the number of keys NOT written by this run, and still exits 0; files
+  already in the directory from an earlier export are left as they are. A key written as
+  a JWK with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+  registry's numbers, not IANA's) gets a WARNING on stderr; the export
+  succeeds.
 flags: |
       --dest string         Directory to write keys and manifest to
-      --format string       Private key format to write: pem (PKCS#8, as stored) or bind (Private-key-format v1.3) (default "pem")
+      --format string       Private key format to write: pem (PKCS#8, as stored), bind (Private-key-format v1.3) or jwk (DNSSEC JWK, .jwk file) (default "pem")
+      --skip-unsupported    With --format jwk: leave out keys that have no JWK form instead of failing, with a WARNING per key on stderr
   -z, --zone stringArray    Zone to include (repeatable)
       --zones stringArray   Include this zone and everything below it (repeatable)
 inherited: |
@@ -1679,11 +1747,20 @@ long: |
   convention: K<zone>+<alg-num>+<keyid>.private and .key (zone-file KEY RR).
   The private half is written as PKCS#8 PEM, or as bind's Private-key-format
   v1.3 with --format bind. The resulting pair is directly consumable by commands
-  accepting --key <basename.private>.
+  accepting --key <basename.private>. With --format jwk the private half is a
+  SIG(0) JWK ("sig0key" parameter) in K<zone>+<alg-num>+<keyid>.jwk instead of
+  the .private file. The "sig0key" parameter is tdns's own proposal and is not
+  in the DNSSEC JWK draft; if the draft names it differently, files written now
+  will need converting.
+  An algorithm with no JWK form, and an ML-DSA key stored without its seed (by a
+  tdns release before the seed form), are refused with --format jwk; export them
+  with --format pem or --format bind, or replace the key through a rollover. A
+  key with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+  registry's numbers, not IANA's) is written with a WARNING on stderr.
 flags: |
-      --format string   Private key format to write: pem (PKCS#8, as stored) or bind (Private-key-format v1.3) (default "pem")
+      --format string   Private key format to write: pem (PKCS#8, as stored), bind (Private-key-format v1.3) or jwk (DNSSEC JWK, .jwk file) (default "pem")
       --keyid int       Key ID of key to export
-  -o, --outdir string   Directory to write .private and .key files to (default ".")
+  -o, --outdir string   Directory to write .private (or .jwk) and .key files to (default ".")
   -z, --zone string     Zone the key belongs to
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -1710,7 +1787,8 @@ inherited: |
 use: import
 short: Add a new SIG(0) key pair to the keystore
 flags: |
-  -f, --file string   Name of file containing either pub or priv SIG(0) data
+  -f, --file string   Key file: the .key or .private of a pair, or a .jwk JWK
+      --force         Replace the key if it is already in the keystore (same zone and keyid); the replacement resets its state to created. Without it an identical key is reported unchanged and a differing one is refused
   -z, --zone string   Zone to import SIG(0) key for
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -1765,7 +1843,7 @@ flags: |
       --algorithm string     HMAC algorithm (default "hmac-sha256")
       --force                Overwrite on secret/algorithm conflict
       --name string          TSIG key name
-      --owner string         Owner label (default api) (default "api")
+      --owner string         API owner of the key (default: yours; api over the socket; naming one needs admin)
       --secret string        Inline TSIG secret (base64). WARNING: visible in shell history / process list; prefer --secret-file
       --secret-file string   File containing the base64 TSIG secret; preferred over --secret
 inherited: |
@@ -1790,6 +1868,19 @@ long: |
   
   Re-exporting into a directory MERGES: entries for keys not covered by this
   run are left in place, so several exports can populate one directory.
+  
+  With --format jwk (DNSSEC and SIG(0)) each private key is written as a JWK
+  in K<name>+<alg>+<keyid>.jwk instead of a .private file. A key that has no
+  JWK form -- an algorithm without one, or an ML-DSA key stored without its
+  seed (by a tdns release before the seed form) -- fails the run; such a key
+  can still be exported with --format pem or --format bind, or replaced through
+  a rollover. --skip-unsupported leaves such keys out instead: it prints one
+  WARNING line per key on stderr (zone, keyid, algorithm, reason) and a closing
+  line with the number of keys NOT written by this run, and still exits 0; files
+  already in the directory from an earlier export are left as they are. A key written as
+  a JWK with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+  registry's numbers, not IANA's) gets a WARNING on stderr; the export
+  succeeds.
 flags: |
       --dest string        Directory to write keys and manifest to
       --key stringArray    TSIG key name to include (repeatable)
@@ -1870,7 +1961,7 @@ short: Generate a new TSIG key and add it to the keystore
 flags: |
       --algorithm string   HMAC algorithm (default "hmac-sha256")
       --name string        TSIG key name
-      --owner string       Owner label (default api) (default "api")
+      --owner string       API owner of the key (default: yours; api over the socket)
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -1891,7 +1982,7 @@ flags: |
       --force           Overwrite all secret/algorithm conflicts
       --format string   Key syntax: bind or nsd (default "bind")
       --interactive     Prompt per conflict before overwriting
-      --owner string    Owner label for imported keys (default "api")
+      --owner string    API owner of the new keys (default: yours; api over the socket)
   -v, --verbose         List per-key disposition
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -1932,10 +2023,10 @@ inherited: |
 
 === tdns-mpcli agent keystore tsig setowner
 use: setowner
-short: Change owner on an api-origin TSIG key
+short: Change the API owner of an api-origin TSIG key
 flags: |
       --name string    TSIG key name
-      --owner string   New owner label
+      --owner string   New API owner
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -2507,6 +2598,75 @@ inherited: |
   -v, --verbose         verbose output
   -z, --zone string     zone name
 
+=== tdns-mpcli agent truststore sig0 revalidate
+use: revalidate
+short: Verify a child SIG(0) key that is not trusted again, now
+long: |
+  Run the verification a child's re-bootstrap starts, at once: look for the
+  child's KEY where the delegation policy says to (at the apex, at the signal
+  names of its nameservers) and trust it if it is found and validates. Clears a
+  recorded validation failure first.
+  
+  For a key whose verification failed and whose publication has since been fixed.
+  A child's own re-bootstrap is refused for a while after a verification ends;
+  this is not. Unlike "trust", which trusts a key without looking at it, this
+  trusts it only if the verification accepts it.
+flags: |
+      --keyid int   Keyid of the child SIG(0) key to verify again
+inherited: |
+  -c, --child string    Name of child SIG(0) key
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli agent truststore sig0 tombstone
+use: tombstone
+short: List or clear the child SIG(0) keys their children have retired
+long: |
+  A child SIG(0) key that the child's own trusted UPDATE deletes is kept as a
+  tombstone, and the same key is refused if anything tries to add it again: a
+  self-signed upload, a key found in DNS, an operator's add. A new key is not
+  affected, even one with the same keyid. Tombstones do not expire; "clear"
+  removes them deliberately, by the child's name and keyid (every tombstone of
+  that child with that keyid), after which the key can be added like any new key.
+inherited: |
+  -c, --child string    Name of child SIG(0) key
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli agent truststore sig0 tombstone clear
+use: clear
+short: Clear the tombstones of a child's SIG(0) keyid, so that the key can be added again
+flags: |
+      --keyid int   Keyid of the tombstoned child SIG(0) key
+inherited: |
+  -c, --child string    Name of child SIG(0) key
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli agent truststore sig0 tombstone list
+use: list
+short: List the tombstoned child SIG(0) keys
+inherited: |
+  -c, --child string    Name of child SIG(0) key
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
 === tdns-mpcli agent truststore sig0 trust
 use: trust
 short: Declare a child SIG(0) public key in the keystore as trusted
@@ -2552,8 +2712,9 @@ inherited: |
 use: addrr
 short: Add a resource record to a zone and sync with peers and combiner
 long: |
-  Add a resource record to the specified zone. Supported RR types: NS, DNSKEY, CDS, CSYNC, KEY.
-  The RR type is inferred from the --rr argument.
+  Add a resource record to the specified zone. Supported RR types: NS, DNSKEY, CDS, CSYNC.
+  The RR type is inferred from the --rr argument. A KEY is refused: the zone's KEY is the group's,
+  and its leader publishes it.
   
   This will:
   - Add the RR to the local synced data store
@@ -2591,7 +2752,8 @@ use: delrr
 short: Delete a resource record from a zone and sync with peers and combiner
 long: |
   Delete a resource record from the specified zone. Supported RR types: NS, DNSKEY, CDS, CSYNC, KEY.
-  The RR type is inferred from the --rr argument.
+  The RR type is inferred from the --rr argument. A KEY is deleted from what this agent holds of its own;
+  at the zone's leader, the KEY it publishes is refused.
   
   This will:
   - Remove the RR from the local synced data store
@@ -2721,6 +2883,39 @@ inherited: |
   -H, --headers         show headers
   -Z, --pzone string    parent zone name
   -v, --verbose         verbose output
+
+=== tdns-mpcli agent zone instructions
+use: instructions
+short: The serials the agent keeps of a zone's instructions
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -F, --force           force operation
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli agent zone instructions forget
+use: forget
+short: Forget a steady zone's stored serials
+long: |
+  Clear the serials this agent keeps of a zone's instructions: the one
+  exception to never giving a serial up. The agent refuses unless the zone is
+  steady here. Run it at every agent of the zone together. Its uses: a zone the
+  owner re-creates at a lower serial, and an agent left behind by a jump of the
+  serial of 2^31 or more.
+  
+  Example:
+    tdns-mpcli agent zone instructions forget --zone example.com.
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -F, --force           force operation
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
 
 === tdns-mpcli agent zone list
 use: list
@@ -2900,7 +3095,8 @@ inherited: |
 use: reload
 short: Send config reload command to tdns-auditor
 flags: |
-      --confirm   apply even if the reload would strand a signed zone by a same-name DNSSEC policy algorithm change
+      --confirm                apply even if the reload would strand a signed zone by a same-name DNSSEC policy algorithm change
+      --daemon-config string   reload the daemon of this config file, over its local admin socket (default: the role's entry's daemon)
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -2951,27 +3147,34 @@ inherited: |
   -v, --verbose         verbose output
   -z, --zone string     zone name
 
-=== tdns-mpcli auditor confirmations
-use: confirmations
-short: Show the zones' distributions and which members have confirmed them
+=== tdns-mpcli auditor config transport-signal
+use: transport-signal [name]
+short: Print the _dns SVCB records tdns-auditor synthesizes from service.transport, for the zone
 long: |
-  Show the distributions the auditor has seen in the zones it audits, and
-  for each the members whose confirmation it waits for, has seen, or has seen
-  refused (with the reason). Distributions that still wait for a member come
-  first. A completed distribution is kept for an hour.
+  Print, in zone-file format, the _dns.<name> SVCB RRset that tdns-auditor
+  synthesizes from its current service.transport: for every name in
+  service.identities, or for the one name given.
   
-  A member is "unknown" when its confirmation has not been seen and it has
-  sent the auditor none since the auditor started: an agent on older software
-  sends none at all.
+  The loop from synthesized to provisioned: print the records, paste them into
+  the zone that holds the name, then release the name with --release <name>.
+  The release tells tdns-auditor that the RRset at _dns.<name> is the
+  operator's: it stops synthesizing there, never rewrites the records, and
+  never withdraws them. After that the name may leave service.identities.
+  Release only once the records are in the zone's source (its zone file): a
+  signal the server no longer owns is not carried over a reload.
+  
+  Each RRset is preceded by a comment line saying where things stand at the
+  name on the server: synthesized there now, provisioned (as printed or
+  differing), nothing there, or no zone served there holds the name.
 flags: |
-      --pending       only the distributions that wait for a member
-  -z, --zone string   filter by zone
+      --release string   hand _dns.<name> over to the operator: tdns-auditor drops its record of the signal it stored there
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
   -H, --headers         show headers
   -Z, --pzone string    parent zone name
   -v, --verbose         verbose output
+  -z, --zone string     zone name
 
 === tdns-mpcli auditor daemon
 use: daemon
@@ -3430,10 +3633,13 @@ inherited: |
 use: add
 short: Add a new DNSSEC key pair to the keystore
 long: |
-  Add a new SIG(0) key pair to the keystore. Required arguments are the name of the file
-  containing either the private or the public SIG(0) key and the name of the zone.
+  Add a new DNSSEC key pair to the keystore. Required arguments are the name of the file
+  containing either the private or the public DNSSEC key and the name of the zone.
+  A file ending in .jwk is read as a DNSSEC JWK ("dnskey" parameter); the daemon
+  checks it and refuses a SIG(0) JWK ("sig0key").
 flags: |
-  -f, --file string   Name of file containing either pub or priv SIG(0) data
+  -f, --file string   Key file: the .key or .private of a pair, or a .jwk JWK
+      --force         Replace the key if it is already in the keystore (same zone and keyid); the replacement resets its state to created. Without it an identical key is reported unchanged and a differing one is refused
   -z, --zone string   Zone to add DNSSEC key for
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -3518,9 +3724,23 @@ long: |
   
   Re-exporting into a directory MERGES: entries for keys not covered by this
   run are left in place, so several exports can populate one directory.
+  
+  With --format jwk (DNSSEC and SIG(0)) each private key is written as a JWK
+  in K<name>+<alg>+<keyid>.jwk instead of a .private file. A key that has no
+  JWK form -- an algorithm without one, or an ML-DSA key stored without its
+  seed (by a tdns release before the seed form) -- fails the run; such a key
+  can still be exported with --format pem or --format bind, or replaced through
+  a rollover. --skip-unsupported leaves such keys out instead: it prints one
+  WARNING line per key on stderr (zone, keyid, algorithm, reason) and a closing
+  line with the number of keys NOT written by this run, and still exits 0; files
+  already in the directory from an earlier export are left as they are. A key written as
+  a JWK with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+  registry's numbers, not IANA's) gets a WARNING on stderr; the export
+  succeeds.
 flags: |
       --dest string         Directory to write keys and manifest to
-      --format string       Private key format to write: pem (PKCS#8, as stored) or bind (Private-key-format v1.3) (default "pem")
+      --format string       Private key format to write: pem (PKCS#8, as stored), bind (Private-key-format v1.3) or jwk (DNSSEC JWK, .jwk file) (default "pem")
+      --skip-unsupported    With --format jwk: leave out keys that have no JWK form instead of failing, with a WARNING per key on stderr
   -z, --zone stringArray    Zone to include (repeatable)
       --zones stringArray   Include this zone and everything below it (repeatable)
 inherited: |
@@ -3634,11 +3854,18 @@ long: |
   convention: K<zone>+<alg-num>+<keyid>.private and .key (zone-file DNSKEY RR).
   The private half is written as PKCS#8 PEM, or as bind's Private-key-format
   v1.3 with --format bind. The resulting pair is directly consumable by
-  'keystore dnssec import'.
+  'keystore dnssec import'. With --format jwk the private half is a DNSSEC JWK
+  ("dnskey" parameter) in K<zone>+<alg-num>+<keyid>.jwk instead of the .private
+  file.
+  An algorithm with no JWK form, and an ML-DSA key stored without its seed (by a
+  tdns release before the seed form), are refused with --format jwk; export them
+  with --format pem or --format bind, or replace the key through a rollover. A
+  key with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+  registry's numbers, not IANA's) is written with a WARNING on stderr.
 flags: |
-      --format string   Private key format to write: pem (PKCS#8, as stored) or bind (Private-key-format v1.3) (default "pem")
+      --format string   Private key format to write: pem (PKCS#8, as stored), bind (Private-key-format v1.3) or jwk (DNSSEC JWK, .jwk file) (default "pem")
       --keyid int       Key ID of key to export
-  -o, --outdir string   Directory to write .private and .key files to (default ".")
+  -o, --outdir string   Directory to write .private (or .jwk) and .key files to (default ".")
   -z, --zone string     Zone the key belongs to
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -3681,7 +3908,8 @@ inherited: |
 use: import
 short: Add a new DNSSEC key pair to the keystore
 flags: |
-  -f, --file string   Name of file containing either pub or priv SIG(0) data
+  -f, --file string   Key file: the .key or .private of a pair, or a .jwk JWK
+      --force         Replace the key if it is already in the keystore (same zone and keyid); the replacement resets its state to created. Without it an identical key is reported unchanged and a differing one is refused
   -z, --zone string   Zone to import DNSSEC key for
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -3850,8 +4078,11 @@ short: Add a new SIG(0) key pair to the keystore
 long: |
   Add a new SIG(0) key pair to the keystore. Required arguments are the name of the file
   containing either the private or the public SIG(0) key and the name of the zone.
+  A file ending in .jwk is read as a SIG(0) JWK ("sig0key" parameter); the daemon
+  checks it and refuses a DNSSEC JWK ("dnskey").
 flags: |
-  -f, --file string   Name of file containing either pub or priv SIG(0) data
+  -f, --file string   Key file: the .key or .private of a pair, or a .jwk JWK
+      --force         Replace the key if it is already in the keystore (same zone and keyid); the replacement resets its state to created. Without it an identical key is reported unchanged and a differing one is refused
   -z, --zone string   Zone to add SIG(0) key for
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -3885,29 +4116,19 @@ long: |
   .private.orig, and writes the manifest. The .key files are NOT touched: they
   already hold the public RR in exactly the form tdns exports.
   
-  Key state comes from bind's .state file (9.16+, dnssec-policy zones), mapped
-  onto tdns's states. A key with no .state file has no state to read, and it is
-  not guessed -- pass --state to say which one applies. Guessing wrong is how a
-  retired key gets published again.
+  SIG(0) keys are not managed by dnssec-policy, so there is no key state to
+  read: a .state file beside a key is ignored. --state names the state that
+  every key the run converts gets: created, published, active or retired. It is
+  required whenever there is a key to convert, because it is not guessed:
+  guessing wrong is how a retired key gets published again.
   
   Runs entirely locally: no daemon, no API, no keystore. That is the point --
   these directories are built and committed before the server that serves them
   exists. Re-running is safe; already-converted keys are left alone.
-  
-  --from cascade (DNSSEC only) converts the keys of zones signed by NLnet Labs'
-  Cascade, so a zone moves to tdns with the same keys and the parent's DS is left
-  as it is. Give each zone's dnst state file with --state-file (in Cascade's
-  keys-dir, <zone>.state) and a NEW directory with --dest: Cascade's files are
-  only read, never rewritten. The state file decides each key's tdns state, and
-  the conversion is refused unless the result reproduces the DNSKEY RRset and DS
-  set Cascade serves. A key roll in progress is refused unless
-  --allow-roll-in-progress; another signer's key in the DNSKEY RRset is refused
-  unless --multi-signer (the target is tdns-mpsigner, which takes such keys from
-  its incoming zone). See docs/2026-09-16-cascade-key-migration.md.
 flags: |
-      --dir string     Directory of bind9 key files to convert in place (--from bind)
-      --no-backup      Do not keep the original bind-format key as .private.orig (--from bind)
-      --state string   Key state for keys with no .state file (required only for those; --from bind)
+      --dir string     Directory of bind9 key files to convert in place
+      --no-backup      Do not keep the original bind-format key as .private.orig
+      --state string   Key state for every key converted: created, published, active or retired (required)
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -3930,9 +4151,23 @@ long: |
   
   Re-exporting into a directory MERGES: entries for keys not covered by this
   run are left in place, so several exports can populate one directory.
+  
+  With --format jwk (DNSSEC and SIG(0)) each private key is written as a JWK
+  in K<name>+<alg>+<keyid>.jwk instead of a .private file. A key that has no
+  JWK form -- an algorithm without one, or an ML-DSA key stored without its
+  seed (by a tdns release before the seed form) -- fails the run; such a key
+  can still be exported with --format pem or --format bind, or replaced through
+  a rollover. --skip-unsupported leaves such keys out instead: it prints one
+  WARNING line per key on stderr (zone, keyid, algorithm, reason) and a closing
+  line with the number of keys NOT written by this run, and still exits 0; files
+  already in the directory from an earlier export are left as they are. A key written as
+  a JWK with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+  registry's numbers, not IANA's) gets a WARNING on stderr; the export
+  succeeds.
 flags: |
       --dest string         Directory to write keys and manifest to
-      --format string       Private key format to write: pem (PKCS#8, as stored) or bind (Private-key-format v1.3) (default "pem")
+      --format string       Private key format to write: pem (PKCS#8, as stored), bind (Private-key-format v1.3) or jwk (DNSSEC JWK, .jwk file) (default "pem")
+      --skip-unsupported    With --format jwk: leave out keys that have no JWK form instead of failing, with a WARNING per key on stderr
   -z, --zone stringArray    Zone to include (repeatable)
       --zones stringArray   Include this zone and everything below it (repeatable)
 inherited: |
@@ -3988,11 +4223,20 @@ long: |
   convention: K<zone>+<alg-num>+<keyid>.private and .key (zone-file KEY RR).
   The private half is written as PKCS#8 PEM, or as bind's Private-key-format
   v1.3 with --format bind. The resulting pair is directly consumable by commands
-  accepting --key <basename.private>.
+  accepting --key <basename.private>. With --format jwk the private half is a
+  SIG(0) JWK ("sig0key" parameter) in K<zone>+<alg-num>+<keyid>.jwk instead of
+  the .private file. The "sig0key" parameter is tdns's own proposal and is not
+  in the DNSSEC JWK draft; if the draft names it differently, files written now
+  will need converting.
+  An algorithm with no JWK form, and an ML-DSA key stored without its seed (by a
+  tdns release before the seed form), are refused with --format jwk; export them
+  with --format pem or --format bind, or replace the key through a rollover. A
+  key with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+  registry's numbers, not IANA's) is written with a WARNING on stderr.
 flags: |
-      --format string   Private key format to write: pem (PKCS#8, as stored) or bind (Private-key-format v1.3) (default "pem")
+      --format string   Private key format to write: pem (PKCS#8, as stored), bind (Private-key-format v1.3) or jwk (DNSSEC JWK, .jwk file) (default "pem")
       --keyid int       Key ID of key to export
-  -o, --outdir string   Directory to write .private and .key files to (default ".")
+  -o, --outdir string   Directory to write .private (or .jwk) and .key files to (default ".")
   -z, --zone string     Zone the key belongs to
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -4019,7 +4263,8 @@ inherited: |
 use: import
 short: Add a new SIG(0) key pair to the keystore
 flags: |
-  -f, --file string   Name of file containing either pub or priv SIG(0) data
+  -f, --file string   Key file: the .key or .private of a pair, or a .jwk JWK
+      --force         Replace the key if it is already in the keystore (same zone and keyid); the replacement resets its state to created. Without it an identical key is reported unchanged and a differing one is refused
   -z, --zone string   Zone to import SIG(0) key for
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -4074,7 +4319,7 @@ flags: |
       --algorithm string     HMAC algorithm (default "hmac-sha256")
       --force                Overwrite on secret/algorithm conflict
       --name string          TSIG key name
-      --owner string         Owner label (default api) (default "api")
+      --owner string         API owner of the key (default: yours; api over the socket; naming one needs admin)
       --secret string        Inline TSIG secret (base64). WARNING: visible in shell history / process list; prefer --secret-file
       --secret-file string   File containing the base64 TSIG secret; preferred over --secret
 inherited: |
@@ -4099,6 +4344,19 @@ long: |
   
   Re-exporting into a directory MERGES: entries for keys not covered by this
   run are left in place, so several exports can populate one directory.
+  
+  With --format jwk (DNSSEC and SIG(0)) each private key is written as a JWK
+  in K<name>+<alg>+<keyid>.jwk instead of a .private file. A key that has no
+  JWK form -- an algorithm without one, or an ML-DSA key stored without its
+  seed (by a tdns release before the seed form) -- fails the run; such a key
+  can still be exported with --format pem or --format bind, or replaced through
+  a rollover. --skip-unsupported leaves such keys out instead: it prints one
+  WARNING line per key on stderr (zone, keyid, algorithm, reason) and a closing
+  line with the number of keys NOT written by this run, and still exits 0; files
+  already in the directory from an earlier export are left as they are. A key written as
+  a JWK with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+  registry's numbers, not IANA's) gets a WARNING on stderr; the export
+  succeeds.
 flags: |
       --dest string        Directory to write keys and manifest to
       --key stringArray    TSIG key name to include (repeatable)
@@ -4179,7 +4437,7 @@ short: Generate a new TSIG key and add it to the keystore
 flags: |
       --algorithm string   HMAC algorithm (default "hmac-sha256")
       --name string        TSIG key name
-      --owner string       Owner label (default api) (default "api")
+      --owner string       API owner of the key (default: yours; api over the socket)
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -4200,7 +4458,7 @@ flags: |
       --force           Overwrite all secret/algorithm conflicts
       --format string   Key syntax: bind or nsd (default "bind")
       --interactive     Prompt per conflict before overwriting
-      --owner string    Owner label for imported keys (default "api")
+      --owner string    API owner of the new keys (default: yours; api over the socket)
   -v, --verbose         List per-key disposition
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -4241,10 +4499,10 @@ inherited: |
 
 === tdns-mpcli auditor keystore tsig setowner
 use: setowner
-short: Change owner on an api-origin TSIG key
+short: Change the API owner of an api-origin TSIG key
 flags: |
       --name string    TSIG key name
-      --owner string   New owner label
+      --owner string   New API owner
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -4449,6 +4707,75 @@ inherited: |
   -v, --verbose         verbose output
   -z, --zone string     zone name
 
+=== tdns-mpcli auditor truststore sig0 revalidate
+use: revalidate
+short: Verify a child SIG(0) key that is not trusted again, now
+long: |
+  Run the verification a child's re-bootstrap starts, at once: look for the
+  child's KEY where the delegation policy says to (at the apex, at the signal
+  names of its nameservers) and trust it if it is found and validates. Clears a
+  recorded validation failure first.
+  
+  For a key whose verification failed and whose publication has since been fixed.
+  A child's own re-bootstrap is refused for a while after a verification ends;
+  this is not. Unlike "trust", which trusts a key without looking at it, this
+  trusts it only if the verification accepts it.
+flags: |
+      --keyid int   Keyid of the child SIG(0) key to verify again
+inherited: |
+  -c, --child string    Name of child SIG(0) key
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli auditor truststore sig0 tombstone
+use: tombstone
+short: List or clear the child SIG(0) keys their children have retired
+long: |
+  A child SIG(0) key that the child's own trusted UPDATE deletes is kept as a
+  tombstone, and the same key is refused if anything tries to add it again: a
+  self-signed upload, a key found in DNS, an operator's add. A new key is not
+  affected, even one with the same keyid. Tombstones do not expire; "clear"
+  removes them deliberately, by the child's name and keyid (every tombstone of
+  that child with that keyid), after which the key can be added like any new key.
+inherited: |
+  -c, --child string    Name of child SIG(0) key
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli auditor truststore sig0 tombstone clear
+use: clear
+short: Clear the tombstones of a child's SIG(0) keyid, so that the key can be added again
+flags: |
+      --keyid int   Keyid of the tombstoned child SIG(0) key
+inherited: |
+  -c, --child string    Name of child SIG(0) key
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli auditor truststore sig0 tombstone list
+use: list
+short: List the tombstoned child SIG(0) keys
+inherited: |
+  -c, --child string    Name of child SIG(0) key
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
 === tdns-mpcli auditor truststore sig0 trust
 use: trust
 short: Declare a child SIG(0) public key in the keystore as trusted
@@ -4567,13 +4894,13 @@ flags: |
       --options strings           Zone options (comma-separated; secondary zones — primaries take options from the template)
       --primaries strings         Primary (upstream) addresses [host:port], comma-separated (secondary zones)
       --primary-key string        Primary TSIG key name applied to all primaries (NOKEY for none) (default "NOKEY")
-      --template string           Config template for a primary zone (must carry dynamiczones: true)
+      --template string           Config template (must carry dynamiczones: true): a primary's whole config, a secondary's outbound settings (downstreams, notify). Default: the server's default-template for the zone type
       --transfer-src strings      Source address(es) to bind for this zone's outbound transfers (IP only, one per family)
       --tsig-algo string          Inline TSIG algorithm (default hmac-sha256)
       --tsig-name string          Inline TSIG key name; created in keystore if absent and applied to keyless primaries (secondary) or keyless downstreams (primary)
       --tsig-secret string        Inline TSIG secret (base64). WARNING: visible in shell history / process list; prefer --tsig-secret-file
       --tsig-secret-file string   File containing the inline TSIG secret (base64); preferred over --tsig-secret
-      --type string               Zone type: secondary (default) or primary (requires --template) (default "secondary")
+      --type string               Zone type: secondary (default) or primary (needs a template: --template, or the server's default-template for primaries) (default "secondary")
   -z, --zone string               Zone to add
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -5398,11 +5725,13 @@ inherited: |
 
 === tdns-mpcli auditor zone modify
 use: modify
-short: Modify a dynamic (API-managed) zone's primary or options
+short: Modify a dynamic (API-managed) zone's primary, options or template
 flags: |
+      --clear-template            Remove the zone's template, and the outbound settings it gave the zone
       --options strings           Zone options (comma-separated)
       --primaries strings         New primary (upstream) addresses [host:port], comma-separated
       --primary-key string        New primary TSIG key name applied to all primaries (NOKEY for none) (default "NOKEY")
+      --template string           Set or replace the zone's template (outbound settings: downstreams, notify); omit to keep it
       --transfer-src strings      Replace the zone's outbound-transfer source address(es); omit to leave unchanged
       --tsig-algo string          Inline TSIG algorithm (default hmac-sha256)
       --tsig-name string          Inline TSIG key name; created in keystore if absent (existing keys cannot be rotated here)
@@ -5644,6 +5973,28 @@ short: Request re-loading a zone
 flags: |
   -e, --error            wait for reload to complete and report any parse errors
       --timeout string   how long to wait for reload when --error is set (e.g. 10s, 2m) (default "10s")
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -F, --force           force operation
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli auditor zone setowner
+use: setowner <zone> <api-owner>
+short: Set the API owner of a zone created over the API (admin)
+long: |
+  Hand a zone created over the API (zone add, catalog create) to a
+  certificate client of the access file, or back to the operators:
+  
+    zone setowner example.com. cert:provisioner
+    zone setowner example.com. api
+  
+  A zone in the config file has its API owner set with api-owner: in
+  its config, and a catalog member has its catalog zone's. Admin only:
+  run it over the daemon's local socket.
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -6052,7 +6403,8 @@ inherited: |
 use: reload
 short: Send config reload command to tdns-combiner
 flags: |
-      --confirm   apply even if the reload would strand a signed zone by a same-name DNSSEC policy algorithm change
+      --confirm                apply even if the reload would strand a signed zone by a same-name DNSSEC policy algorithm change
+      --daemon-config string   reload the daemon of this config file, over its local admin socket (default: the role's entry's daemon)
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -6110,6 +6462,35 @@ inherited: |
   -d, --debug           debug output
   -H, --headers         show headers
   -Z, --pzone string    parent zone name
+  -z, --zone string     zone name
+
+=== tdns-mpcli combiner config transport-signal
+use: transport-signal [name]
+short: Print the _dns SVCB records tdns-combiner synthesizes from service.transport, for the zone
+long: |
+  Print, in zone-file format, the _dns.<name> SVCB RRset that tdns-combiner
+  synthesizes from its current service.transport: for every name in
+  service.identities, or for the one name given.
+  
+  The loop from synthesized to provisioned: print the records, paste them into
+  the zone that holds the name, then release the name with --release <name>.
+  The release tells tdns-combiner that the RRset at _dns.<name> is the
+  operator's: it stops synthesizing there, never rewrites the records, and
+  never withdraws them. After that the name may leave service.identities.
+  Release only once the records are in the zone's source (its zone file): a
+  signal the server no longer owns is not carried over a reload.
+  
+  Each RRset is preceded by a comment line saying where things stand at the
+  name on the server: synthesized there now, provisioned (as printed or
+  differing), nothing there, or no zone served there holds the name.
+flags: |
+      --release string   hand _dns.<name> over to the operator: tdns-combiner drops its record of the signal it stored there
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
   -z, --zone string     zone name
 
 === tdns-mpcli combiner daemon
@@ -7058,10 +7439,16 @@ long: |
   zone mptest.example. that the generated stack loads, signs
   and serves.
   
+  tdns-mpcli reaches each daemon, as root on this host, over the
+  local admin socket its config names: the generated CLI config
+  has one entry per daemon (signer, combiner, agent, auditor),
+  naming the daemon's config. No API keys, no certificate pins.
+  
   Safe to re-run: existing values become the prompt defaults,
   and existing keys, certificates and the example zone file
-  are left alone. Live servers must be explicitly confirmed
-  before their config is replaced.
+  are left alone. Live servers (those that answer a ping on
+  their local admin socket) must be explicitly confirmed before
+  their config is replaced.
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -7649,6 +8036,59 @@ inherited: |
   -v, --verbose         verbose output
   -z, --zone string     zone name
 
+=== tdns-mpcli signer auth stats
+use: stats
+short: Show the query counters of tdns-auth
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli signer auth stats client-transports
+use: client-transports
+short: Show which transports clients use to reach this auth server
+long: |
+  Show how many queries arrived over each transport (Do53 over UDP and
+  TCP, DoT, DoQ, DoH), since the server started or the counters were last reset.
+  Queries only: NOTIFY and UPDATE are not counted; zone transfers are.
+  
+  The totals per transport are always counted. Per client address there are rows
+  only with authengine.client-stats.enabled, and only for the first clients seen,
+  as many as authengine.tuning.client-stats-slots says (default 8). Both take
+  effect at restart. A client seen after the rows are taken is counted under
+  "(other clients)". This is for showing how different resolvers reach the
+  server, not for production traffic.
+  
+  --pct shows each transport's share of the row's queries instead of a count.
+  --privacy shows one row per PRIVACY level a client's queries carried.
+  
+  -c selects held client rows by address or prefix, and may be given more than
+  once. With -c only those rows are shown, and TOTAL adds up only them: the
+  queries of clients without a row cannot be selected and are left out. Without
+  -c, every held row, "(other clients)" and a TOTAL of every query are shown.
+  --reset starts a new period after showing the counters -- ALL of them, every
+  row freed, whatever -c selected.
+  
+  No query names are recorded.
+aliases: client-stats
+flags: |
+  -c, --client strings   Show only the held client rows of this address or prefix (TOTAL then adds only those); may be repeated
+      --json             Print the report as JSON
+      --pct              Show each transport's share of the row's queries instead of counts
+      --privacy          One row per PRIVACY level a client's queries carried (none, opp., strict)
+      --reset            Clear ALL counters after showing them
+      --sort string      Sort by addr, total or last (default "addr")
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
 === tdns-mpcli signer auth zone
 use: zone
 short: Prefix command, not usable by itself
@@ -7669,13 +8109,13 @@ flags: |
       --options strings           Zone options (comma-separated; secondary zones — primaries take options from the template)
       --primaries strings         Primary (upstream) addresses [host:port], comma-separated (secondary zones)
       --primary-key string        Primary TSIG key name applied to all primaries (NOKEY for none) (default "NOKEY")
-      --template string           Config template for a primary zone (must carry dynamiczones: true)
+      --template string           Config template (must carry dynamiczones: true): a primary's whole config, a secondary's outbound settings (downstreams, notify). Default: the server's default-template for the zone type
       --transfer-src strings      Source address(es) to bind for this zone's outbound transfers (IP only, one per family)
       --tsig-algo string          Inline TSIG algorithm (default hmac-sha256)
       --tsig-name string          Inline TSIG key name; created in keystore if absent and applied to keyless primaries (secondary) or keyless downstreams (primary)
       --tsig-secret string        Inline TSIG secret (base64). WARNING: visible in shell history / process list; prefer --tsig-secret-file
       --tsig-secret-file string   File containing the inline TSIG secret (base64); preferred over --tsig-secret
-      --type string               Zone type: secondary (default) or primary (requires --template) (default "secondary")
+      --type string               Zone type: secondary (default) or primary (needs a template: --template, or the server's default-template for primaries) (default "secondary")
   -z, --zone string               Zone to add
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -8500,11 +8940,13 @@ inherited: |
 
 === tdns-mpcli signer auth zone modify
 use: modify
-short: Modify a dynamic (API-managed) zone's primary or options
+short: Modify a dynamic (API-managed) zone's primary, options or template
 flags: |
+      --clear-template            Remove the zone's template, and the outbound settings it gave the zone
       --options strings           Zone options (comma-separated)
       --primaries strings         New primary (upstream) addresses [host:port], comma-separated
       --primary-key string        New primary TSIG key name applied to all primaries (NOKEY for none) (default "NOKEY")
+      --template string           Set or replace the zone's template (outbound settings: downstreams, notify); omit to keep it
       --transfer-src strings      Replace the zone's outbound-transfer source address(es); omit to leave unchanged
       --tsig-algo string          Inline TSIG algorithm (default hmac-sha256)
       --tsig-name string          Inline TSIG key name; created in keystore if absent (existing keys cannot be rotated here)
@@ -8734,6 +9176,28 @@ short: Request re-loading a zone
 flags: |
   -e, --error            wait for reload to complete and report any parse errors
       --timeout string   how long to wait for reload when --error is set (e.g. 10s, 2m) (default "10s")
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -F, --force           force operation
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli signer auth zone setowner
+use: setowner <zone> <api-owner>
+short: Set the API owner of a zone created over the API (admin)
+long: |
+  Hand a zone created over the API (zone add, catalog create) to a
+  certificate client of the access file, or back to the operators:
+  
+    zone setowner example.com. cert:provisioner
+    zone setowner example.com. api
+  
+  A zone in the config file has its API owner set with api-owner: in
+  its config, and a catalog member has its catalog zone's. Admin only:
+  run it over the daemon's local socket.
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -9101,7 +9565,8 @@ inherited: |
 use: reload
 short: Send config reload command to tdns-signer
 flags: |
-      --confirm   apply even if the reload would strand a signed zone by a same-name DNSSEC policy algorithm change
+      --confirm                apply even if the reload would strand a signed zone by a same-name DNSSEC policy algorithm change
+      --daemon-config string   reload the daemon of this config file, over its local admin socket (default: the role's entry's daemon)
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -9144,6 +9609,35 @@ inherited: |
 === tdns-mpcli signer config status
 use: status
 short: Send config status command to tdns-signer
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli signer config transport-signal
+use: transport-signal [name]
+short: Print the _dns SVCB records tdns-signer synthesizes from service.transport, for the zone
+long: |
+  Print, in zone-file format, the _dns.<name> SVCB RRset that tdns-signer
+  synthesizes from its current service.transport: for every name in
+  service.identities, or for the one name given.
+  
+  The loop from synthesized to provisioned: print the records, paste them into
+  the zone that holds the name, then release the name with --release <name>.
+  The release tells tdns-signer that the RRset at _dns.<name> is the
+  operator's: it stops synthesizing there, never rewrites the records, and
+  never withdraws them. After that the name may leave service.identities.
+  Release only once the records are in the zone's source (its zone file): a
+  signal the server no longer owns is not carried over a reload.
+  
+  Each RRset is preceded by a comment line saying where things stand at the
+  name on the server: synthesized there now, provisioned (as printed or
+  differing), nothing there, or no zone served there holds the name.
+flags: |
+      --release string   hand _dns.<name> over to the operator: tdns-signer drops its record of the signal it stored there
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -9652,10 +10146,13 @@ inherited: |
 use: add
 short: Add a new DNSSEC key pair to the keystore
 long: |
-  Add a new SIG(0) key pair to the keystore. Required arguments are the name of the file
-  containing either the private or the public SIG(0) key and the name of the zone.
+  Add a new DNSSEC key pair to the keystore. Required arguments are the name of the file
+  containing either the private or the public DNSSEC key and the name of the zone.
+  A file ending in .jwk is read as a DNSSEC JWK ("dnskey" parameter); the daemon
+  checks it and refuses a SIG(0) JWK ("sig0key").
 flags: |
-  -f, --file string   Name of file containing either pub or priv SIG(0) data
+  -f, --file string   Key file: the .key or .private of a pair, or a .jwk JWK
+      --force         Replace the key if it is already in the keystore (same zone and keyid); the replacement resets its state to created. Without it an identical key is reported unchanged and a differing one is refused
   -z, --zone string   Zone to add DNSSEC key for
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -9740,9 +10237,23 @@ long: |
   
   Re-exporting into a directory MERGES: entries for keys not covered by this
   run are left in place, so several exports can populate one directory.
+  
+  With --format jwk (DNSSEC and SIG(0)) each private key is written as a JWK
+  in K<name>+<alg>+<keyid>.jwk instead of a .private file. A key that has no
+  JWK form -- an algorithm without one, or an ML-DSA key stored without its
+  seed (by a tdns release before the seed form) -- fails the run; such a key
+  can still be exported with --format pem or --format bind, or replaced through
+  a rollover. --skip-unsupported leaves such keys out instead: it prints one
+  WARNING line per key on stderr (zone, keyid, algorithm, reason) and a closing
+  line with the number of keys NOT written by this run, and still exits 0; files
+  already in the directory from an earlier export are left as they are. A key written as
+  a JWK with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+  registry's numbers, not IANA's) gets a WARNING on stderr; the export
+  succeeds.
 flags: |
       --dest string         Directory to write keys and manifest to
-      --format string       Private key format to write: pem (PKCS#8, as stored) or bind (Private-key-format v1.3) (default "pem")
+      --format string       Private key format to write: pem (PKCS#8, as stored), bind (Private-key-format v1.3) or jwk (DNSSEC JWK, .jwk file) (default "pem")
+      --skip-unsupported    With --format jwk: leave out keys that have no JWK form instead of failing, with a WARNING per key on stderr
   -z, --zone stringArray    Zone to include (repeatable)
       --zones stringArray   Include this zone and everything below it (repeatable)
 inherited: |
@@ -9830,11 +10341,18 @@ long: |
   convention: K<zone>+<alg-num>+<keyid>.private and .key (zone-file DNSKEY RR).
   The private half is written as PKCS#8 PEM, or as bind's Private-key-format
   v1.3 with --format bind. The resulting pair is directly consumable by
-  'keystore dnssec import'.
+  'keystore dnssec import'. With --format jwk the private half is a DNSSEC JWK
+  ("dnskey" parameter) in K<zone>+<alg-num>+<keyid>.jwk instead of the .private
+  file.
+  An algorithm with no JWK form, and an ML-DSA key stored without its seed (by a
+  tdns release before the seed form), are refused with --format jwk; export them
+  with --format pem or --format bind, or replace the key through a rollover. A
+  key with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+  registry's numbers, not IANA's) is written with a WARNING on stderr.
 flags: |
-      --format string   Private key format to write: pem (PKCS#8, as stored) or bind (Private-key-format v1.3) (default "pem")
+      --format string   Private key format to write: pem (PKCS#8, as stored), bind (Private-key-format v1.3) or jwk (DNSSEC JWK, .jwk file) (default "pem")
       --keyid int       Key ID of key to export
-  -o, --outdir string   Directory to write .private and .key files to (default ".")
+  -o, --outdir string   Directory to write .private (or .jwk) and .key files to (default ".")
   -z, --zone string     Zone the key belongs to
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -9877,7 +10395,8 @@ inherited: |
 use: import
 short: Add a new DNSSEC key pair to the keystore
 flags: |
-  -f, --file string   Name of file containing either pub or priv SIG(0) data
+  -f, --file string   Key file: the .key or .private of a pair, or a .jwk JWK
+      --force         Replace the key if it is already in the keystore (same zone and keyid); the replacement resets its state to created. Without it an identical key is reported unchanged and a differing one is refused
   -z, --zone string   Zone to import DNSSEC key for
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -9997,8 +10516,11 @@ short: Add a new SIG(0) key pair to the keystore
 long: |
   Add a new SIG(0) key pair to the keystore. Required arguments are the name of the file
   containing either the private or the public SIG(0) key and the name of the zone.
+  A file ending in .jwk is read as a SIG(0) JWK ("sig0key" parameter); the daemon
+  checks it and refuses a DNSSEC JWK ("dnskey").
 flags: |
-  -f, --file string   Name of file containing either pub or priv SIG(0) data
+  -f, --file string   Key file: the .key or .private of a pair, or a .jwk JWK
+      --force         Replace the key if it is already in the keystore (same zone and keyid); the replacement resets its state to created. Without it an identical key is reported unchanged and a differing one is refused
   -z, --zone string   Zone to add SIG(0) key for
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -10032,29 +10554,19 @@ long: |
   .private.orig, and writes the manifest. The .key files are NOT touched: they
   already hold the public RR in exactly the form tdns exports.
   
-  Key state comes from bind's .state file (9.16+, dnssec-policy zones), mapped
-  onto tdns's states. A key with no .state file has no state to read, and it is
-  not guessed -- pass --state to say which one applies. Guessing wrong is how a
-  retired key gets published again.
+  SIG(0) keys are not managed by dnssec-policy, so there is no key state to
+  read: a .state file beside a key is ignored. --state names the state that
+  every key the run converts gets: created, published, active or retired. It is
+  required whenever there is a key to convert, because it is not guessed:
+  guessing wrong is how a retired key gets published again.
   
   Runs entirely locally: no daemon, no API, no keystore. That is the point --
   these directories are built and committed before the server that serves them
   exists. Re-running is safe; already-converted keys are left alone.
-  
-  --from cascade (DNSSEC only) converts the keys of zones signed by NLnet Labs'
-  Cascade, so a zone moves to tdns with the same keys and the parent's DS is left
-  as it is. Give each zone's dnst state file with --state-file (in Cascade's
-  keys-dir, <zone>.state) and a NEW directory with --dest: Cascade's files are
-  only read, never rewritten. The state file decides each key's tdns state, and
-  the conversion is refused unless the result reproduces the DNSKEY RRset and DS
-  set Cascade serves. A key roll in progress is refused unless
-  --allow-roll-in-progress; another signer's key in the DNSKEY RRset is refused
-  unless --multi-signer (the target is tdns-mpsigner, which takes such keys from
-  its incoming zone). See docs/2026-09-16-cascade-key-migration.md.
 flags: |
-      --dir string     Directory of bind9 key files to convert in place (--from bind)
-      --no-backup      Do not keep the original bind-format key as .private.orig (--from bind)
-      --state string   Key state for keys with no .state file (required only for those; --from bind)
+      --dir string     Directory of bind9 key files to convert in place
+      --no-backup      Do not keep the original bind-format key as .private.orig
+      --state string   Key state for every key converted: created, published, active or retired (required)
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -10077,9 +10589,23 @@ long: |
   
   Re-exporting into a directory MERGES: entries for keys not covered by this
   run are left in place, so several exports can populate one directory.
+  
+  With --format jwk (DNSSEC and SIG(0)) each private key is written as a JWK
+  in K<name>+<alg>+<keyid>.jwk instead of a .private file. A key that has no
+  JWK form -- an algorithm without one, or an ML-DSA key stored without its
+  seed (by a tdns release before the seed form) -- fails the run; such a key
+  can still be exported with --format pem or --format bind, or replaced through
+  a rollover. --skip-unsupported leaves such keys out instead: it prints one
+  WARNING line per key on stderr (zone, keyid, algorithm, reason) and a closing
+  line with the number of keys NOT written by this run, and still exits 0; files
+  already in the directory from an earlier export are left as they are. A key written as
+  a JWK with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+  registry's numbers, not IANA's) gets a WARNING on stderr; the export
+  succeeds.
 flags: |
       --dest string         Directory to write keys and manifest to
-      --format string       Private key format to write: pem (PKCS#8, as stored) or bind (Private-key-format v1.3) (default "pem")
+      --format string       Private key format to write: pem (PKCS#8, as stored), bind (Private-key-format v1.3) or jwk (DNSSEC JWK, .jwk file) (default "pem")
+      --skip-unsupported    With --format jwk: leave out keys that have no JWK form instead of failing, with a WARNING per key on stderr
   -z, --zone stringArray    Zone to include (repeatable)
       --zones stringArray   Include this zone and everything below it (repeatable)
 inherited: |
@@ -10135,11 +10661,20 @@ long: |
   convention: K<zone>+<alg-num>+<keyid>.private and .key (zone-file KEY RR).
   The private half is written as PKCS#8 PEM, or as bind's Private-key-format
   v1.3 with --format bind. The resulting pair is directly consumable by commands
-  accepting --key <basename.private>.
+  accepting --key <basename.private>. With --format jwk the private half is a
+  SIG(0) JWK ("sig0key" parameter) in K<zone>+<alg-num>+<keyid>.jwk instead of
+  the .private file. The "sig0key" parameter is tdns's own proposal and is not
+  in the DNSSEC JWK draft; if the draft names it differently, files written now
+  will need converting.
+  An algorithm with no JWK form, and an ML-DSA key stored without its seed (by a
+  tdns release before the seed form), are refused with --format jwk; export them
+  with --format pem or --format bind, or replace the key through a rollover. A
+  key with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+  registry's numbers, not IANA's) is written with a WARNING on stderr.
 flags: |
-      --format string   Private key format to write: pem (PKCS#8, as stored) or bind (Private-key-format v1.3) (default "pem")
+      --format string   Private key format to write: pem (PKCS#8, as stored), bind (Private-key-format v1.3) or jwk (DNSSEC JWK, .jwk file) (default "pem")
       --keyid int       Key ID of key to export
-  -o, --outdir string   Directory to write .private and .key files to (default ".")
+  -o, --outdir string   Directory to write .private (or .jwk) and .key files to (default ".")
   -z, --zone string     Zone the key belongs to
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -10166,7 +10701,8 @@ inherited: |
 use: import
 short: Add a new SIG(0) key pair to the keystore
 flags: |
-  -f, --file string   Name of file containing either pub or priv SIG(0) data
+  -f, --file string   Key file: the .key or .private of a pair, or a .jwk JWK
+      --force         Replace the key if it is already in the keystore (same zone and keyid); the replacement resets its state to created. Without it an identical key is reported unchanged and a differing one is refused
   -z, --zone string   Zone to import SIG(0) key for
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -10221,7 +10757,7 @@ flags: |
       --algorithm string     HMAC algorithm (default "hmac-sha256")
       --force                Overwrite on secret/algorithm conflict
       --name string          TSIG key name
-      --owner string         Owner label (default api) (default "api")
+      --owner string         API owner of the key (default: yours; api over the socket; naming one needs admin)
       --secret string        Inline TSIG secret (base64). WARNING: visible in shell history / process list; prefer --secret-file
       --secret-file string   File containing the base64 TSIG secret; preferred over --secret
 inherited: |
@@ -10246,6 +10782,19 @@ long: |
   
   Re-exporting into a directory MERGES: entries for keys not covered by this
   run are left in place, so several exports can populate one directory.
+  
+  With --format jwk (DNSSEC and SIG(0)) each private key is written as a JWK
+  in K<name>+<alg>+<keyid>.jwk instead of a .private file. A key that has no
+  JWK form -- an algorithm without one, or an ML-DSA key stored without its
+  seed (by a tdns release before the seed form) -- fails the run; such a key
+  can still be exported with --format pem or --format bind, or replaced through
+  a rollover. --skip-unsupported leaves such keys out instead: it prints one
+  WARNING line per key on stderr (zone, keyid, algorithm, reason) and a closing
+  line with the number of keys NOT written by this run, and still exits 0; files
+  already in the directory from an earlier export are left as they are. A key written as
+  a JWK with algorithm 200 or 201 (ML-DSA-65/-87, the dnssec-algorithms
+  registry's numbers, not IANA's) gets a WARNING on stderr; the export
+  succeeds.
 flags: |
       --dest string        Directory to write keys and manifest to
       --key stringArray    TSIG key name to include (repeatable)
@@ -10326,7 +10875,7 @@ short: Generate a new TSIG key and add it to the keystore
 flags: |
       --algorithm string   HMAC algorithm (default "hmac-sha256")
       --name string        TSIG key name
-      --owner string       Owner label (default api) (default "api")
+      --owner string       API owner of the key (default: yours; api over the socket)
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -10347,7 +10896,7 @@ flags: |
       --force           Overwrite all secret/algorithm conflicts
       --format string   Key syntax: bind or nsd (default "bind")
       --interactive     Prompt per conflict before overwriting
-      --owner string    Owner label for imported keys (default "api")
+      --owner string    API owner of the new keys (default: yours; api over the socket)
   -v, --verbose         List per-key disposition
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -10388,10 +10937,10 @@ inherited: |
 
 === tdns-mpcli signer keystore tsig setowner
 use: setowner
-short: Change owner on an api-origin TSIG key
+short: Change the API owner of an api-origin TSIG key
 flags: |
       --name string    TSIG key name
-      --owner string   New owner label
+      --owner string   New API owner
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -10640,6 +11189,75 @@ inherited: |
   -v, --verbose         verbose output
   -z, --zone string     zone name
 
+=== tdns-mpcli signer truststore sig0 revalidate
+use: revalidate
+short: Verify a child SIG(0) key that is not trusted again, now
+long: |
+  Run the verification a child's re-bootstrap starts, at once: look for the
+  child's KEY where the delegation policy says to (at the apex, at the signal
+  names of its nameservers) and trust it if it is found and validates. Clears a
+  recorded validation failure first.
+  
+  For a key whose verification failed and whose publication has since been fixed.
+  A child's own re-bootstrap is refused for a while after a verification ends;
+  this is not. Unlike "trust", which trusts a key without looking at it, this
+  trusts it only if the verification accepts it.
+flags: |
+      --keyid int   Keyid of the child SIG(0) key to verify again
+inherited: |
+  -c, --child string    Name of child SIG(0) key
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli signer truststore sig0 tombstone
+use: tombstone
+short: List or clear the child SIG(0) keys their children have retired
+long: |
+  A child SIG(0) key that the child's own trusted UPDATE deletes is kept as a
+  tombstone, and the same key is refused if anything tries to add it again: a
+  self-signed upload, a key found in DNS, an operator's add. A new key is not
+  affected, even one with the same keyid. Tombstones do not expire; "clear"
+  removes them deliberately, by the child's name and keyid (every tombstone of
+  that child with that keyid), after which the key can be added like any new key.
+inherited: |
+  -c, --child string    Name of child SIG(0) key
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli signer truststore sig0 tombstone clear
+use: clear
+short: Clear the tombstones of a child's SIG(0) keyid, so that the key can be added again
+flags: |
+      --keyid int   Keyid of the tombstoned child SIG(0) key
+inherited: |
+  -c, --child string    Name of child SIG(0) key
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli signer truststore sig0 tombstone list
+use: list
+short: List the tombstoned child SIG(0) keys
+inherited: |
+  -c, --child string    Name of child SIG(0) key
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
 === tdns-mpcli signer truststore sig0 trust
 use: trust
 short: Declare a child SIG(0) public key in the keystore as trusted
@@ -10688,13 +11306,13 @@ flags: |
       --options strings           Zone options (comma-separated; secondary zones — primaries take options from the template)
       --primaries strings         Primary (upstream) addresses [host:port], comma-separated (secondary zones)
       --primary-key string        Primary TSIG key name applied to all primaries (NOKEY for none) (default "NOKEY")
-      --template string           Config template for a primary zone (must carry dynamiczones: true)
+      --template string           Config template (must carry dynamiczones: true): a primary's whole config, a secondary's outbound settings (downstreams, notify). Default: the server's default-template for the zone type
       --transfer-src strings      Source address(es) to bind for this zone's outbound transfers (IP only, one per family)
       --tsig-algo string          Inline TSIG algorithm (default hmac-sha256)
       --tsig-name string          Inline TSIG key name; created in keystore if absent and applied to keyless primaries (secondary) or keyless downstreams (primary)
       --tsig-secret string        Inline TSIG secret (base64). WARNING: visible in shell history / process list; prefer --tsig-secret-file
       --tsig-secret-file string   File containing the inline TSIG secret (base64); preferred over --tsig-secret
-      --type string               Zone type: secondary (default) or primary (requires --template) (default "secondary")
+      --type string               Zone type: secondary (default) or primary (needs a template: --template, or the server's default-template for primaries) (default "secondary")
   -z, --zone string               Zone to add
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -11519,11 +12137,13 @@ inherited: |
 
 === tdns-mpcli signer zone modify
 use: modify
-short: Modify a dynamic (API-managed) zone's primary or options
+short: Modify a dynamic (API-managed) zone's primary, options or template
 flags: |
+      --clear-template            Remove the zone's template, and the outbound settings it gave the zone
       --options strings           Zone options (comma-separated)
       --primaries strings         New primary (upstream) addresses [host:port], comma-separated
       --primary-key string        New primary TSIG key name applied to all primaries (NOKEY for none) (default "NOKEY")
+      --template string           Set or replace the zone's template (outbound settings: downstreams, notify); omit to keep it
       --transfer-src strings      Replace the zone's outbound-transfer source address(es); omit to leave unchanged
       --tsig-algo string          Inline TSIG algorithm (default hmac-sha256)
       --tsig-name string          Inline TSIG key name; created in keystore if absent (existing keys cannot be rotated here)
@@ -11765,6 +12385,28 @@ short: Request re-loading a zone
 flags: |
   -e, --error            wait for reload to complete and report any parse errors
       --timeout string   how long to wait for reload when --error is set (e.g. 10s, 2m) (default "10s")
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -F, --force           force operation
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli signer zone setowner
+use: setowner <zone> <api-owner>
+short: Set the API owner of a zone created over the API (admin)
+long: |
+  Hand a zone created over the API (zone add, catalog create) to a
+  certificate client of the access file, or back to the operators:
+  
+    zone setowner example.com. cert:provisioner
+    zone setowner example.com. api
+  
+  A zone in the config file has its API owner set with api-owner: in
+  its config, and a catalog member has its catalog zone's. Admin only:
+  run it over the daemon's local socket.
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output

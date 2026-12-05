@@ -210,7 +210,7 @@ func (w *signerWire) ParentDS(zone string) (map[uint16]bool, time.Duration, bool
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	qname := dns.Fqdn(zone)
-	servers, ok := imr.Cache.ServersFor(qname, dns.TypeDS)
+	servers, ok := imr.ServersFor(qname, dns.TypeDS)
 	if !ok {
 		return nil, 0, false
 	}
