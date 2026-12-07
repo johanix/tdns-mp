@@ -38,8 +38,10 @@ func (conf *Config) leaderKeySetup(ctx context.Context, zone ZoneName, elected b
 	if applies, why := keySetupApplies(zd, lem.localID); !applies {
 		lgAgent.Info("onLeaderElected: "+why, "zone", zone)
 		// a zone not loaded yet has no option: its first load runs the
-		// set-up this lead skipped (electAtFirstLoad, #407)
-		if !zd.Options[tdns.OptParentSync] {
+		// set-up this lead skipped (electAtFirstLoad, #407). The answer
+		// says so from the read it made: a second read could see the
+		// option the first load has set meanwhile, and note nothing.
+		if why == keySetupNoOption {
 			lem.noteKeySetupSkipped(zone)
 		}
 		return nil
@@ -80,12 +82,19 @@ func (conf *Config) leaderKeySetup(ctx context.Context, zone ZoneName, elected b
 	// it (keyPending, S14)
 	defer conf.InternalMp.CatchUp.keyCheck(zone)
 	// A renewal of a lead whose poll of this key has ended in this process,
-	// with the key published, changes nothing: no publication again and no
-	// poll, whatever the poll's outcome. A new lead, a new or taken key, and
-	// a restart publish and poll as before.
-	_, _, ended := conf.InternalMp.keyPolls.state(zone)
-	if renewalKeepsKey(zk, ended, lem.LeadStart(zone)) {
-		lgAgent.Info("a renewal of the lead keeps the zone's SIG(0) key as it is: published, and bootstrapped in this lead",
+	// or still runs, with the key published, changes nothing: no publication
+	// again and no poll, whatever the poll's outcome. A new lead, a new or
+	// taken key, and a restart publish and poll as before. A poll that runs
+	// may be the one the zone's first load started (#407): a second set-up
+	// meanwhile would hand the combiner the KEY again and poll twice.
+	leadStart := lem.LeadStart(zone)
+	_, _, polled := conf.InternalMp.keyPolls.state(zone)
+	how := "bootstrapped in this lead"
+	if conf.InternalMp.keyPolls.pollRuns(zone, zk.held.keyid, leadStart) {
+		polled, how = keyPollEnd{keyid: zk.held.keyid, leadStart: leadStart}, "its poll in this lead runs"
+	}
+	if renewalKeepsKey(zk, polled, leadStart) {
+		lgAgent.Info("a renewal of the lead keeps the zone's SIG(0) key as it is: published, and "+how,
 			"zone", zone, "keyid", zk.held.keyid)
 		// a location the zone has gained since, at-ns once HSYNC3 is added,
 		// gets the KEY with no new poll: the take-up after the transition

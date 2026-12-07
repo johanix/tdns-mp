@@ -45,9 +45,7 @@ func newFirstLoadRig(t *testing.T, zone string) *firstLoadRig {
 	t.Cleanup(func() { stopElectionTimers(kr.lem) })
 	// The poll runs until the test ends, as one that waits for the KEY to be
 	// served and for the parent's word does. A second set-up in the lead
-	// meanwhile would hand the combiner the KEY again and start a second
-	// poll: a renewal keeps the key only once a poll of the lead has ended
-	// (renewalKeepsKey).
+	// meanwhile keeps the key as it is (pollRuns).
 	kr.conf.InternalMp.keyPoll = func(ctx context.Context, _ ZoneName, _ string, keyid uint16, _ uint8) {
 		kr.polls <- keyid
 		<-ctx.Done()
@@ -146,6 +144,12 @@ func (r *firstLoadRig) firstLoad() {
 	r.lem.electAtFirstLoad(r.mpzd.ZoneData)
 }
 
+// skippedRuns is how many times the first load has run the set-up that
+// the lead skipped.
+func (r *firstLoadRig) skippedRuns() int {
+	return strings.Count(r.alog.String(), "the key set-up that this agent's lead skipped runs now")
+}
+
 func (r *firstLoadRig) keySent(t *testing.T, what string) {
 	t.Helper()
 	got, ok := recvWithin(r.toCombiner, 5*time.Second)
@@ -157,9 +161,11 @@ func (r *firstLoadRig) keySent(t *testing.T, what string) {
 	}
 }
 
+// keyNotSent waits longer than the reliable queue takes to hand a message
+// on: it passes over its queue once a second.
 func (r *firstLoadRig) keyNotSent(t *testing.T, what string) {
 	t.Helper()
-	if got, ok := recvWithin(r.toCombiner, 300*time.Millisecond); ok {
+	if got, ok := recvWithin(r.toCombiner, 2500*time.Millisecond); ok {
 		t.Fatalf("%s: the combiner was handed the KEY again: %+v\n%s", what, got, r.alog)
 	}
 }
@@ -198,7 +204,8 @@ func TestAZoneLedBeforeItsFirstLoadGetsItsKeySetUpAtTheFirstLoad(t *testing.T) {
 // lead's set-up that ran once the option was on (a beat's set-up that ran
 // late), a first load run twice (a reload's new zone data), and the same
 // term heard again just after the first load each leave the KEY and its
-// poll as they are: one publication, one poll.
+// poll as they are: one publication, one poll. The first load runs no
+// set-up then, and asks for no sync.
 func TestTheFirstLoadDoesNotRepeatTheKeySetupOfTheSameLead(t *testing.T) {
 	t.Run("lead set-up after the option", func(t *testing.T) {
 		r := newFirstLoadRig(t, "late.setup.firstload.example.")
@@ -215,6 +222,9 @@ func TestTheFirstLoadDoesNotRepeatTheKeySetupOfTheSameLead(t *testing.T) {
 		r.firstLoad()
 		r.keyNotSent(t, "the first load after the lead's set-up")
 		r.notPolled(t, "the first load after the lead's set-up")
+		if n := r.skippedRuns(); n != 0 {
+			t.Errorf("the first load after the lead's set-up ran the set-up again (%d times)\n%s", n, r.alog)
+		}
 	})
 
 	t.Run("first load twice, then the same term again", func(t *testing.T) {
@@ -228,6 +238,9 @@ func TestTheFirstLoadDoesNotRepeatTheKeySetupOfTheSameLead(t *testing.T) {
 		r.firstLoad()
 		r.keyNotSent(t, "a second first load")
 		r.notPolled(t, "a second first load")
+		if n := r.skippedRuns(); n != 1 {
+			t.Errorf("two first loads ran the skipped set-up %d times, want once\n%s", n, r.alog)
+		}
 
 		r.gossipLead(7, r.us)
 		if err, ok := recvWithin(r.setUps, 300*time.Millisecond); ok {
@@ -263,5 +276,61 @@ func TestASkippedKeySetupRunsOnlyForTheLeadThatSkippedIt(t *testing.T) {
 		r.lem.electAtFirstLoad(r.mpzd.ZoneData) // the option stays off
 		r.keyNotSent(t, "the first load of a zone whose owner syncs")
 		r.notPolled(t, "the first load of a zone whose owner syncs")
+	})
+}
+
+// A renewal of the lead while the poll that the first load's set-up started
+// still runs leaves the KEY and the poll as they are: one publication and
+// one poll, as before #407, when the renewal's set-up was the lead's first.
+// A new lead publishes the key and polls anew, whatever runs of the old
+// lead's poll.
+func TestARenewalWhileTheFirstLoadsPollRunsKeepsTheKey(t *testing.T) {
+	t.Run("renewal", func(t *testing.T) {
+		r := newFirstLoadRig(t, "renewal.firstload.example.")
+		r.gossipLead(7, r.us)
+		r.setUpReturned(t, "the lead taken from gossip")
+		r.firstLoad()
+		r.keySent(t, "the first load")
+		r.polled(t, "the first load")
+		lead := r.lem.LeadStart(r.zone)
+
+		r.gossipLead(8, r.us)
+		if err := r.setUpReturned(t, "the renewal"); err != nil {
+			t.Fatalf("the renewal's set-up: %v", err)
+		}
+		if got := r.lem.LeadStart(r.zone); lead == 0 || got != lead {
+			t.Fatalf("precondition: the renewal is of the same lead, %d, not %d", lead, got)
+		}
+		r.keyNotSent(t, "the renewal while the poll runs")
+		r.notPolled(t, "the renewal while the poll runs")
+		if !strings.Contains(r.alog.String(), "a renewal of the lead keeps the zone's SIG(0) key as it is: published, and its poll in this lead runs") {
+			t.Errorf("the renewal did not say that it keeps the key whose poll runs\n%s", r.alog)
+		}
+	})
+
+	t.Run("new lead", func(t *testing.T) {
+		r := newFirstLoadRig(t, "newlead.firstload.example.")
+		r.gossipLead(7, r.us)
+		r.setUpReturned(t, "the lead taken from gossip")
+		r.firstLoad()
+		r.keySent(t, "the first load")
+		r.polled(t, "the first load")
+		lead := r.lem.LeadStart(r.zone)
+
+		r.gossipLead(8, r.them)
+		if r.lem.IsLeader(r.zone) {
+			t.Fatal("this agent still leads the zone after a newer term names the other provider")
+		}
+		r.gossipLead(9, r.us)
+		if err := r.setUpReturned(t, "the new lead"); err != nil {
+			t.Fatalf("the new lead's set-up: %v", err)
+		}
+		if got := r.lem.LeadStart(r.zone); got == 0 || got == lead {
+			t.Fatalf("precondition: a new lead, not %d (the first was %d)", got, lead)
+		}
+		r.keySent(t, "the new lead")
+		if keyid := r.polled(t, "the new lead"); keyid != r.key.keyid {
+			t.Errorf("the new lead's poll is of key %d, want the zone's key %d", keyid, r.key.keyid)
+		}
 	})
 }

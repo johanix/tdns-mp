@@ -237,15 +237,22 @@ func (conf *Config) StartMPAgent(ctx context.Context, apirouter *mux.Router) err
 	return nil
 }
 
+// keySetupNoOption is keySetupApplies' answer for a zone whose parentsync
+// option is off: one not loaded yet, or one whose owner syncs it.
+const keySetupNoOption = "zone does not have OptParentSync, skipping"
+
 // keySetupApplies: the leader's key setup is for a zone whose parentsync
 // option is on and in which this agent votes. A group's election makes its
 // winner the leader of every zone of the group; since step 8 the winner
 // votes in each of them, and the test guards against a leader record that
 // names this agent for a zone it does not vote in. For such a zone it looks
 // up no parent and asks no peer for the key.
+//
+// For a zone with no parentsync option it answers keySetupNoOption: the
+// option it read, which the leader's set-up notes a skip by (#407).
 func keySetupApplies(zd *MPZoneData, self AgentId) (bool, string) {
 	if !zd.Options[tdns.OptParentSync] {
-		return false, "zone does not have OptParentSync, skipping"
+		return false, keySetupNoOption
 	}
 	if !votesInZone(ZoneName(zd.ZoneName), self) {
 		return false, "this agent does not vote in the zone; no key setup for it"

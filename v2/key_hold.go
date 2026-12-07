@@ -59,6 +59,10 @@ type keyPollBook struct {
 	// key the parent gave no verdict on holds no sync after it
 	// (parentHoldsKey).
 	ended map[ZoneName]keyPollEnd
+	// polling: the polls that run, by the key and the lead they started in
+	// (launchKeyPoll). A renewal of that lead neither publishes the key
+	// again nor starts a second poll while one runs (pollRuns).
+	polling map[ZoneName]map[keyPollEnd]int
 	// owed: zones held with no catch-up tracker to keep the owed mark.
 	owed map[ZoneName]bool
 	// offered: when the zone's key was last offered to the parent (a poll
@@ -100,6 +104,7 @@ func (b *keyPollBook) init() {
 		b.running = map[ZoneName]int{}
 		b.unpublished = map[ZoneName]bool{}
 		b.ended = map[ZoneName]keyPollEnd{}
+		b.polling = map[ZoneName]map[keyPollEnd]int{}
 		b.owed = map[ZoneName]bool{}
 		b.logged = map[ZoneName]time.Time{}
 		b.offered = map[ZoneName]time.Time{}
@@ -167,7 +172,8 @@ func (b *keyPollBook) published(zone ZoneName) {
 // end in the lead it started in notes the key and that lead (finished): a
 // renewal of the lead keeps the key. One that returned because the lead
 // moved notes nothing: the poll did not run to its end, and a later lead,
-// or the same one taking the zone up again, polls anew.
+// or the same one taking the zone up again, polls anew. The poll no longer
+// runs (pollRuns).
 func (b *keyPollBook) pollEnded(zone ZoneName, keyid uint16, leadStart uint64, finished bool) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -176,10 +182,27 @@ func (b *keyPollBook) pollEnded(zone ZoneName, keyid uint16, leadStart uint64, f
 	if b.running[zone] > 0 {
 		b.running[zone]--
 	}
+	if polls, poll := b.polling[zone], (keyPollEnd{keyid, leadStart}); polls[poll] > 0 {
+		if polls[poll]--; polls[poll] == 0 {
+			delete(polls, poll)
+		}
+		if len(polls) == 0 {
+			delete(b.polling, zone)
+		}
+	}
 	if finished {
 		b.ended[zone] = keyPollEnd{keyid: keyid, leadStart: leadStart}
 	}
 	return b.running[zone]
+}
+
+// pollRuns: a poll of the zone's key keyid runs that started in the lead
+// leadStart (launchKeyPoll).
+func (b *keyPollBook) pollRuns(zone ZoneName, keyid uint16, leadStart uint64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.init()
+	return leadStart != 0 && b.polling[canonZone(zone)][keyPollEnd{keyid, leadStart}] > 0
 }
 
 // sentTo notes where the zone's KEY keyid went, in the lead leadStart.
@@ -238,18 +261,18 @@ func (b *keyPollBook) state(zone ZoneName) (running int, unpublished bool, ended
 	return b.running[zone], b.unpublished[zone], b.ended[zone]
 }
 
-// renewalKeepsKey: the lead is the one the zone's key was last polled in, in
-// this process, and the key is the zone's, published, and its only active
-// key. A renewal then
-// neither publishes the key again nor starts a poll, whatever that poll's
-// outcome: a parent that has lost trust in the key shows as BADKEY at the
-// next sync. A new lead (leadStart differs), a new or taken key, and a
-// restart (nothing ended in this process) publish and poll. So does a
-// renewal while another key is active: the set-up retires it, and the hold
-// waits for that.
-func renewalKeepsKey(zk *zoneKey, ended keyPollEnd, leadStart uint64) bool {
-	return zk != nil && zk.held != nil && leadStart != 0 && ended.leadStart == leadStart &&
-		ended.keyid == zk.held.keyid && len(zk.active) == 1 &&
+// renewalKeepsKey: the lead is the one the zone's key was polled in, in
+// this process (polled: the poll that ended last, or one that runs in this
+// lead), and the key is the zone's, published, and its only active key. A
+// renewal then neither publishes the key again nor starts a poll, whatever
+// that poll's outcome: a parent that has lost trust in the key shows as
+// BADKEY at the next sync. A new lead (leadStart differs), a new or taken
+// key, and a restart (nothing ended in this process) publish and poll. So
+// does a renewal while another key is active: the set-up retires it, and
+// the hold waits for that.
+func renewalKeepsKey(zk *zoneKey, polled keyPollEnd, leadStart uint64) bool {
+	return zk != nil && zk.held != nil && leadStart != 0 && polled.leadStart == leadStart &&
+		polled.keyid == zk.held.keyid && len(zk.active) == 1 &&
 		len(zk.published) == 1 && sameKey(zk.published[0], zk.held.key)
 }
 
@@ -606,14 +629,20 @@ func (conf *Config) launchKeyPoll(ctx context.Context, tk *keyPollToken, zone Zo
 		tk = b.begin(zone)
 	}
 	tk.handed = true
-	b.mu.Lock()
-	b.init()
-	b.offered[canonZone(zone)] = time.Now()
-	b.mu.Unlock()
 	var leadStart uint64
 	if lem := conf.InternalMp.LeaderElectionManager; lem != nil {
 		leadStart = lem.LeadStart(zone)
 	}
+	b.mu.Lock()
+	b.init()
+	b.offered[canonZone(zone)] = time.Now()
+	polls := b.polling[canonZone(zone)]
+	if polls == nil {
+		polls = map[keyPollEnd]int{}
+		b.polling[canonZone(zone)] = polls
+	}
+	polls[keyPollEnd{keyid, leadStart}]++
+	b.mu.Unlock()
 	b.goroutines.Add(1)
 	go func() {
 		defer b.goroutines.Done()
