@@ -111,6 +111,55 @@ func TestOldEntryNames(t *testing.T) {
 	}
 }
 
+// An entry named tdns-agent is refused, whatever its role: with role:
+// agent it would be wired as an instance of tdns-mpcli's agent, whose
+// commands skip detection with the role given and so would reach the
+// tdns-agent its config names. config list and config check say it is
+// ignored, and the wiring builds no tree for it. An instance of the agent
+// with a name of its own is still wired.
+func TestTdnsAgentEntryIsRefused(t *testing.T) {
+	const agentCfg = "/etc/tdns/tdns-agent.yaml"
+	good := tdnscli.ApiDetails{Name: "p2-agent", Role: "agent", ConfigFile: "/etc/tdns/p2/tdns-mpagent.yaml"}
+	root := &cobra.Command{Use: ToolName}
+	for _, role := range []string{"agent", "signer"} {
+		e := tdnscli.ApiDetails{Name: "tdns-agent", Role: role, ConfigFile: agentCfg}
+		rows := tdnscli.BuildListRows(root, []tdnscli.ApiDetails{e})
+		if len(rows) != 1 || rows[0].Command != "-" || !strings.HasPrefix(rows[0].Status, "ignored") {
+			t.Errorf("role %s: config list %+v, want it ignored", role, rows)
+		}
+		var out strings.Builder
+		if n := tdnscli.CheckCliConfig(&out, root, DefaultConfigFile, []tdnscli.ApiDetails{e}, nil); n == 0 {
+			t.Errorf("role %s: config check finds no problem:\n%s", role, out.String())
+		}
+	}
+	rows := tdnscli.BuildListRows(root, []tdnscli.ApiDetails{{Name: "tdns-agent", ConfigFile: agentCfg}})
+	if len(rows) != 1 || rows[0].Status != "ignored: tdns-mpcli does not drive tdns-agent" {
+		t.Errorf("no role: config list %+v, want it ignored as not driven", rows)
+	}
+	rows = tdnscli.BuildListRows(root, []tdnscli.ApiDetails{good})
+	if len(rows) != 1 || rows[0].Command != good.Name || rows[0].Status != "ok" {
+		t.Errorf("p2-agent: config list %+v, want an instance", rows)
+	}
+
+	// The wiring registers what it wires, which cannot be undone.
+	if !inChildProcess(t) {
+		return
+	}
+	warnings := tdnscli.WireInstanceTrees(root, []tdnscli.ApiDetails{
+		{Name: "tdns-agent", Role: "agent", ConfigFile: agentCfg}, good,
+	})
+	var wired []string
+	for _, c := range root.Commands() {
+		wired = append(wired, c.Name())
+	}
+	if !slices.Equal(wired, []string{good.Name}) {
+		t.Errorf("wired %v, want only %s", wired, good.Name)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], `"tdns-agent"`) {
+		t.Errorf("warnings %q, want one about tdns-agent", warnings)
+	}
+}
+
 // Each role's daemon record names the daemon's default config: the advice
 // for a missing CLI config adds that daemon, agent's is tdns-mpagent's (the
 // record replaces tdns's), and no role falls back to a tdns daemon. A

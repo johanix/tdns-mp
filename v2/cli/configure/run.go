@@ -11,7 +11,8 @@
  *   4. diff preview + top-level confirmation
  *   5. live-server gate (Spec.LiveTargets)
  *   6. generation of missing material (Spec.GenerateMaterial)
- *   7. atomic write + backup of every changed file
+ *   7. atomic write + backup of every changed file (a CreateOnly
+ *      file is created atomically, never replaced)
  *
  * State is passed opaquely as `any` — the app owns the shape.
  * The library never inspects it.
@@ -60,7 +61,9 @@ type Spec struct {
 
 	// CreateOnly are paths of Paths the flow writes only when they do
 	// not exist: an existing one is left as it is, whatever RenderAll
-	// gives for it. For a file other tools maintain once it is there.
+	// gives for it, and so is one that appears while the flow runs
+	// (the write checks again, atomically). For a file other tools
+	// maintain once it is there.
 	CreateOnly []string
 }
 
@@ -131,6 +134,10 @@ func run(spec Spec, w io.Writer, in *bufio.Reader) error {
 			Path:   path,
 			OldTxt: existing[path],
 			NewTxt: newTxt,
+			// Absent when read, but another tool may create it
+			// before the write (config add, while the interview
+			// runs): the write replaces no file.
+			CreateOnly: slices.Contains(spec.CreateOnly, path),
 		})
 	}
 

@@ -76,6 +76,14 @@ func init() {
 	// tdns-mpagent: an entry named tdns-agent is a tdns-agent's, not an old
 	// name of this agent's.
 	tdnscli.RegisterOldEntryName("tdns-agent", "")
+	// And it is refused: it is the entry of a role tdns-mpcli does not
+	// drive (not in ToolRoles), as tdns's auth's is. With no role: it is
+	// ignored as not this tool's; with a role: (agent, say) it is an
+	// instance whose name is that entry's, refused, and no tree is wired
+	// for it. Wired, its commands would read the daemon config with the
+	// role as given, which skips detection, and reach the tdns-agent that
+	// config names.
+	tdnscli.RegisterRole("tdns-agent", "tdns-agent")
 
 	for role, newTree := range instanceRoles {
 		tdnscli.RegisterInstanceRole(role, newTree)
