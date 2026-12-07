@@ -6,12 +6,13 @@ require (
 	github.com/go-jose/go-jose/v4 v4.1.4
 	github.com/gookit/goutil v0.6.15
 	github.com/gorilla/mux v1.8.1
-	github.com/johanix/tdns-transport/v2 v2.0.0-20261030115520-cd8ea1feb883
-	github.com/johanix/tdns/v2 v2.0.0-20261109224453-6633c2768ee3
-	github.com/johanix/tdns/v2/cache v0.0.0-20261109224453-6633c2768ee3
-	github.com/johanix/tdns/v2/cli v0.0.0-20261109224453-6633c2768ee3
-	github.com/johanix/tdns/v2/core v0.0.0-20261109224453-6633c2768ee3
-	github.com/johanix/tdns/v2/edns0 v0.0.0-20261109224453-6633c2768ee3
+	github.com/johanix/tdns-transport/v2 v2.0.0-20261206213447-2952eb1ab208
+	github.com/johanix/tdns/v2 v2.0.0-20261207135130-3781f0e51109
+	github.com/johanix/tdns/v2/cache v0.0.0-20261207135130-3781f0e51109
+	github.com/johanix/tdns/v2/cli v0.0.0-20261207135130-3781f0e51109
+	github.com/johanix/tdns/v2/core v0.0.0-20261207135130-3781f0e51109
+	github.com/johanix/tdns/v2/edns0 v0.0.0-20261207135130-3781f0e51109
+	github.com/johanix/tdns/v2/imr v0.0.0-20261207135130-3781f0e51109
 	github.com/miekg/dns v1.1.72
 	github.com/mitchellh/mapstructure v1.5.0
 	github.com/ryanuber/columnize v2.1.2+incompatible
@@ -34,7 +35,8 @@ require (
 	github.com/gookit/color v1.5.4 // indirect
 	github.com/hashicorp/hcl v1.0.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
-	github.com/johanix/dnssec-algorithms v0.0.0-20260916121050-4d74f086374b // indirect
+	github.com/johanix/dnssec-algorithms v0.0.0-20261111143226-7198849ded4b // indirect
+	github.com/johanix/tdns/v2/algorithms v0.0.0-20261207135130-3781f0e51109 // indirect
 	github.com/leodido/go-urn v1.4.0 // indirect
 	github.com/magiconair/properties v1.8.7 // indirect
 	github.com/mattn/go-colorable v0.1.12 // indirect
@@ -65,5 +67,5 @@ require (
 	zgo.at/termtext v1.5.0 // indirect
 )
 
-// Pinned at johanix/dns v1.1.72-johanix.4, the fork version tdns/v2 uses.
-replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.4
+// Pinned at johanix/dns v1.1.72-johanix.6, the fork version tdns/v2 uses.
+replace github.com/miekg/dns => github.com/johanix/dns v1.1.72-johanix.6

@@ -209,13 +209,16 @@ type LeaderElectionManager struct {
 	configuredPeersFunc  func(zone ZoneName) int         // returns count of configured peers for a zone
 	onLeaderElected      func(zone ZoneName) error       // called when local agent wins election
 	onZoneJoined         func(zone ZoneName) error       // called when a zone joins a group the local agent already leads
+	onKeyLocations       func(zone ZoneName) error       // called when a zone this agent leads changes its active instructions (zoneChanged)
+	onSkippedKeySetup    func(zone ZoneName) error       // runs at a zone's first load the key set-up its lead skipped (SetOnSkippedKeySetup, #407)
 	onZoneLeft           func(zone ZoneName) bool        // ends what is scheduled for the parent of a zone that left its group (step 8)
 	onZoneRegrouped      func(zone ZoneName)             // called when a zone enters a provider group, whoever leads it (SetOnZoneRegrouped)
 	onLeaderNamed        func()                          // called when an election names a leader, this agent or another (SetOnLeaderNamed)
 	onLeadLost           func(hold uint64)               // called when another agent takes a lead this agent held (SetOnLeadLost)
 	gateExcused          func(groupHash string) []string // the members a group's election leaves out (SetGateExcused, plan S7)
 	keySetups            sync.Map                        // ZoneName -> *sync.Mutex: one SIG(0) key setup per zone at a time (inKeySetup)
-	hooks                sync.WaitGroup                  // the callbacks that run in goroutines of their own (onLeadLost, onLeaderNamed), until each has returned
+	skippedKeySetups     sync.Map                        // ZoneName -> uint64: the lead whose key set-up the zone's missing parentsync option skipped (noteKeySetupSkipped)
+	hooks                sync.WaitGroup                  // the callbacks that run in goroutines of their own (onLeadLost, onLeaderNamed, onSkippedKeySetup), until each has returned
 	providerGroupMgr     *ProviderGroupManager
 }
 
@@ -246,15 +249,21 @@ type DsyncSchemeInfo struct {
 
 // ParentSyncStatus holds on-demand status information about parent delegation sync for a zone.
 type ParentSyncStatus struct {
-	Zone          ZoneName  `json:"zone"`
-	Leader        AgentId   `json:"leader"`
-	LeaderExpiry  time.Time `json:"leader_expiry"`
-	ElectionTerm  uint64    `json:"election_term"`
-	IsLeader      bool      `json:"is_leader"`
-	KeyAlgorithm  string    `json:"key_algorithm,omitempty"`
-	KeyID         uint16    `json:"key_id,omitempty"`
-	KeyRR         string    `json:"key_rr,omitempty"`
-	ApexPublished bool      `json:"apex_published"`
+	Zone         ZoneName  `json:"zone"`
+	Leader       AgentId   `json:"leader"`
+	LeaderExpiry time.Time `json:"leader_expiry"`
+	ElectionTerm uint64    `json:"election_term"`
+	IsLeader     bool      `json:"is_leader"`
+	// Standing is this agent's standing in the zone, as zone mplist's This
+	// column names it; NoVote: it does not vote there, and knows the
+	// leader from gossip (plan S15). Empty and false for a zone with no
+	// HSYNC3 records.
+	Standing      string `json:"standing,omitempty"`
+	NoVote        bool   `json:"no_vote,omitempty"`
+	KeyAlgorithm  string `json:"key_algorithm,omitempty"`
+	KeyID         uint16 `json:"key_id,omitempty"`
+	KeyRR         string `json:"key_rr,omitempty"`
+	ApexPublished bool   `json:"apex_published"`
 	// ApexKeys: how many KEY records the apex carries. More than one is no
 	// zone key at all (step 7b): an operator has to leave one.
 	ApexKeys        int               `json:"apex_keys,omitempty"`

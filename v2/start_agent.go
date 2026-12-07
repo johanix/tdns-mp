@@ -63,11 +63,11 @@ func (conf *Config) StartMPAgent(ctx context.Context, apirouter *mux.Router) err
 	// initialization fails, crash early rather than get nil panics later.
 	imrActive := conf.Config.Imr.Active == nil || *conf.Config.Imr.Active
 	if imrActive {
-		if err := conf.Config.InitImrEngine(ctx, true); err != nil {
+		if err := conf.Config.InitImrEngine(ctx); err != nil {
 			log.Fatalf("IMR initialization failed: %v", err)
 		}
 		tdns.StartEngine(&tdns.Globals.App, "ImrEngine", func() error {
-			return conf.Config.ImrEngine(ctx, true)
+			return conf.Config.ImrEngine(ctx)
 		})
 		conf.warnWhileDnssecNotEnforced(ctx, lgAgent)
 	} else {
@@ -144,9 +144,8 @@ func (conf *Config) StartMPAgent(ctx context.Context, apirouter *mux.Router) err
 	tdns.StartEngine(&tdns.Globals.App, "KeyStateWorker", func() error {
 		return tdns.KeyStateWorker(ctx, conf.Config)
 	})
-	// The reader of ResignQ. SetupAgentAutoZone registers the agent's own
-	// zone for periodic re-signing on that queue; without an engine reading
-	// it the registration sat in the buffer and the zone was never renewed.
+	// The resigner. SetupAgentAutoZone puts the agent's own zone on its
+	// watchlist; without the engine running, the zone was never renewed.
 	tdns.StartEngineNoError(&tdns.Globals.App, "ResignerEngine", func() {
 		tdns.ResignerEngine(ctx, conf.Config.Internal.ResignQ)
 	})
@@ -237,15 +236,22 @@ func (conf *Config) StartMPAgent(ctx context.Context, apirouter *mux.Router) err
 	return nil
 }
 
+// keySetupNoOption is keySetupApplies' answer for a zone whose parentsync
+// option is off: one not loaded yet, or one whose owner syncs it.
+const keySetupNoOption = "zone does not have OptParentSync, skipping"
+
 // keySetupApplies: the leader's key setup is for a zone whose parentsync
 // option is on and in which this agent votes. A group's election makes its
 // winner the leader of every zone of the group; since step 8 the winner
 // votes in each of them, and the test guards against a leader record that
 // names this agent for a zone it does not vote in. For such a zone it looks
 // up no parent and asks no peer for the key.
+//
+// For a zone with no parentsync option it answers keySetupNoOption: the
+// option it read, which the leader's set-up notes a skip by (#407).
 func keySetupApplies(zd *MPZoneData, self AgentId) (bool, string) {
 	if !zd.Options[tdns.OptParentSync] {
-		return false, "zone does not have OptParentSync, skipping"
+		return false, keySetupNoOption
 	}
 	if !votesInZone(ZoneName(zd.ZoneName), self) {
 		return false, "this agent does not vote in the zone; no key setup for it"
@@ -374,7 +380,12 @@ func (conf *Config) setUpLeaderElection(ctx context.Context, mp *MultiProviderCo
 	// group's lead, or ends it where another agent leads that group.
 	lem.SetOnLeadLost(conf.stopRunsOfLostLead)
 	lem.SetOnZoneRegrouped(conf.retieRuns)
-	lem.SetOnLeaderNamed(conf.retieAllRuns)
+	// A CSYNC or KEY kept until the zone's leader is known is judged once an
+	// election names one (plan S15).
+	lem.SetOnLeaderNamed(func() {
+		conf.retieAllRuns()
+		conf.askLeaderWaits()
+	})
 	// A zone that joins a group this agent already leads is asked for the
 	// same sync: nobody else asks for it (tdns-mp #179). Its key is left as
 	// it is: the key this agent holds is published, and one it does not
@@ -399,6 +410,23 @@ func (conf *Config) setUpLeaderElection(ctx context.Context, mp *MultiProviderCo
 		}
 		conf.requestDelegationSync(ctx, string(zone), "the zone joined a provider group this agent leads")
 		return nil
+	})
+	// A lead taken before a zone's first load, from gossip after a restart
+	// inside the lease or by an election, skips the zone's key set-up: the
+	// zone has no parentsync option until its first load reads HSYNCPARAM.
+	// The first load runs that set-up, and asks for the sync (#407).
+	lem.SetOnSkippedKeySetup(func(zone ZoneName) error {
+		return conf.runSkippedKeySetup(ctx, zone)
+	})
+	// HSYNC3 added to a zone this agent leads, which says pubkey, adds the
+	// at-ns location: the KEY goes there too, with no new lead. While the
+	// zone is frozen the take-up when the transition is done sends it.
+	lem.SetOnKeyLocations(func(zone ZoneName) error {
+		err := conf.sendKeyToNewLocations(ctx, zone)
+		if errors.Is(err, errHeldDuringTransition) {
+			return nil
+		}
+		return err
 	})
 	return lem
 }
