@@ -8,14 +8,12 @@
  * file already exists, the function is a no-op. Rotation is out
  * of scope for this library.
  *
- *   - EnsureApiKey     — in-memory random string, caller persists.
  *   - EnsureJoseKeypair — writes priv + pub to disk.
  *   - EnsureTLSCert    — self-signed via openssl.
  */
 package configure
 
 import (
-	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -28,25 +26,6 @@ import (
 	"github.com/johanix/tdns-transport/v2/crypto"
 	_ "github.com/johanix/tdns-transport/v2/crypto/jose"
 )
-
-// GenerateApiKey returns a hex-encoded 32-byte random key.
-func GenerateApiKey() (string, error) {
-	buf := make([]byte, 32)
-	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("crypto/rand: %w", err)
-	}
-	return hex.EncodeToString(buf), nil
-}
-
-// EnsureApiKey returns `current` if non-empty, else a freshly
-// generated key. The caller is responsible for persisting the
-// returned value into the rendered config.
-func EnsureApiKey(current string) (string, error) {
-	if current != "" {
-		return current, nil
-	}
-	return GenerateApiKey()
-}
 
 // EnsureJoseKeypair generates a JOSE keypair at privPath (and a
 // matching pubPath derived by substituting ".priv." → ".pub.")

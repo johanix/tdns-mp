@@ -6,14 +6,12 @@ package tdnsmp
 
 import (
 	"encoding/json"
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/johanix/tdns-mp/v2/hsync"
 	"github.com/johanix/tdns-transport/v2/transport"
-	tdns "github.com/johanix/tdns/v2"
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
 )
@@ -87,7 +85,6 @@ type Agent struct {
 	*hsync.Peer // ID, Mu, Zones, Deferred, ApiMethod, DnsMethod, IsInfraPeer, LastState
 
 	InitialZone ZoneName
-	Api         *AgentApi
 	ErrorMsg    string // why the registry could not complete this agent, if it could not
 }
 
@@ -252,15 +249,6 @@ func (ar *AgentRegistry) removePeerView(peer *hsync.Peer) {
 // / Action / Desc); the alias dedupes the type.
 type DeferredAgentTask = hsync.DeferredTask
 
-type AgentApi struct {
-	Name       string
-	Client     *http.Client
-	BaseUrl    string
-	ApiKey     string
-	Authmethod string
-	ApiClient  *tdns.ApiClient
-}
-
 type AgentRegistry struct {
 	// *hsync.Registry is the engine-owned peer map + protocol methods
 	// (decision B, docs/2026-05-30 §A3), embedded as the SAME instance the
@@ -352,6 +340,7 @@ type AgentMsgPost struct {
 	Publish        *core.PublishInstruction
 	CatchUp        *CatchUp        `json:"catch_up,omitempty"` // a request for the zone's state, or its answer
 	Acting         *ActingHandover `json:"acting,omitempty"`   // a hand-over from the combiner's agent (S10)
+	Withdraw       *Withdraw       `json:"withdraw,omitempty"` // a withdrawal of another provider's records (S16)
 }
 
 type AgentMsgPostPlus struct {
