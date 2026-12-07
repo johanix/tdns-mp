@@ -405,6 +405,13 @@ func (conf *Config) setUpLeaderElection(ctx context.Context, mp *MultiProviderCo
 		conf.requestDelegationSync(ctx, string(zone), "the zone joined a provider group this agent leads")
 		return nil
 	})
+	// A lead taken before a zone's first load, from gossip after a restart
+	// inside the lease or by an election, skips the zone's key set-up: the
+	// zone has no parentsync option until its first load reads HSYNCPARAM.
+	// The first load runs that set-up, and asks for the sync (#407).
+	lem.SetOnSkippedKeySetup(func(zone ZoneName) error {
+		return conf.runSkippedKeySetup(ctx, zone)
+	})
 	// HSYNC3 added to a zone this agent leads, which says pubkey, adds the
 	// at-ns location: the KEY goes there too, with no new lead. While the
 	// zone is frozen the take-up when the transition is done sends it.

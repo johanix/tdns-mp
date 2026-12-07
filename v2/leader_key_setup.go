@@ -37,8 +37,14 @@ func (conf *Config) leaderKeySetup(ctx context.Context, zone ZoneName, elected b
 	}
 	if applies, why := keySetupApplies(zd, lem.localID); !applies {
 		lgAgent.Info("onLeaderElected: "+why, "zone", zone)
+		// a zone not loaded yet has no option: its first load runs the
+		// set-up this lead skipped (electAtFirstLoad, #407)
+		if !zd.Options[tdns.OptParentSync] {
+			lem.noteKeySetupSkipped(zone)
+		}
 		return nil
 	}
+	lem.keySetupRan(zone)
 	if elected {
 		lgAgent.Info("onLeaderElected: processing", "zone", zone)
 	} else {
@@ -274,6 +280,32 @@ func (conf *Config) sendKeyToNewLocations(ctx context.Context, zone ZoneName) er
 		return err
 	}
 	conf.InternalMp.CatchUp.keyCheck(zone)
+	return nil
+}
+
+// runSkippedKeySetup is, at a zone's first load, the key set-up that this
+// agent's present lead of the zone skipped because the zone had no
+// parentsync option yet (SetOnSkippedKeySetup, #407), and the sync with the
+// parent that the lead asked for when the zone did not sync through its
+// agents. It is what a zone that joins a group this agent leads gets
+// (onZoneJoined): the zone's key is left as it is, the key this agent holds
+// is published and polled, and one it does not hold is asked for by the key
+// rounds. The sync is asked for whatever the set-up said: while the zone's
+// key is not held, or still bootstrapped, it waits for it.
+func (conf *Config) runSkippedKeySetup(ctx context.Context, zone ZoneName) error {
+	lem := conf.InternalMp.LeaderElectionManager
+	if lem == nil || !lem.IsLeader(zone) {
+		return nil
+	}
+	lgAgent.Info("the zone's first load gave it its parentsync option: the key set-up that this agent's lead skipped runs now", "zone", zone)
+	err := conf.leaderKeySetup(ctx, zone, false)
+	if errors.Is(err, errLeadMoved) {
+		return nil // a sync asked for now would go out from nobody
+	}
+	if err != nil && !errors.Is(err, errZoneKeyNotHeld) && !errors.Is(err, errHeldDuringTransition) {
+		lgAgent.Warn("the key set-up at the zone's first load failed; the sync waits for the key", "zone", zone, "err", err)
+	}
+	conf.requestDelegationSync(ctx, string(zone), "the zone's first load gave it its parentsync option, and this agent leads it")
 	return nil
 }
 
