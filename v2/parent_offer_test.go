@@ -219,6 +219,62 @@ func TestARealFailureOnAUsableSchemeIsStillAnError(t *testing.T) {
 	}
 }
 
+// noSchemeSingleRig is the notify rig for a zone that is not
+// multi-provider (as an identity zone is) and whose parent publishes no
+// DSYNC. The parent has a nameserver the zone no longer lists, so an
+// explicit sync finds something to send. setup runs on the rig before its
+// engines start.
+func noSchemeSingleRig(t *testing.T, zone string, setup func(r *notifyRig)) *notifyRig {
+	t.Helper()
+	r := newNotifyRigWith(t, zone, "", false, func(r *notifyRig) {
+		cacheDsync(t, r, "_dsync."+r.mpzd.GetParent())
+		r.mpzd.Options[tdns.OptMultiProvider] = false
+		if setup != nil {
+			setup(r)
+		}
+	}, repeat(30*time.Millisecond, 400)...)
+	r.parent.holdsNS("ns1."+r.mpzd.ZoneName, r.oldNS)
+	return r
+}
+
+// explicitSync asks the rig's syncher for the zone's explicit sync, as the
+// identity loop does, and returns the answer.
+func (r *notifyRig) explicitSync(t *testing.T) tdns.DelegationSyncStatus {
+	t.Helper()
+	resp := make(chan tdns.DelegationSyncStatus, 1)
+	r.q <- tdns.DelegationSyncRequest{Command: "EXPLICIT-SYNC-DELEGATION", ZoneName: r.mpzd.ZoneName, ZoneData: r.mpzd.ZoneData, Response: resp}
+	select {
+	case st := <-resp:
+		return st
+	case <-time.After(10 * time.Second):
+		t.Fatal("no answer to the explicit sync")
+	}
+	return tdns.DelegationSyncStatus{}
+}
+
+// The explicit sync of a zone whose parent offers no scheme this zone can
+// use answers as tdns's own syncher does: no error, NothingSent, and the
+// reason. The identity loop tells a sync that was sent from one that was
+// not by that flag; without it, "nothing was sent" read as accepted.
+func TestAnExplicitSyncThatSendsNothingSaysSo(t *testing.T) {
+	logs := zonesLog(t)
+	r := noSchemeSingleRig(t, "nothing.single.example.", nil)
+	st := r.explicitSync(t)
+	if st.InSync {
+		t.Fatalf("the parent is in sync with the zone; the rig set up no difference: %+v", st)
+	}
+	if st.Error || !st.NothingSent || !strings.Contains(st.Msg, "nothing was sent") {
+		t.Errorf("the answer: error %v %q, nothing sent %v, msg %q; want no error, NothingSent, and the reason",
+			st.Error, st.ErrorMsg, st.NothingSent, st.Msg)
+	}
+	if n := logLines(t, logs, "WARN", msgNoScheme); n != 1 {
+		t.Errorf("the no-DSYNC warning was logged %d times, want once\n%s", n, logs)
+	}
+	if n := logLines(t, logs, "ERROR", ""); n != 0 {
+		t.Errorf("%d ERROR lines\n%s", n, logs)
+	}
+}
+
 // The SIG(0) setup of a zone that is not multi-provider, for a parent that
 // advertises no UPDATE target: one warning, no ERROR, and no key bootstrap
 // is tried, however often the setup is asked for.

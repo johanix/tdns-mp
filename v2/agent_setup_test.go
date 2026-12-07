@@ -470,6 +470,30 @@ func TestSyncIdentityDelegationTellsAnAcceptedSyncAsSent(t *testing.T) {
 	}
 }
 
+// An answer that says nothing was sent is not a sync the parent accepted:
+// the parent dropped its last usable scheme between the identity loop's
+// look and the syncher's, and the syncher says so (NothingSent), with no
+// error. The loop logs it at debug level: not "sent", and no warning of its
+// own (the syncher's look gave the one warning such a parent gets).
+func TestSyncIdentityDelegationDoesNotTellNothingSentAsSent(t *testing.T) {
+	pace := identitySyncPace{fast: identitySync.fast, interval: time.Millisecond, max: 8 * time.Millisecond, remind: time.Hour}
+	r := newIdentitySyncRig(t, "agent.nothingsent.example.", pace)
+	r.next(t).Response <- tdns.DelegationSyncStatus{NothingSent: true,
+		Msg: "the parent example. offers no delegation sync scheme this zone can use (no usable scheme); nothing was sent"}
+	r.next(t).Response <- tdns.DelegationSyncStatus{InSync: true}
+	r.ended(t, "after the parent was in sync")
+	lines := r.logged(t)
+	if len(lines) != 2 {
+		t.Fatalf("%d attempts in the log, want 2:\n%s", len(lines), r.log.String())
+	}
+	if l := lines[0]; l.Level != "DEBUG" || l.Attempt != 1 || !l.says("nothing sent; the parent offers no scheme this zone can use") {
+		t.Errorf("the answer that sent nothing is logged as %s, want \"nothing sent\" at debug level", l.line)
+	}
+	if l := lines[1]; l.Level != "INFO" || l.Attempt != 2 || !l.says("delegation in sync with the parent") {
+		t.Errorf("the second attempt is logged as %s, want the parent in sync at info level", l.line)
+	}
+}
+
 // The sync runs for as long as the parent disagrees, so it must end with
 // its context wherever it is waiting: for the next attempt, for the syncher
 // to take its ask, or for the syncher's answer.

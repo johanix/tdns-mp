@@ -327,9 +327,11 @@ func (hdb *HsyncDB) handleDelegationSyncRequest(ctx context.Context, notifyq cha
 		msg, rcode, ur, pending, err := hdb.syncDelegation(ctx, conf, notifyq, ds, syncstate, imr().Imr)
 		var none errNoUsableScheme
 		if errors.As(err, &none) {
-			// Not a failure: the answer says why nothing was sent,
-			// with no error, and nothing is retried (parent_offer.go)
+			// Not a failure: the answer says that nothing was sent,
+			// and why, with no error, as tdns's syncher answers it,
+			// and nothing is retried (parent_offer.go)
 			lg.Debug("DelegationSyncher: nothing sent", "zone", ds.ZoneName, "reason", none.Error())
+			syncstate.NothingSent = true
 			syncstate.Msg = none.Error()
 			if ds.Response != nil {
 				ds.Response <- syncstate

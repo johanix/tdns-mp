@@ -928,13 +928,17 @@ func (conf *Config) syncIdentityDelegation(ctx context.Context, zd *tdns.ZoneDat
 		// synchers answer a refusal and a failure on the way as an error,
 		// and no answer is one too (above): an answer without an error is a
 		// sync that was accepted, whether or not it carries the scheme's
-		// message. A parent without a usable scheme is not asked (above);
-		// should it drop its last scheme between that look and the
-		// syncher's, the next round's look finds it.
-		sent := !st.Error && st.Rcode == dns.RcodeSuccess
+		// message, unless it says that nothing was sent. A parent without a
+		// usable scheme is not asked (above); should it drop its last
+		// scheme between that look and the syncher's, the syncher sends
+		// nothing and says so (NothingSent), with the one warning such a
+		// parent gets, and the next round's look waits quietly.
+		sent := !st.Error && !st.NothingSent && st.Rcode == dns.RcodeSuccess
 		kv := []any{"zone", zd.ZoneName, "parent", zd.GetParent(), "attempt", attempt, "next", wait,
 			"rcode", dns.RcodeToString[int(st.Rcode)], "err", st.ErrorMsg, "answer", st.Msg}
 		switch {
+		case st.NothingSent && !st.Error:
+			lgAgent.Debug("identity zone: nothing sent; the parent offers no scheme this zone can use", kv...)
 		case !sent && !toldRefused:
 			toldRefused, quiet = true, 0
 			lgAgent.Warn("identity zone: delegation sync not accepted yet", kv...)
