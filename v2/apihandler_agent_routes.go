@@ -8,8 +8,10 @@ import (
 )
 
 // SetupMPAgentRoutes registers agent-specific API routes on the
-// existing API router. Called from main.go after SetupAPIRouter.
+// existing API router. Called from main.go after SetupAPIRouter. Their
+// roles over TCP are in mpRouteRoles.
 func (conf *Config) SetupMPAgentRoutes(ctx context.Context, apirouter *mux.Router) {
+	registerMPRouteRoles()
 	kdb := conf.Config.Internal.KeyDB
 	sr := apirouter.PathPrefix("/api/v1").Subrouter()
 	sr.HandleFunc("/agent", conf.APIagent(ctx, conf.Config.Internal.RefreshZoneCh, NewHsyncDB(kdb))).Methods("POST")
