@@ -47,11 +47,11 @@ func (conf *Config) StartMPAuditor(ctx context.Context, apirouter *mux.Router) e
 	// inbound messages.
 	imrActive := conf.Config.Imr.Active == nil || *conf.Config.Imr.Active
 	if imrActive {
-		if err := conf.Config.InitImrEngine(ctx, true); err != nil {
+		if err := conf.Config.InitImrEngine(ctx); err != nil {
 			return fmt.Errorf("IMR initialization failed: %w", err)
 		}
 		tdns.StartEngine(&tdns.Globals.App, "ImrEngine", func() error {
-			return conf.Config.ImrEngine(ctx, true)
+			return conf.Config.ImrEngine(ctx)
 		})
 		conf.warnWhileDnssecNotEnforced(ctx, lgAuditor)
 	} else {

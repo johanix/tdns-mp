@@ -67,7 +67,9 @@ afterwards that 127.0.0.1:53 no longer answers.
 `tdns-mpcli --config $RIG/tdns-mpcli.yaml p2-agent zone mplist` — every
 daemon is an instance word (`p1-agent` … `p3-signer`, `aud`); the built-in
 words address p1 and the auditor. `export TDNS_MPCLI_CONFIG=$RIG/tdns-mpcli.yaml`
-saves the `--config`.
+saves the `--config`. The management API has no API keys: tdns-mpcli
+reaches each daemon on the local admin socket the daemon serves in
+`$RIG/sock` (`apiserver.socket`), as the user who started it.
 
 ## The cells
 

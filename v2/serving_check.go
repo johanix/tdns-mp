@@ -49,7 +49,7 @@ func imrServingLookup(ctx context.Context, zone, ns string) ([]servedAnswer, err
 	}
 	var addrs []string
 	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
-		resp, err := imr.ImrQuery(ctx, ns, qtype, dns.ClassINET, nil)
+		resp, err := imr.ImrQuery(ctx, ns, qtype, dns.ClassINET)
 		if err != nil || resp == nil || resp.RRset == nil {
 			continue
 		}
@@ -70,7 +70,7 @@ func imrServingLookup(ctx context.Context, zone, ns string) ([]servedAnswer, err
 	answers := make([]servedAnswer, 0, len(addrs))
 	for _, addr := range addrs {
 		a := servedAnswer{Addr: addr}
-		rrset, rcode, _, err := imr.AuthDNSQuery(ctx, zone, dns.TypeSOA, []string{addr}, log.Default(), false)
+		rrset, rcode, err := tdns.AuthDNSQuery(zone, log.Default(), []string{addr}, dns.TypeSOA, false)
 		switch {
 		case err != nil:
 			a.Err = err
