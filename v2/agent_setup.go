@@ -797,24 +797,25 @@ var identitySync = identitySyncPace{fast: 12, interval: 15 * time.Second, max: t
 // syncIdentityDelegation brings the parent's DS for the identity zone in
 // line with the zone's keys through the schemes the parent advertises. It
 // waits for the resolver the syncher discovers the parent's DSYNC records
-// with, prepares the zone's SIG(0) key, then asks for an explicit sync and
-// repeats, at the pace of identitySync, until the analysis says the parent
-// agrees or ctx ends. It does not give up: nothing else asks for this zone
-// (tdns's zone updater re-queues a sync only after an update from outside
-// the daemon), so a parent that was unreachable, or refused the DS, for
-// longer than the fast attempts used to leave the zone without a DS until
-// the next start (tdns-mp #74).
+// with, then asks for an explicit sync and repeats, at the pace of
+// identitySync, until the analysis says the parent agrees or ctx ends. It
+// does not give up: nothing else asks for this zone (tdns's zone updater
+// re-queues a sync only after an update from outside the daemon), so a
+// parent that was unreachable, or refused the DS, for longer than the fast
+// attempts used to leave the zone without a DS until the next start
+// (tdns-mp #74).
 //
 // Before each ask it looks at what the parent offers (parentOfferOf). A
 // parent that publishes no DSYNC, or none with a scheme this zone can use,
 // is the common case (Johan, 2026-11-09): it is warned about once, nothing
 // is asked of the syncher, and the parent is looked at again once per
 // pace.recheck, at debug level, until a usable scheme appears (logged at
-// info level). The SIG(0) setup is queued only when the parent advertises
-// the UPDATE scheme's target; a parent that offers other schemes but not
-// that one is warned about once, and the sync goes on through them. When
-// nothing can be known of the parent (no resolver, a failed lookup), the
-// sync asks as it did before the look, and the syncher meets the failure.
+// info level). The SIG(0) key is prepared, and its setup queued, only when
+// the parent advertises the UPDATE scheme's target (or nothing is known of
+// it); a parent that offers other schemes but not that one is warned about
+// once, and the sync goes on through them. When nothing can be known of
+// the parent (no resolver, a failed lookup), the sync asks as it did before
+// the look, and the syncher meets the failure.
 //
 // It ends once the parent is in sync: a change of the zone's keys after
 // that is not followed up from here.
@@ -831,19 +832,21 @@ func (conf *Config) syncIdentityDelegation(ctx context.Context, zd *tdns.ZoneDat
 	if !conf.Config.Internal.ImrReady.Wait(ctx) {
 		return
 	}
-	// The zone's SIG(0) key is prepared here, before the setup is queued. The
-	// syncher is already running when the identity zone is set up, so a key
-	// prepared elsewhere while a queued setup runs could leave both generating
-	// one. In this order the setup finds the key and only bootstraps it.
-	if err := AgentSig0KeyPrep(zd, conf.Config.ParentSync, NewHsyncDB(zd.KeyDB)); err != nil {
-		lgAgent.Warn("identity zone: could not prepare the SIG(0) key; the delegation sync setup tries again", "zone", zd.ZoneName, "err", err)
-	}
 	// The UPDATE scheme signs with the zone's own SIG(0) key, and a parent
 	// accepts that key only after the bootstrap in DelegationSyncSetup. tdns
 	// queues that setup for the zones it loads (SetupZoneSync), but not for an
 	// identity zone: it is not multi-provider, and this daemon builds it
 	// itself. So it is queued here, ahead of the first sync that may use it;
 	// the syncher handles requests in order.
+	//
+	// The zone's SIG(0) key is prepared right before the setup is queued, and
+	// only then: once the parent advertises the UPDATE target the bootstrap
+	// goes to, or when nothing can be known of the parent. A parent with no
+	// UPDATE target gets no key, and the zone no KEY record, for a bootstrap
+	// that cannot happen. The syncher is already running when the identity
+	// zone is set up, so a key prepared elsewhere while a queued setup runs
+	// could leave both generating one. In this order the setup finds the key
+	// and only bootstraps it.
 	wantSetup := identityZoneUsesUpdate(zd, conf.Config.ParentSync.Schemes)
 	wait := pace.interval
 	var quiet time.Duration // waited since the last warning
@@ -863,6 +866,9 @@ func (conf *Config) syncIdentityDelegation(ctx context.Context, zd *tdns.ZoneDat
 		}
 		if wantSetup && (oerr != nil || conf.noteUpdateOffer(zd.ZoneName, off, false)) {
 			wantSetup = false
+			if err := AgentSig0KeyPrep(zd, conf.Config.ParentSync, NewHsyncDB(zd.KeyDB)); err != nil {
+				lgAgent.Warn("identity zone: could not prepare the SIG(0) key; the delegation sync setup tries again", "zone", zd.ZoneName, "err", err)
+			}
 			select {
 			case conf.Config.Internal.DelegationSyncQ <- tdns.DelegationSyncRequest{
 				Command: "DELEGATION-SYNC-SETUP", ZoneName: zd.ZoneName, ZoneData: zd}:

@@ -366,6 +366,76 @@ func TestTheIdentitySetupWaitsForTheParentsUpdateScheme(t *testing.T) {
 	}
 }
 
+// The identity zone's SIG(0) key is made, and its KEY published, only for a
+// bootstrap that can happen: right before the setup is queued, once the
+// parent advertises the UPDATE target. While the parent offers nothing, or
+// other schemes only, the zone gets no key.
+func TestTheIdentityKeyWaitsForTheParentsUpdateScheme(t *testing.T) {
+	pace := identitySyncPace{fast: identitySync.fast, interval: time.Millisecond, max: 8 * time.Millisecond,
+		remind: time.Hour, recheck: time.Millisecond}
+	none := parentOffer{parent: "example.", found: "no usable scheme; all skipped (parent example. publishes no DSYNC records)",
+		schemes: "no DSYNC records"}
+	api := parentOffer{parent: "example.", found: "will try API", usable: true, schemes: "API"}
+	update := parentOffer{parent: "example.", found: "will try UPDATE", usable: true, update: true, schemes: "UPDATE"}
+	const quietLooks = 3
+	var looks atomic.Int32
+	offer := func(context.Context, *tdns.ZoneData) (parentOffer, error) {
+		switch n := int(looks.Add(1)); {
+		case n <= quietLooks:
+			return none, nil
+		case n == quietLooks+1:
+			return api, nil
+		default:
+			return update, nil
+		}
+	}
+	r := newIdentitySyncRigWith(t, "agent.keywait.example.", pace, []string{"api", "update"}, offer)
+	keys := func() int {
+		t.Helper()
+		sak, err := r.zd.KeyDB.GetSig0Keys(r.zd.ZoneName, tdns.Sig0StateActive)
+		if err != nil {
+			t.Fatalf("GetSig0Keys(%s): %v", r.zd.ZoneName, err)
+		}
+		return len(sak.Keys)
+	}
+	take := func() tdns.DelegationSyncRequest {
+		t.Helper()
+		select {
+		case req := <-r.q:
+			return req
+		case <-time.After(5 * time.Second):
+			t.Fatal("nothing queued")
+		}
+		return tdns.DelegationSyncRequest{}
+	}
+
+	// No UPDATE target yet: the quiet looks, then the explicit sync through
+	// the API, and no key.
+	req := take()
+	if req.Command != "EXPLICIT-SYNC-DELEGATION" {
+		t.Fatalf("first request %q, want the explicit sync (no setup without an UPDATE target)", req.Command)
+	}
+	if n := keys(); n != 0 {
+		t.Errorf("%d SIG(0) key(s) made while the parent offered no UPDATE target, want none", n)
+	}
+	req.Response <- tdns.DelegationSyncStatus{Error: true, ErrorMsg: "the API call failed"}
+
+	// The parent offers UPDATE now: the key, then the setup that finds it.
+	req = take()
+	if req.Command != "DELEGATION-SYNC-SETUP" {
+		t.Fatalf("request %q once the parent offers UPDATE, want the setup", req.Command)
+	}
+	if n := keys(); n != 1 {
+		t.Errorf("%d SIG(0) key(s) when the setup was queued, want 1", n)
+	}
+	req = take()
+	if req.Command != "EXPLICIT-SYNC-DELEGATION" {
+		t.Fatalf("request %q after the setup, want the explicit sync", req.Command)
+	}
+	req.Response <- tdns.DelegationSyncStatus{InSync: true}
+	r.ended(t, "after the parent was in sync")
+}
+
 // The hourly look reads the notice maps only under the lock: note makes a
 // map on a zone's first note, from the syncher or the identity loop, while
 // the look may be running. This shows its race only under -race (make

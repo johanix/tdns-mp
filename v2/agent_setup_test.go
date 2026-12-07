@@ -253,6 +253,7 @@ type identitySyncRig struct {
 	cancel context.CancelFunc
 	log    lockedBuffer // read once done is closed; a goroutine an earlier test left may write to it too (#276)
 	asks   int
+	zd     *tdns.ZoneData
 }
 
 func newIdentitySyncRig(t *testing.T, zone string, pace identitySyncPace) *identitySyncRig {
@@ -277,6 +278,7 @@ func newIdentitySyncRigWith(t *testing.T, zone string, pace identitySyncPace, sc
 	conf.Config.ParentSync.Schemes = schemes
 	conf.InternalMp.parentOffer = offer
 	zd, _, _ := newIdentityTestZone(t, zone)
+	r.zd = zd
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
 	go func() {
