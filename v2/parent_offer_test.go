@@ -226,13 +226,17 @@ func TestASetupForAParentWithNoUpdateSchemeIsWarnedAboutOnce(t *testing.T) {
 	logs := zonesLog(t)
 	r := newNotifyRig(t, "noupdate.single.example.", "NOTIFY")
 	r.mpzd.Options[tdns.OptMultiProvider] = false
+	// each setup is asked for once the one before it has run: two setups
+	// that wait in the zone's queue together are merged into one (tdns
+	// #1002's per-parent queues), and only one would run
 	for i := 1; i <= 3; i++ {
 		r.q <- tdns.DelegationSyncRequest{Command: "DELEGATION-SYNC-SETUP", ZoneName: r.mpzd.ZoneName, ZoneData: r.mpzd.ZoneData}
-		if i > 1 {
+		if i == 1 {
+			waitLines(t, logs, "WARN", msgNoUpdate, 1)
+		} else {
 			waitLines(t, logs, "DEBUG", msgStillNoUpdate, i-1)
 		}
 	}
-	waitLines(t, logs, "DEBUG", msgStillNoUpdate, 2)
 	if n := logLines(t, logs, "WARN", msgNoUpdate); n != 1 {
 		t.Errorf("the no-UPDATE warning was logged %d times, want once\n%s", n, logs)
 	}
