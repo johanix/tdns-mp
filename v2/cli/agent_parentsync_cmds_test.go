@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -39,17 +40,18 @@ func parentSyncCLI(t *testing.T, agent http.HandlerFunc) func(args ...string) (s
 }
 
 // agentCLI is parentSyncCLI for any of the agent's commands: each run's
-// arguments follow prefix.
+// arguments follow prefix. The agent is served on a local admin socket, the
+// way tdns-mpcli reaches a daemon (the management API's TCP side is TLS with
+// pinned certificates, which a test server would have to fake).
 func agentCLI(t *testing.T, agent http.HandlerFunc, prefix ...string) func(args ...string) (string, error) {
 	t.Helper()
 	mux := http.NewServeMux()
-	mux.HandleFunc("/agent", agent)
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
+	mux.HandleFunc("/api/v1/agent", agent)
+	sock := socketServer(t, mux)
 
 	key := tdnscli.GetClientKeyFromParent("agent")
 	old, had := tdns.Globals.ApiClients[key]
-	tdns.Globals.ApiClients[key] = tdns.NewClient(key, srv.URL, "test", "X-API-Key", "insecure")
+	tdns.Globals.ApiClients[key] = tdns.NewClientWithOptions(key, "unix://"+sock, tdns.ClientOptions{})
 	t.Cleanup(func() {
 		if had {
 			tdns.Globals.ApiClients[key] = old
@@ -70,6 +72,26 @@ func agentCLI(t *testing.T, agent http.HandlerFunc, prefix ...string) func(args 
 		err := root.Execute()
 		return out.String(), err
 	}
+}
+
+// socketServer serves h on a local admin socket, as a daemon does, and
+// returns its path. Its directory is short: a socket path has a limit.
+func socketServer(t *testing.T, h http.Handler) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "mpcli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "api.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: h}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+	return sock
 }
 
 // parentSyncTestAgent is the management handler of a real agent with the
@@ -637,14 +659,15 @@ func TestTheAgentShowsAndForgetsTheZonesSerials(t *testing.T) {
 
 // The status prints what each member tells of the zone's instructions (plan
 // S5a), this agent first, with the notes the rigs read: (lags), an owner
-// error with its text, and in the Hold column its signer's hold (S6).
+// error with its text, in the Hold column its signer's hold (S6), and in
+// the CaughtUp column whether it has caught up (S18a).
 func TestThePerMemberInstructionsArePrinted(t *testing.T) {
 	heard := time.Date(2026, 10, 28, 15, 4, 2, 0, time.UTC)
 	sd := func(serial uint32) *tdnsmp.SerialDigest { return &tdnsmp.SerialDigest{Serial: serial, Digest: "d"} }
 	fortyTwo := uint32(42)
 	var b bytes.Buffer
 	printParentSyncStatus(&b, tdnsmp.ParentSyncStatus{Zone: "z.example.", InstructionMembers: []tdnsmp.MemberInstructions{
-		{Identity: "agent.alpha.example.", Self: true, Active: sd(41), Newest: sd(42), Hold: true, Crypto: true},
+		{Identity: "agent.alpha.example.", Self: true, Active: sd(41), Newest: sd(42), Hold: true, CaughtUp: true, Crypto: true},
 		{Identity: "agent.bravo.example.", Active: sd(41), Newest: sd(41), Rollover: true, Lags: true, Crypto: true, Heard: heard,
 			Error: "serial 41 told with two digests (a, b)"},
 		{Identity: "agent.delta.example.", Newest: sd(43), Alone: true, OtherDigest: &fortyTwo, Heard: heard},
@@ -652,10 +675,10 @@ func TestThePerMemberInstructionsArePrinted(t *testing.T) {
 	out := b.String()
 	wantLines(t, "status", out,
 		"Instructions, per member:",
-		"  Active  Newest  Rollover  Hold  Heard     Identity",
-		"  41      42      no        yes   -         agent.alpha.example. (this agent)",
-		"  41      41      yes       no    15:04:02  agent.bravo.example. (lags) (owner error: serial 41 told with two digests (a, b))",
-		"  -       43      no        no    15:04:02  agent.delta.example. (tells 43, which no other member holds) (another digest at 42) (payload encryption off)")
+		"  Active  Newest  Rollover  Hold  CaughtUp  Heard     Identity",
+		"  41      42      no        yes   yes       -         agent.alpha.example. (this agent)",
+		"  41      41      yes       no    no        15:04:02  agent.bravo.example. (lags) (owner error: serial 41 told with two digests (a, b))",
+		"  -       43      no        no    no        15:04:02  agent.delta.example. (tells 43, which no other member holds) (another digest at 42) (payload encryption off)")
 	wantNoControls(t, "status", out)
 }
 
