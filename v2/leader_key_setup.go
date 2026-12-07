@@ -93,7 +93,9 @@ func (conf *Config) leaderKeySetupAt(ctx context.Context, zone ZoneName, elected
 	// again and no poll, whatever the poll's outcome. A new lead, a new or
 	// taken key, and a restart publish and poll as before. A poll that runs
 	// may be the one the zone's first load started (#407): a second set-up
-	// meanwhile would hand the combiner the KEY again and poll twice. The
+	// meanwhile would hand the combiner the KEY again and poll twice. It
+	// counts only after a send of the key in this lead: a key round's offer
+	// again polls with no send (reofferZoneKey), and the set-up sends. The
 	// take-up after a freeze does not count a running poll: one that the
 	// freeze held counts as running until it returns, and leaves the key
 	// unpolled (plan S6). A publication that failed since is retried: the

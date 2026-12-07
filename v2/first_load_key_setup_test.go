@@ -376,3 +376,25 @@ func TestTheTakeUpPollsTheKeyWhileAPollIsCounted(t *testing.T) {
 		t.Errorf("the take-up's poll is of key %d, want the zone's key %d", keyid, r.key.keyid)
 	}
 }
+
+// A poll that offers the key to the parent again, with no publication
+// (reofferZoneKey), does not stand for the set-up's: the set-up that runs
+// meanwhile hands the combiner the KEY, and polls. Only a poll that follows
+// a send of the key in the lead keeps it.
+func TestAPollOnlyOfferDoesNotKeepTheKeyFromTheSetUp(t *testing.T) {
+	r := newFirstLoadRig(t, "reoffer.firstload.example.")
+	r.gossipLead(7, r.us)
+	r.setUpReturned(t, "the lead taken from gossip")
+	r.mpzd.SetRuntimeOption(tdns.OptParentSync, true)
+	// a key round's offer again of the key the zone publishes, before the
+	// first load's callback runs: a poll, and no KEY to the combiner
+	r.conf.launchKeyPoll(r.ctx, nil, r.zone, string(r.zone), r.key.keyid, r.key.key.Algorithm)
+	r.polled(t, "the offer again")
+	r.keyNotSent(t, "the offer again")
+
+	r.lem.electAtFirstLoad(r.mpzd.ZoneData)
+	r.keySent(t, "the first load while the offer's poll runs")
+	if keyid := r.polled(t, "the first load while the offer's poll runs"); keyid != r.key.keyid {
+		t.Errorf("the first load's poll is of key %d, want the zone's key %d", keyid, r.key.keyid)
+	}
+}
