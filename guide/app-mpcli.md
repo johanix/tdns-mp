@@ -18,26 +18,34 @@ every MP daemon it can talk to:
 
 ```yaml
 apiservers:
-   - name:        tdns-mpagent          # the "agent" command word
-     baseurl:     https://127.0.0.1:7054/api/v1
-     apikey:      ...
-     authmethod:  X-API-Key
-     config-file: /etc/tdns/tdns-mpagent.yaml    # for "agent config check", "agent keys"
+   - name:        agent                 # the "agent" command word
+     config-file: /etc/tdns/tdns-mpagent.yaml    # the daemon's config
      command:     /usr/local/libexec/tdns-mpagent # for "agent daemon start"
-   - name:        tdns-mpcombiner       # "combiner"
-     baseurl:     https://127.0.0.1:7055/api/v1
+   - name:        combiner
+     config-file: /etc/tdns/tdns-mpcombiner.yaml
      ...
-   - name:        tdns-mpsigner         # "signer"
-     baseurl:     https://127.0.0.1:7053/api/v1
+   - name:        signer
+     config-file: /etc/tdns/tdns-mpsigner.yaml
      ...
-   - name:        tdns-mpauditor        # "auditor", if present
-     baseurl:     https://127.0.0.1:7056/api/v1
+   - name:        auditor               # if present
+     config-file: /etc/tdns/tdns-mpauditor.yaml
      ...
 ```
 
-The `name` of each entry is the lookup key of a built-in
-command word; an entry under any other name without a
-`role:` is not reachable from those words.
+The `name` of each entry is its command word: `tdns-mpcli
+signer ...` uses the entry named `signer`. The old names
+(`tdns-mpsigner` and so on) are refused, with the rename to
+make.
+
+mpcli reaches each daemon, as root on the daemon's host,
+over the local admin socket the entry's `config-file:`
+names (by default `/var/run/tdns/<config path>.sock`),
+with no API key and no certificate. That is the only way
+in for now: the multi-provider commands are served to the
+socket only, so an entry has no `baseurl:`.
+`config-file:` is also what `config check` reads and what
+`daemon start`, `stop` and `restart` act on; they refuse
+an entry without one.
 
 `tdns-mpcli configure` generates this automatically; see
 [Quickstart](quickstart.md).
@@ -58,15 +66,12 @@ same command set as the built-in word for that role:
 
 ```yaml
 apiservers:
-   - name:    tdns-mpagent          # the built-in "agent" word
-     baseurl: https://127.0.0.1:7054/api/v1
+   - name:        agent             # the built-in "agent" word
+     config-file: /etc/tdns/tdns-mpagent.yaml
      ...
    - name:        p2-agent          # "tdns-mpcli p2-agent ..."
      role:        agent
-     baseurl:     https://127.0.0.1:7254/api/v1
-     apikey:      ...
-     authmethod:  X-API-Key
-     config-file: /etc/tdns/p2/tdns-mpagent.yaml   # for "config check", "keys"
+     config-file: /etc/tdns/p2/tdns-mpagent.yaml   # its daemon's config
      command:     /usr/local/libexec/tdns-mpagent  # for "daemon start"
    - name:        p2-signer
      role:        signer
@@ -83,9 +88,7 @@ Rules: `role:` is one of `agent`, `combiner`, `signer`,
 `auditor`; the name must not be one of those four, nor
 `version`, `configure`, `show-cmds`, `help` or `completion`, nor an
 earlier entry's name — a collision is reported on stderr
-and that entry is ignored, nothing else changes. Entries
-without `role:` behave exactly as before, so an existing
-config needs no change.
+and that entry is ignored, nothing else changes.
 
 Every command under an instance word targets that
 instance: the target is read off the command tree, never

@@ -129,7 +129,7 @@ func (e *AuditorEngine) recordSyncMsg(msg *AgentMsgPostPlus) {
 			zs.NoteProviderRole(senderID, label, isSigner)
 			detectMsgObservations(zs, senderID, msg, rrtypes)
 		}
-		e.followDistribution(zs, msg, senderID)
+		e.followDistribution(zs, msg, answeredTo(msg))
 	}
 
 	// The row's other columns already say the type, the sender and the
@@ -179,6 +179,21 @@ func (e *AuditorEngine) followDistribution(zs *AuditZoneState, msg *AgentMsgPost
 		return
 	}
 	zs.NoteDistribution(msg.DistributionID, originator, msg.Summary(), awaited)
+}
+
+// answeredTo is the member whose distribution msg is, as the members'
+// answers name it: its sender, or for the leader's withdrawal of another
+// provider's records (plan S16) the leader that delivered it. The
+// withdrawal comes in the provider's name, but the members answer the
+// leader (SynchedDataUpdate.answerTo), and their copies name the leader as
+// the originator. Followed under the provider, it would wait for a word
+// from the leader, which never confirms its own withdrawal, while the
+// copies went to a record of their own.
+func answeredTo(msg *AgentMsgPostPlus) string {
+	if msg.Withdraw != nil && msg.DeliveredBy != "" {
+		return string(msg.DeliveredBy)
+	}
+	return string(msg.OriginatorID)
 }
 
 // awaitedConfirmers is the members whose confirmation a distribution in zone

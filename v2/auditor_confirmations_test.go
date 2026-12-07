@@ -779,3 +779,102 @@ func TestTheAuditorsDistributionsAgeOut(t *testing.T) {
 		t.Errorf("%d distributions kept (the cap is %d), the followed one kept: %v", n, auditDistributionsMax, has("followed"))
 	}
 }
+
+// The leader's withdrawal of another provider's records (plan S16) reaches
+// the auditor in that provider's name, delivered by the leader. The members
+// answer the leader (SynchedDataUpdate.answerTo), and their copies name it
+// as the originator. The auditor files the withdrawal under the leader as
+// well: one record, which the members' copies complete, which waits for no
+// word from the leader on its own withdrawal, and of which no observation
+// says that it waits.
+func TestTheAuditorFollowsAWithdrawalUnderTheLeaderThatSentIt(t *testing.T) {
+	const zone = "withdrawn.audit.example."
+	const gone = "gone.agent.example."
+	const threshold = 2 * time.Minute
+	// p1 leads, p2 and p3 serve with it, and gone has a record and no role.
+	zd := seedZoneWithHSYNC3(t, zone, fleetAuditor, fleetP1, fleetP2, fleetP3, gone)
+	apex, err := zd.GetOwner(zd.ZoneName)
+	if err != nil || apex == nil {
+		t.Fatalf("apex not found for %s: %v", zd.ZoneName, err)
+	}
+	setHSYNCPARAM(apex, zd.ZoneName,
+		&core.HSYNCPARAMServers{Servers: []string{shortLabel(fleetP1), shortLabel(fleetP2), shortLabel(fleetP3)}},
+		&core.HSYNCPARAMAuditors{Auditors: []string{shortLabel(fleetAuditor)}})
+	zd.Data.Set(zd.ZoneName, *apex)
+	zd.InstallInitialSnapshot()
+	Zones.Invalidate(zd.ZoneName)
+
+	f := newAuditFleet(t)
+	f.listen(fleetP2, roleAgent)
+	f.listen(fleetP3, roleAgent)
+
+	// Each member has copied a confirmation to the auditor before, so a
+	// confirmation missing from any of them, the leader too, would count.
+	for member, originator := range map[string]string{fleetP1: fleetP2, fleetP2: fleetP1, fleetP3: fleetP1} {
+		f.peers[member].Bridge.copyConfirmationToAuditors(&RemoteConfirmationDetail{
+			OriginatingDistID: "d0", OriginatingSender: originator, Zone: zone, Status: "SUCCESS"})
+	}
+	deadline := time.Now().Add(integTestTimeout)
+	for r := f.sm.Reporters(); !r[fleetP1] || !r[fleetP2] || !r[fleetP3]; r = f.sm.Reporters() {
+		if time.Now().After(deadline) {
+			t.Fatalf("the members known to send copies are %v, want p1, p2 and p3", r)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// p1 withdraws gone's NS records; the withdrawal reaches the auditor.
+	const distID = "w1"
+	w := &Withdraw{Provider: gone, RRtype: "NS"}
+	peer, ok := f.peers[fleetP1].Bridge.PeerRegistry.Get(fleetAuditor)
+	if !ok {
+		t.Fatal("p1 does not know the auditor")
+	}
+	ctx, cancel := context.WithTimeout(f.ctx, integTestTimeout)
+	defer cancel()
+	if _, err := f.peers[fleetP1].Bridge.SendSyncWithFallback(ctx, peer, &PeerSyncRequest{
+		SenderID: fleetP1, Zone: zone, MessageType: "sync", DistributionID: distID, Timestamp: time.Now(),
+		Operations: []core.RROperation{{Operation: "replace", RRtype: "NS"}}, Withdraw: w,
+	}); err != nil {
+		t.Fatalf("the withdrawal from p1 to the auditor: %v", err)
+	}
+	f.auditorReceives()
+
+	// p2 and p3 take it and answer whom a withdrawal's answers go to: the
+	// leader that delivered it. Their copies say so.
+	u := &SynchedDataUpdate{Zone: zone, AgentId: gone, DeliveredBy: fleetP1, Withdraw: w}
+	for _, member := range []string{fleetP2, fleetP3} {
+		f.peers[member].Bridge.copyConfirmationToAuditors(&RemoteConfirmationDetail{
+			OriginatingDistID: distID, OriginatingSender: string(u.answerTo()), Zone: zone, Status: "SUCCESS",
+			RemovedRecords: []string{zone + " 3600 IN NS ns1.gone.example."}})
+	}
+	f.awaitMember(zone, fleetP1, distID, fleetP2, "confirmed")
+	f.awaitMember(zone, fleetP1, distID, fleetP3, "confirmed")
+
+	var records []AuditDistributionSummary
+	for _, d := range f.view(zone) {
+		if d.DistributionID == distID {
+			records = append(records, d)
+		}
+	}
+	if len(records) != 1 {
+		t.Fatalf("the auditor has %d records of the withdrawal, want 1, under p1: %+v", len(records), records)
+	}
+	d := records[0]
+	if d.Originator != fleetP1 || d.State != "completed" || d.Summary == "" {
+		t.Errorf("the withdrawal at the auditor = %+v; want it from p1, received, completed by p2 and p3", d)
+	}
+	var members []string
+	for _, m := range d.Members {
+		members = append(members, m.Identity)
+	}
+	if !slices.Equal(members, []string{fleetP2, fleetP3}) {
+		t.Errorf("the withdrawal's members at the auditor are %v, want p2 and p3: not the leader that sent it, nor gone", members)
+	}
+
+	runDetectorsOnce(f.sm, newDetectorRunState(), time.Now().Add(threshold+time.Minute), 90*time.Second, threshold)
+	for _, about := range []string{fleetP1, fleetP2, fleetP3, gone} {
+		if waiting, _ := waitingObservations(f.sm, zone, about); len(waiting) != 0 {
+			t.Errorf("an observation that the withdrawal waits for %s: %v", about, waiting)
+		}
+	}
+}
