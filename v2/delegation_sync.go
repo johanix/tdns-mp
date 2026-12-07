@@ -171,10 +171,10 @@ func (hdb *HsyncDB) DelegationSyncher(ctx context.Context, delsyncq chan tdns.De
 				msg, rcode, ur, pending, err := hdb.syncDelegation(ctx, conf, notifyq, ds, ds.SyncStatus, imr().Imr)
 				if err != nil {
 					if !retried() {
-						lg.Error("DelegationSyncher: error from SyncZoneDelegation, ignoring sync request", "zone", ds.ZoneName, "err", err)
+						logSyncFailed("DelegationSyncher: error from SyncZoneDelegation, ignoring sync request", ds.ZoneName, err)
 						continue
 					}
-					lg.Error("DelegationSyncher: error from SyncZoneDelegation", "zone", ds.ZoneName, "err", err)
+					logSyncFailed("DelegationSyncher: error from SyncZoneDelegation", ds.ZoneName, err)
 					conf.leaderSyncFailed(ctx, ds, err)
 					continue
 				}
@@ -320,7 +320,7 @@ func (hdb *HsyncDB) DelegationSyncher(ctx context.Context, delsyncq chan tdns.De
 				}
 				msg, rcode, ur, pending, err := hdb.syncDelegation(ctx, conf, notifyq, ds, syncstate, imr().Imr)
 				if err != nil {
-					lg.Error("DelegationSyncher: error from SyncZoneDelegation", "zone", ds.ZoneName, "err", err)
+					logSyncFailed("DelegationSyncher: error from SyncZoneDelegation", ds.ZoneName, err)
 					syncstate.Error = true
 					syncstate.ErrorMsg = err.Error()
 					syncstate.UpdateResult = ur
@@ -419,12 +419,21 @@ func (hdb *HsyncDB) syncDelegation(ctx context.Context, conf *Config, notifyq ch
 	runCtx, done := conf.delegationSyncRun(ctx, ds.ZoneName)
 	defer done()
 	// A sync cancelled at the thaw's turn (cancelParentWork) is owed until
-	// the transition is done, not retried as a failure (plan S7)
+	// the transition is done, not retried as a failure (plan S7). The error
+	// of a sync this agent cancelled carries the cause, so the syncher can
+	// tell the stop from a failure (logSyncFailed).
 	defer func() {
+		if err == nil {
+			return
+		}
 		var pw parentWorkCancelled
-		if err != nil && errors.As(context.Cause(runCtx), &pw) {
+		var lost leadLost
+		switch cause := context.Cause(runCtx); {
+		case errors.As(cause, &pw):
 			conf.syncHeld(ds.ZoneName, syncOther)
 			err = fmt.Errorf("%w: %w", pw, err)
+		case errors.As(cause, &lost):
+			err = fmt.Errorf("%w: %w", lost, err)
 		}
 	}()
 	if ownerSyncsDelegation(ds.ZoneData) {
