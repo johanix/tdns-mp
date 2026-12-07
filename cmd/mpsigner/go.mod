@@ -7,8 +7,8 @@ replace github.com/johanix/tdns-mp/v2 => ../../v2
 require (
 	github.com/johanix/dnssec-algorithms v0.0.0-20261111143226-7198849ded4b
 	github.com/johanix/tdns-mp/v2 v2.0.0-20260526134639-0f2c99fa4d2c
-	github.com/johanix/tdns/v2 v2.0.0-20261207135055-e6f09251dd8c
-	github.com/johanix/tdns/v2/algorithms v0.0.0-20261207135055-e6f09251dd8c
+	github.com/johanix/tdns/v2 v2.0.0-20261207204025-b3c10dd4fb2c
+	github.com/johanix/tdns/v2/algorithms v0.0.0-20261207204025-b3c10dd4fb2c
 	github.com/mattn/go-sqlite3 v1.14.52
 )
 
@@ -25,10 +25,10 @@ require (
 	github.com/gorilla/mux v1.8.1 // indirect
 	github.com/hashicorp/hcl v1.0.0 // indirect
 	github.com/johanix/tdns-transport/v2 v2.0.0-20261206213447-2952eb1ab208 // indirect
-	github.com/johanix/tdns/v2/cache v0.0.0-20261207135055-e6f09251dd8c // indirect
-	github.com/johanix/tdns/v2/core v0.0.0-20261207135055-e6f09251dd8c // indirect
-	github.com/johanix/tdns/v2/edns0 v0.0.0-20261207135055-e6f09251dd8c // indirect
-	github.com/johanix/tdns/v2/imr v0.0.0-20261207135055-e6f09251dd8c // indirect
+	github.com/johanix/tdns/v2/cache v0.0.0-20261207204025-b3c10dd4fb2c // indirect
+	github.com/johanix/tdns/v2/core v0.0.0-20261207204025-b3c10dd4fb2c // indirect
+	github.com/johanix/tdns/v2/edns0 v0.0.0-20261207204025-b3c10dd4fb2c // indirect
+	github.com/johanix/tdns/v2/imr v0.0.0-20261207204025-b3c10dd4fb2c // indirect
 	github.com/leodido/go-urn v1.4.0 // indirect
 	github.com/magiconair/properties v1.8.7 // indirect
 	github.com/miekg/dns v1.1.72 // indirect
