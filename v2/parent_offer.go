@@ -291,6 +291,33 @@ func (conf *Config) recheckParentOffersOnce(ctx context.Context, hdb *HsyncDB, q
 	return ctx.Err() == nil
 }
 
+// planOffersNothing takes tdns's answer to a sync whose own plan found no
+// scheme this zone can use (its planUsable) for errNoUsableScheme. That is
+// the parent dropping its last usable scheme between noUsableScheme's look
+// and tdns's: nothing was sent, and it is the same case, not a failure. The
+// zone goes on the hourly look, as noUsableScheme would have put it there,
+// with no warning of its own: tdns's plan has given it (once per zone).
+//
+// Only that answer is taken, which wraps ErrNoUsableDsync directly. The
+// sentinel deeper in the error, inside the walk's error that lists each
+// scheme's failure, is a scheme that was tried and failed (a BADKEY
+// re-bootstrap's DSYNC lookup after an UPDATE went out), and stays a
+// failure, as tdns's own syncher keeps it (nothingUsable).
+func (conf *Config) planOffersNothing(ds tdns.DelegationSyncRequest, err error) error {
+	if err == nil || errors.Unwrap(err) != tdns.ErrNoUsableDsync { // the direct wrap only
+		return err
+	}
+	off := parentOffer{found: err.Error()}
+	if ds.ZoneData != nil {
+		off.parent = ds.ZoneData.GetParent()
+	}
+	if conf != nil {
+		n := &conf.InternalMp.parentNotices
+		n.note(&n.noScheme, ds.ZoneName, off.parent, true)
+	}
+	return errNoUsableScheme{off}
+}
+
 // noUsableScheme looks at what the zone's parent offers before a sync sends
 // anything (syncDelegation). It returns errNoUsableScheme when the parent
 // offers no scheme this zone can use, and nil when it offers one or when

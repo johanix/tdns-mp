@@ -431,7 +431,8 @@ func (hdb *HsyncDB) syncDelegation(ctx context.Context, conf *Config, notifyq ch
 			return "", 0, tdns.UpdateResult{}, false, err
 		}
 		msg, rcode, ur, err = ds.ZoneData.SyncZoneDelegation(ctx, hdb.KeyDB, notifyq, syncstate, imr)
-		return msg, rcode, ur, false, err
+		// nor when it has dropped its last one since that look
+		return msg, rcode, ur, false, conf.planOffersNothing(ds, err)
 	}
 	// The owner may take the sync over while it runs: the refresh that brings
 	// the owner's word cancels runCtx (delegationSyncOwnerSyncs), which stops
@@ -490,8 +491,10 @@ func (hdb *HsyncDB) syncDelegation(ctx context.Context, conf *Config, notifyq ch
 	if err != nil || len(notifies) == 0 {
 		// A sync that failed has handed nothing over: tdns's NOTIFY sender
 		// asks for all it needs first and sends last. Should that change,
-		// what a failed sync handed over is not sent on.
-		return msg, rcode, ur, false, err
+		// what a failed sync handed over is not sent on. A parent that has
+		// dropped its last usable scheme since the look above is sent
+		// nothing, as one that offered none then.
+		return msg, rcode, ur, false, conf.planOffersNothing(ds, err)
 	}
 	if ownerSyncsDelegation(ds.ZoneData) {
 		// The zone's owner took the sync over while this sync ran: its

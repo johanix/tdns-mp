@@ -7,6 +7,7 @@ package tdnsmp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -272,6 +273,97 @@ func TestAnExplicitSyncThatSendsNothingSaysSo(t *testing.T) {
 	}
 	if n := logLines(t, logs, "ERROR", ""); n != 0 {
 		t.Errorf("%d ERROR lines\n%s", n, logs)
+	}
+}
+
+// The parent drops its last usable scheme between the syncher's look
+// (noUsableScheme) and tdns's own plan. tdns's sync then sends nothing and
+// returns ErrNoUsableDsync, with its own warning: the same case as a parent
+// that offered nothing at the look, not a failure. No ERROR, no retry and
+// no failure chain, NothingSent in the answer, and the zone on the hourly
+// look. Both of syncDelegation's paths: a zone that is not multi-provider
+// (as an identity zone is), and a multi-provider zone this agent leads.
+func TestAParentThatDropsItsLastSchemeAfterTheLookIsAQuietSkip(t *testing.T) {
+	stale := func(r *notifyRig) {
+		// the look still finds the scheme the parent has just dropped
+		r.conf.InternalMp.parentOffer = func(context.Context, *tdns.ZoneData) (parentOffer, error) {
+			return parentOffer{parent: r.mpzd.GetParent(), found: "will try NOTIFY", usable: true, schemes: "NOTIFY"}, nil
+		}
+	}
+	t.Run("not multi-provider, the explicit sync", func(t *testing.T) {
+		logs := zonesLog(t)
+		r := noSchemeSingleRig(t, "dropped.single.example.", stale)
+		st := r.explicitSync(t)
+		if st.InSync {
+			t.Fatalf("the parent is in sync with the zone; the rig set up no difference: %+v", st)
+		}
+		if st.Error || !st.NothingSent {
+			t.Errorf("the answer: error %v %q, nothing sent %v, msg %q; want no error and NothingSent",
+				st.Error, st.ErrorMsg, st.NothingSent, st.Msg)
+		}
+		if n := logLines(t, logs, "DEBUG", msgNothingSent); n != 1 {
+			t.Errorf("%d DEBUG lines %q, want 1\n%s", n, msgNothingSent, logs)
+		}
+		if n := logLines(t, logs, "ERROR", ""); n != 0 {
+			t.Errorf("%d ERROR lines\n%s", n, logs)
+		}
+		n := &r.conf.InternalMp.parentNotices
+		if got := n.rechecked(&n.noScheme); len(got) != 1 || !sameName(got[0], r.mpzd.ZoneName) {
+			t.Errorf("zones on the hourly look: %v, want %s", got, r.mpzd.ZoneName)
+		}
+	})
+	t.Run("multi-provider, the leader's sync", func(t *testing.T) {
+		logs := zonesLog(t)
+		r := newNotifyRigWith(t, "dropped.leader.example.", "", false, func(r *notifyRig) {
+			cacheDsync(t, r, "_dsync."+r.mpzd.GetParent())
+			stale(r)
+		}, repeat(30*time.Millisecond, 400)...)
+		r.parent.holdsDS()
+		r.inventory(r.ksk) // the first sync
+		waitLines(t, logs, "DEBUG", msgNothingSent, 1)
+		r.ask()
+		waitLines(t, logs, "DEBUG", msgNothingSent, 2)
+		if n := logLines(t, logs, "ERROR", ""); n != 0 {
+			t.Errorf("%d ERROR lines\n%s", n, logs)
+		}
+		if n := r.chains(); n != 0 {
+			t.Errorf("%d failure chains for a sync that sent nothing, want none", n)
+		}
+	})
+}
+
+// Only tdns's own answer for a plan with nothing usable is a quiet skip. The
+// sentinel deeper in the error, inside the walk's error that lists each
+// scheme's failure (a BADKEY re-bootstrap's DSYNC lookup after an UPDATE
+// went out), is a scheme that was tried and failed: still a failure.
+func TestOnlyAnEmptyPlanIsTakenForNoUsableScheme(t *testing.T) {
+	const zone = "plan.single.example."
+	conf := &Config{Config: &tdns.Config{}}
+	ds := tdns.DelegationSyncRequest{ZoneName: zone}
+	emptyPlan := fmt.Errorf("zone %s: %w (parent %s): %s", zone, tdns.ErrNoUsableDsync, "single.example.",
+		"no usable scheme; all skipped (parent single.example. publishes no DSYNC records)")
+	badkey := fmt.Errorf("re-bootstrap after BADKEY failed: %w",
+		fmt.Errorf("LookupDSYNCTarget: no DSYNC ANY UPDATE for %s at single.example.: %w", zone, tdns.ErrNoUsableDsync))
+	for _, tc := range []struct {
+		name  string
+		err   error
+		quiet bool
+	}{
+		{"no error", nil, false},
+		{"tdns's plan found nothing usable", emptyPlan, true},
+		{"a scheme failed with the sentinel inside", errors.Join(errors.New("UPDATE failed"), badkey), false},
+		{"another failure", errors.New("every available sync scheme failed: UPDATE failed: parent REFUSED"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := conf.planOffersNothing(ds, tc.err)
+			var none errNoUsableScheme
+			if quiet := errors.As(got, &none); quiet != tc.quiet {
+				t.Errorf("taken for no usable scheme: %v, want %v (error %v)", quiet, tc.quiet, got)
+			}
+			if !tc.quiet && got != tc.err { // the same error, unchanged
+				t.Errorf("the error was changed: %v, want %v", got, tc.err)
+			}
+		})
 	}
 }
 
