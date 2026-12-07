@@ -69,9 +69,14 @@ listeners:
    addresses:      [ '0.0.0.0:8056' ]
    transports:     [ do53 ]
 
+# The management API. tdns-mpcli, run as root on this host, reaches it
+# over the local admin socket, which needs no key or certificate (by
+# default /var/run/tdns/<this file's path>.sock; that directory must be
+# absent or mode 0700). The TCP addresses are TLS 1.3 with client
+# certificates, and turn away every client until the access file
+# (/etc/tdns/tdns-mpauditor-access.yaml) lists it.
 apiserver:
    addresses:      [ '127.0.0.1:7056' ]
-   apikey:         change-me-to-something-secret
    certfile:       /etc/tdns/certs/auditor.crt
    keyfile:        /etc/tdns/certs/auditor.key
 
