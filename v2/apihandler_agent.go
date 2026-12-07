@@ -41,8 +41,10 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 			Identity: AgentId(mp.Identity),
 		}
 
+		status := http.StatusOK
 		defer func() {
 			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
 			sanitizedResp := tdns.SanitizeForJSON(resp)
 			err := json.NewEncoder(w).Encode(sanitizedResp)
 			if err != nil {
@@ -531,6 +533,14 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 			resp.Status = "ok"
 
 		case "send-rfi":
+			id, known := tdns.ApiIdentityFrom(r.Context())
+			if why := sig0KeyRfiRefusal(id, known, &amp); why != "" {
+				lgApi.Info("agent send-rfi refused: the zone's SIG(0) key needs admin", "client", id.Name, "role", id.Role, "zone", amp.Zone)
+				status = http.StatusForbidden
+				resp.Error = true
+				resp.ErrorMsg = why
+				return
+			}
 			switch amp.MessageType {
 			case AgentMsgRfi:
 				conf.InternalMp.MsgQs.Command <- &AgentMgmtPostPlus{
@@ -861,8 +871,10 @@ func (conf *Config) APIagentDebug() func(w http.ResponseWriter, r *http.Request)
 		var amp AgentMgmtPost
 		err := decoder.Decode(&amp)
 
+		status := http.StatusOK
 		defer func() {
 			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
 			sanitizedResp := tdns.SanitizeForJSON(resp)
 			err := json.NewEncoder(w).Encode(sanitizedResp)
 			if err != nil {
@@ -883,6 +895,16 @@ func (conf *Config) APIagentDebug() func(w http.ResponseWriter, r *http.Request)
 
 		switch amp.Command {
 		case "send-notify", "send-rfi":
+			// The engine runs a send-rfi by its RFI type, whatever the
+			// message type: the zone's SIG(0) key needs admin here too.
+			id, known := tdns.ApiIdentityFrom(r.Context())
+			if why := sig0KeyRfiRefusal(id, known, &amp); why != "" {
+				lgApi.Info("agent debug send-rfi refused: the zone's SIG(0) key needs admin", "client", id.Name, "role", id.Role, "zone", amp.Zone)
+				status = http.StatusForbidden
+				resp.Error = true
+				resp.ErrorMsg = why
+				return
+			}
 			// XXX: this is a bit bass-ackwards, in the debug case we're not using
 			// amp.Command but rather amp.MessageType.
 			switch amp.MessageType {

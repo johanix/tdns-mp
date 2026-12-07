@@ -8,6 +8,7 @@
 package tdnsmp
 
 import (
+	"strings"
 	"sync"
 
 	tdns "github.com/johanix/tdns/v2"
@@ -34,7 +35,9 @@ import (
 //     reset, hello), elections, resyncs, messages to peers, caches, queues
 //     and counters.
 //   - admin: test levers that send what no honest daemon sends, schema work
-//     on the database, and erasing the auditor's record.
+//     on the database, erasing the auditor's record, and key material: the
+//     zone's SIG(0) key, which send-rfi CONFIG sig0key hands over (refused
+//     in the handlers, sig0KeyRfiRefusal), as tdns's keystore is admin.
 //
 // Every command of a route is decided by its Command alone: tdns lets a
 // route outside it declare roles per command, not per subcommand or per
@@ -63,7 +66,7 @@ var mpRouteRoles = map[string]map[string]tdns.ApiRole{
 		"hsync-send-hello":      tdns.RoleReadWrite,
 		"refresh-keys":          tdns.RoleReadWrite,
 		"resync":                tdns.RoleReadWrite,
-		"send-rfi":              tdns.RoleReadWrite,
+		"send-rfi":              tdns.RoleReadWrite, // but CONFIG sig0key needs admin (sig0KeyRfiRefusal)
 		"instructions-forget":   tdns.RoleReadWrite, // refused unless the zone is steady
 		"parentsync-election":   tdns.RoleReadWrite,
 		"parentsync-bootstrap":  tdns.RoleReadWrite,
@@ -77,7 +80,7 @@ var mpRouteRoles = map[string]map[string]tdns.ApiRole{
 		"hsync-sync-state":   tdns.RoleReadOnly,
 		"hsync-chunk-recv":   tdns.RoleReadOnly,  // not implemented: says so
 		"resync":             tdns.RoleReadWrite, // as /agent resync
-		"send-rfi":           tdns.RoleReadWrite, // as /agent send-rfi
+		"send-rfi":           tdns.RoleReadWrite, // as /agent send-rfi, CONFIG sig0key too
 		"withdraw":           tdns.RoleReadWrite, // the leader's, refused unless it holds
 		// Test levers: messages no honest daemon sends, or records sent to
 		// peers past this agent's own store.
@@ -215,4 +218,27 @@ func registerMPRouteRoles() {
 			tdns.RegisterApiRouteRoles(route, roles)
 		}
 	})
+}
+
+// sig0KeyRfiRefusal says why a send-rfi request is refused to the caller id
+// (known: the auth middleware named one), or "" when it is not. A CONFIG
+// sig0key RFI asks the zone's other voting members for the zone's SIG(0)
+// key, and their answers, private key included, are the management
+// response. Key material needs admin, as tdns's keystore does, and admin is
+// the local socket only. tdns declares a role per command, so send-rfi stays
+// read-write for the RFIs that hand over no key (agent resync --pull is a
+// SYNC RFI), and the handlers refuse this one, as tdns refuses keystore
+// tsig-mgmt add --force. No identity is not admin either. The type and the
+// subtype are matched in any case, so a spelling the engine does not take
+// today is refused too.
+func sig0KeyRfiRefusal(id tdns.ApiIdentity, known bool, amp *AgentMgmtPost) string {
+	if !strings.EqualFold(strings.TrimSpace(amp.RfiType), "CONFIG") || // not-a-name: an RFI type
+		!strings.EqualFold(strings.TrimSpace(amp.RfiSubtype), "sig0key") { // not-a-name: an RFI subtype
+		return ""
+	}
+	if known && id.Role >= tdns.RoleAdmin {
+		return ""
+	}
+	return "send-rfi CONFIG sig0key returns the zone's SIG(0) private key,\n" +
+		"so it needs admin, which only the daemon's local admin socket has"
 }

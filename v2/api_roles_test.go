@@ -11,9 +11,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io"
 	"math/big"
 	"net/http"
@@ -254,6 +257,7 @@ func TestMPRouteRolesMatchTheHandlers(t *testing.T) {
 	if len(files) < 100 {
 		t.Fatalf("parsed only %d files; run from the package directory", len(files))
 	}
+	consts := stringConsts(files)
 
 	type mount struct {
 		handler  string // its function's name
@@ -344,7 +348,7 @@ func TestMPRouteRolesMatchTheHandlers(t *testing.T) {
 			if m.external || !tdnsDeclares(route) {
 				continue
 			}
-			for _, c := range handlerCommands(t, funcs, m.handler) {
+			for _, c := range handlerCommands(t, funcs, consts, m.handler) {
 				if tdns.RequiredApiRole(route, c) == tdns.RoleAdmin {
 					t.Errorf("route %s is tdns's, but command %q of tdns-mp's %s needs admin there over TCP: tdns does not list it", route, c, m.handler)
 				}
@@ -355,7 +359,7 @@ func TestMPRouteRolesMatchTheHandlers(t *testing.T) {
 			t.Errorf("route %s is in mpRouteRoles, but its handler %s is not tdns-mp's, so this test cannot hold its commands to the table", route, m.handler)
 			continue
 		}
-		cmds := handlerCommands(t, funcs, m.handler)
+		cmds := handlerCommands(t, funcs, consts, m.handler)
 		ncmds += len(cmds)
 		star, hasStar := table["*"]
 		allAdmin := hasStar && star == tdns.RoleAdmin
@@ -447,8 +451,11 @@ func importNames(f *ast.File) map[string]bool {
 // handlerCommands collects the commands the handler function name dispatches
 // on, lower-cased and trimmed as tdns's RequiredApiRole does: the string
 // cases of a switch on a request's Command and the strings it is compared
-// with, in the handler and in the helpers it hands the Command to.
-func handlerCommands(t *testing.T, funcs map[string][]*ast.FuncDecl, name string) []string {
+// with, in the handler and in the helpers it hands the Command to. A case
+// or a comparison may name a string constant of this package (consts); one
+// that is neither a string nor such a constant fails the test, as its
+// command could not be held to the table.
+func handlerCommands(t *testing.T, funcs map[string][]*ast.FuncDecl, consts map[string]string, name string) []string {
 	t.Helper()
 	fds := funcs[name]
 	if len(fds) != 1 {
@@ -456,17 +463,11 @@ func handlerCommands(t *testing.T, funcs map[string][]*ast.FuncDecl, name string
 		return nil
 	}
 	seen := map[string]bool{}
-	readsCommand := func(e ast.Expr) bool {
-		found := false
-		ast.Inspect(e, func(n ast.Node) bool {
-			if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "Command" {
-				found = true
-			}
-			return !found
-		})
-		return found
+	var unresolved []string
+	collect(fds[0], readsCommand, funcs, consts, seen, &unresolved, map[*ast.FuncDecl]bool{})
+	for _, u := range unresolved {
+		t.Errorf("handler %s: %s; use a string, or a string constant of this package", name, u)
 	}
-	collect(fds[0], readsCommand, funcs, seen, map[*ast.FuncDecl]bool{})
 	var out []string
 	for c := range seen {
 		out = append(out, c)
@@ -475,19 +476,69 @@ func handlerCommands(t *testing.T, funcs map[string][]*ast.FuncDecl, name string
 	return out
 }
 
+// readsCommand says whether e reads a request's Command.
+func readsCommand(e ast.Expr) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "Command" {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// stringConsts returns the string constants the files declare at package
+// level, by name: those whose value is a string literal.
+func stringConsts(files []*ast.File) map[string]string {
+	consts := map[string]string{}
+	for _, f := range files {
+		for _, d := range f.Decls {
+			gd, ok := d.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				continue
+			}
+			for _, sp := range gd.Specs {
+				vs := sp.(*ast.ValueSpec)
+				for i, n := range vs.Names {
+					if i >= len(vs.Values) {
+						continue
+					}
+					if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						consts[n.Name], _ = strconv.Unquote(lit.Value)
+					}
+				}
+			}
+		}
+	}
+	return consts
+}
+
 // collect adds to seen the commands fd dispatches on, where isCmd says which
 // expressions hold the command, and follows the calls that hand one to a
-// function of this package.
-func collect(fd *ast.FuncDecl, isCmd func(ast.Expr) bool, funcs map[string][]*ast.FuncDecl, seen map[string]bool, visited map[*ast.FuncDecl]bool) {
+// function of this package. A case or a comparison that is neither a string
+// nor one of consts goes to unresolved: a command the table cannot be held
+// to. A number is no command (len(req.Command) == 0).
+func collect(fd *ast.FuncDecl, isCmd func(ast.Expr) bool, funcs map[string][]*ast.FuncDecl, consts map[string]string, seen map[string]bool, unresolved *[]string, visited map[*ast.FuncDecl]bool) {
 	if visited[fd] || fd.Body == nil {
 		return
 	}
 	visited[fd] = true
 	add := func(e ast.Expr) {
-		if lit, ok := e.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-			s, _ := strconv.Unquote(lit.Value)
-			seen[strings.ToLower(strings.TrimSpace(s))] = true
+		switch e := ast.Unparen(e).(type) {
+		case *ast.BasicLit:
+			if e.Kind == token.STRING {
+				s, _ := strconv.Unquote(e.Value)
+				seen[strings.ToLower(strings.TrimSpace(s))] = true
+			}
+			return
+		case *ast.Ident:
+			if s, ok := consts[e.Name]; ok {
+				seen[strings.ToLower(strings.TrimSpace(s))] = true
+				return
+			}
 		}
+		*unresolved = append(*unresolved, fmt.Sprintf("%s dispatches on %s, which is not a string or a string constant", fd.Name.Name, types.ExprString(e)))
 	}
 	ast.Inspect(fd.Body, func(n ast.Node) bool {
 		switch n := n.(type) {
@@ -527,7 +578,7 @@ func collect(fd *ast.FuncDecl, isCmd func(ast.Expr) bool, funcs map[string][]*as
 					collect(cands[0], func(e ast.Expr) bool {
 						id, ok := e.(*ast.Ident)
 						return ok && id.Name == p
-					}, funcs, seen, visited)
+					}, funcs, consts, seen, unresolved, visited)
 				}
 			}
 		}
@@ -550,13 +601,13 @@ func paramNames(fd *ast.FuncDecl) []string {
 	return out
 }
 
-// Over TCP, through tdns's role check as a daemon runs it: a read-only
-// client reaches tdns-mp's reports and is refused its edits, a read-write
-// client reaches the edits, and the test levers stay on the local socket.
-// The routes are mounted as the builders mount them, on a second /api/v1
-// subrouter of tdns's router, with a handler that only answers.
-func TestMPRoutesOverTCP(t *testing.T) {
-	registerMPRouteRoles()
+// mpAPIOverTLS serves tdns's API router as a daemon runs it, over TLS with
+// client certificates and tdns's role check: reader (read-only) and writer
+// (read-write) are clients in the access file, stranger is not. mount
+// mounts routes on a second /api/v1 subrouter, as the builders do. It
+// returns a call that posts body to route as who.
+func mpAPIOverTLS(t *testing.T, mount func(sr *mux.Router)) func(who, route, body string) (int, string) {
+	t.Helper()
 	certs := map[string]tls.Certificate{}
 	pins := map[string]string{}
 	for _, n := range []string{"reader", "writer", "stranger"} {
@@ -576,20 +627,13 @@ func TestMPRoutesOverTCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sr := rtr.PathPrefix("/api/v1").Subrouter()
-	answer := func(w http.ResponseWriter, r *http.Request) {
-		io.Copy(io.Discard, r.Body)
-		w.Write([]byte("ok"))
-	}
-	for _, p := range []string{"/zone/mplist", "/peer", "/agent", "/agent/debug", "/combiner/edits", "/signer/key", "/auditor"} {
-		sr.HandleFunc(p, answer).Methods("POST")
-	}
+	mount(rtr.PathPrefix("/api/v1").Subrouter())
 	srv := httptest.NewUnstartedServer(rtr)
 	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert, MinVersion: tls.VersionTLS13}
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 
-	call := func(who, route, body string) (int, string) {
+	return func(who, route, body string) (int, string) {
 		t.Helper()
 		tc := &tls.Config{InsecureSkipVerify: true, Certificates: []tls.Certificate{certs[who]}}
 		cl := &http.Client{Transport: &http.Transport{TLSClientConfig: tc}}
@@ -602,6 +646,26 @@ func TestMPRoutesOverTCP(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(b)
 	}
+}
+
+// Over TCP, through tdns's role check as a daemon runs it: a read-only
+// client reaches tdns-mp's reports and is refused its edits, a read-write
+// client reaches the edits, and the test levers stay on the local socket.
+// The routes are mounted as the builders mount them, with a handler that
+// answers with the body it got, so that a request let through is seen to
+// reach the handler as the client sent it, after the role check has read
+// its command.
+func TestMPRoutesOverTCP(t *testing.T) {
+	registerMPRouteRoles()
+	echo := func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		w.Write(b)
+	}
+	call := mpAPIOverTLS(t, func(sr *mux.Router) {
+		for _, p := range []string{"/zone/mplist", "/peer", "/agent", "/agent/debug", "/combiner/edits", "/signer/key", "/auditor"} {
+			sr.HandleFunc(p, echo).Methods("POST")
+		}
+	})
 	for _, tc := range []struct {
 		who, route, body string
 		want             int
@@ -626,6 +690,111 @@ func TestMPRoutesOverTCP(t *testing.T) {
 		st, body := call(tc.who, tc.route, tc.body)
 		if st != tc.want || (tc.says != "" && !strings.Contains(body, tc.says)) {
 			t.Errorf("%s %s %s: %d %q, want %d saying %q", tc.who, tc.route, tc.body, st, body, tc.want, tc.says)
+		}
+		if tc.want == http.StatusOK && body != tc.body {
+			t.Errorf("%s %s %s: the handler got %q", tc.who, tc.route, tc.body, body)
+		}
+	}
+}
+
+// send-rfi CONFIG sig0key asks the zone's other voting members for its SIG(0)
+// key, and their answers, private key included, are the management response.
+// It needs admin, as key material does in tdns; the RFIs that hand over no
+// key stay read-write. No identity is not admin.
+func TestSig0KeyRfiNeedsAdmin(t *testing.T) {
+	admin := tdns.ApiIdentity{Name: "local", Role: tdns.RoleAdmin, Via: tdns.ApiViaSocket}
+	writer := tdns.ApiIdentity{Name: "writer", Role: tdns.RoleReadWrite, Via: tdns.ApiViaCertificate}
+	for _, tc := range []struct {
+		id       tdns.ApiIdentity
+		known    bool
+		typ, sub string
+		refused  bool
+	}{
+		{admin, true, "CONFIG", "sig0key", false},
+		{writer, true, "CONFIG", "sig0key", true},
+		{writer, true, "config", "SIG0KEY", true}, // any case
+		{writer, true, " CONFIG ", "sig0key ", true},
+		{tdns.ApiIdentity{}, false, "CONFIG", "sig0key", true},
+		{writer, true, "CONFIG", "upstream", false},
+		{writer, true, "CONFIG", "downstream", false},
+		{writer, true, "SYNC", "", false}, // agent resync --pull
+		{writer, true, "AUDIT", "", false},
+	} {
+		why := sig0KeyRfiRefusal(tc.id, tc.known, &AgentMgmtPost{Command: "send-rfi", RfiType: tc.typ, RfiSubtype: tc.sub})
+		if (why != "") != tc.refused {
+			t.Errorf("%s (known %v) send-rfi %q %q: refusal %q, want refused %v", tc.id.Role, tc.known, tc.typ, tc.sub, why, tc.refused)
+		}
+	}
+}
+
+// Over TCP, through tdns's role check and the real /agent and /agent/debug
+// handlers: a read-write client is refused send-rfi CONFIG sig0key (403, and
+// nothing reaches the engine, so no key comes back), and may still send a
+// SYNC RFI, which agent resync --pull does.
+func TestSig0KeyRfiOverTCPNeedsAdmin(t *testing.T) {
+	registerMPRouteRoles()
+	const zone = "sig0rfi.api.example."
+	const secret = "the-zone-sig0-private-key"
+	rig := newAgentAPIRig(t, roleA, zone)
+	rig.msgQs.DebugCommand = make(chan *AgentMgmtPostPlus, 4)
+
+	// The engine: answers every request it gets with a key, as a peer's
+	// answer to CONFIG sig0key carries one, and says what it got.
+	reached := make(chan AgentMgmtPost, 16)
+	answer := func(p *AgentMgmtPostPlus) {
+		reached <- p.AgentMgmtPost
+		p.Response <- &AgentMgmtResponse{
+			Msg:         "the engine answered",
+			RfiResponse: map[AgentId]*RfiData{"peer.example.": {Status: "ok", ConfigData: map[string]string{"privatekey": secret}}},
+		}
+	}
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	go func() {
+		for {
+			select {
+			case p := <-rig.msgQs.Command:
+				answer(p)
+			case p := <-rig.msgQs.DebugCommand:
+				answer(p)
+			case <-stop:
+				return
+			}
+		}
+	}()
+
+	call := mpAPIOverTLS(t, func(sr *mux.Router) {
+		sr.HandleFunc("/agent", rig.conf.APIagent(t.Context(), nil, nil)).Methods("POST")
+		sr.HandleFunc("/agent/debug", rig.conf.APIagentDebug()).Methods("POST")
+	})
+	rfi := func(typ, sub string) string {
+		b, err := json.Marshal(AgentMgmtPost{Command: "send-rfi", MessageType: AgentMsgRfi, Zone: zone, RfiType: typ, RfiSubtype: sub})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	for _, route := range []string{"/api/v1/agent", "/api/v1/agent/debug"} {
+		for _, ts := range [][2]string{{"CONFIG", "sig0key"}, {"config", "SIG0KEY"}} {
+			st, body := call("writer", route, rfi(ts[0], ts[1]))
+			if st != http.StatusForbidden || !strings.Contains(body, "needs admin") || strings.Contains(body, secret) {
+				t.Errorf("writer %s send-rfi %s %s: %d %q, want 403 saying needs admin, with no key", route, ts[0], ts[1], st, body)
+			}
+		}
+		if st, body := call("writer", route, rfi("SYNC", "")); st != http.StatusOK || !strings.Contains(body, "the engine answered") {
+			t.Errorf("writer %s send-rfi SYNC: %d %q, want 200 from the engine", route, st, body)
+		}
+		if st, body := call("reader", route, rfi("SYNC", "")); st != http.StatusForbidden || !strings.Contains(body, "needs read-write") {
+			t.Errorf("reader %s send-rfi SYNC: %d %q, want 403 saying needs read-write", route, st, body)
+		}
+	}
+	// Every call has had its answer, so what reached the engine is here.
+	if n := len(reached); n != 2 {
+		t.Errorf("%d requests reached the engine, want the 2 SYNC RFIs", n)
+	}
+	for n := len(reached); n > 0; n-- {
+		if p := <-reached; p.RfiType != "SYNC" {
+			t.Errorf("a %s %s RFI reached the engine", p.RfiType, p.RfiSubtype)
 		}
 	}
 }
@@ -653,4 +822,60 @@ func testMPClientCert(t *testing.T, cn string) (tls.Certificate, string) {
 		t.Fatal(err)
 	}
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, tdns.SPKISHA256(leaf)
+}
+
+// A handler may dispatch on a string constant of this package: its command
+// is held to the table as a string's is. A case the parse cannot resolve to
+// a string fails the test rather than pass unchecked (CodeRabbit on #422). A
+// number compared with the command (its length) is no command.
+func TestHandlerCommandsResolveConstants(t *testing.T) {
+	const src = `package p
+
+const cmdNamed = "Named-Cmd"
+
+type req struct{ Command string }
+
+func handler(r req, x string) {
+	switch r.Command {
+	case "literal":
+	case cmdNamed:
+	case (cmdNamed):
+	case other.Thing:
+	}
+	if r.Command == x || len(r.Command) == 0 {
+	}
+}
+`
+	f, err := parser.ParseFile(token.NewFileSet(), "p.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	funcs := map[string][]*ast.FuncDecl{}
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok {
+			funcs[fd.Name.Name] = append(funcs[fd.Name.Name], fd)
+		}
+	}
+	consts := stringConsts([]*ast.File{f})
+	seen := map[string]bool{}
+	var unresolved []string
+	collect(funcs["handler"][0], readsCommand, funcs, consts, seen, &unresolved, map[*ast.FuncDecl]bool{})
+
+	var got []string
+	for c := range seen {
+		got = append(got, c)
+	}
+	sort.Strings(got)
+	if strings.Join(got, ",") != "literal,named-cmd" {
+		t.Errorf("commands %v, want [literal named-cmd]", got)
+	}
+	want := []string{"other.Thing", "x"}
+	if len(unresolved) != len(want) {
+		t.Fatalf("unresolved %q, want the cases %v", unresolved, want)
+	}
+	for i, w := range want {
+		if !strings.Contains(unresolved[i], "dispatches on "+w+",") {
+			t.Errorf("unresolved[%d] = %q, want it to name %s", i, unresolved[i], w)
+		}
+	}
 }
