@@ -30,6 +30,7 @@ import (
 	tdns "github.com/johanix/tdns/v2"
 	"github.com/johanix/tdns/v2/cache"
 	"github.com/johanix/tdns/v2/core"
+	imrcore "github.com/johanix/tdns/v2/imr"
 	"github.com/miekg/dns"
 	"github.com/spf13/viper"
 )
@@ -358,7 +359,7 @@ func newNotifyRigWith(t *testing.T, zone, scheme string, signed bool, setup func
 	zd.ParentServers = []string{r.parent.udp}
 
 	// what the DSYNC discovery and the target lookup ask the resolver for
-	imr := &tdns.Imr{Cache: cache.NewRRsetCache(log.New(io.Discard, "", 0), false, false)}
+	imr := &tdns.Imr{Imr: &imrcore.Imr{Cache: cache.NewRRsetCache(log.New(io.Discard, "", 0), false, false)}}
 	target := "dsync." + parentZone
 	cached := func(name string, rrtype uint16, rrs ...dns.RR) {
 		c := &cache.CachedRRset{Name: name, RRtype: rrtype, Context: cache.ContextNoErrNoAns,
