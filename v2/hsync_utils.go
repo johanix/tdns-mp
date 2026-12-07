@@ -1085,6 +1085,15 @@ func (mpzd *MPZoneData) hasPubcds() bool {
 	return mpzd.roles().Pubcds
 }
 
+// pubkeyHere: the zone says pubkey and its instructions carry HSYNC3, so
+// its providers' agents publish its key in zones of their own. A zone with
+// no HSYNC3 is not a multi-provider zone: tdns's use-hsyncparam publishes
+// for it, each provider on its own, and stands aside only for a copy with
+// HSYNC3 (the project owner, 2026-11-06).
+func (mpzd *MPZoneData) pubkeyHere() bool {
+	return mpzd.hasPubkey() && hasHSYNC3(mpzd.instructions())
+}
+
 // mpDataLocks is a lock per zone (canonicalName), held while the zone's
 // multi-provider data is computed and set and acted on: by a refresh
 // (MPPreRefresh) and by a hand-over (actBySignerHandover, actByHandover),
@@ -1391,16 +1400,18 @@ func (mpzd *MPZoneData) MPPreRefresh(new_zd *tdns.ZoneData, tm *MPTransportBridg
 		// step's (S12, S13). A signer that waits for its agent's hand-over
 		// signs by the signer sets it last acted by, unchanged by its copy
 		// (rule 5), and keeps its data whole when the copy drops this
-		// provider. At its first load here it has acted by none: what the
-		// config parse leaves is no data (computed), and the first load
-		// takes its copy's, so that inline-signing is on before the first
-		// publish (main_init.go).
+		// provider; those sets are kept on disk, so a restart keeps them
+		// (signer_acted.go, until P5). At its first load here it has acted by
+		// none: what the config parse leaves is no data (computed), and the
+		// first load takes its copy's, so that inline-signing is on before
+		// the first publish (main_init.go).
 		r := newMpzd.roles()
 		_, handed := actingHeld.Load().roles(mpzd.ZoneName)
-		kept := mpzd.MP.MPdata
-		waits := !handed && tdns.Globals.App.Type == AppTypeMPSigner && signerWaits(mpzd.ZoneName, newApex) && kept.computed()
+		unhanded := !handed && tdns.Globals.App.Type == AppTypeMPSigner && signerWaits(mpzd.ZoneName, newApex)
+		last, acted := signerLastActed(mpzd.ZoneName, mpzd.MP.MPdata)
+		waits := unhanded && acted
 		if waits {
-			r.KeySigners, r.DSSigners, r.KeyConfirmers, r.Signing = kept.Sets.KeySigners, kept.Sets.DSSigners, kept.Sets.KeyConfirmers, kept.Sets.Signing
+			r.KeySigners, r.DSSigners, r.KeyConfirmers, r.Signing = last.KeySigners, last.DSSigners, last.KeyConfirmers, last.Signing
 		}
 		newMpzd.populateMPdata(mp, r)
 		if !waits || newMpzd.MP.MPdata != nil {
@@ -1409,6 +1420,11 @@ func (mpzd *MPZoneData) MPPreRefresh(new_zd *tdns.ZoneData, tm *MPTransportBridg
 			mpzd.MP.MPdata = newMpzd.MP.MPdata
 			mpzd.MPOptions = newMpzd.MPOptions
 			mpzd.Unlock()
+		}
+		if unhanded {
+			if err := signerActed.Load().keep(mpzd.ZoneName, r); err != nil {
+				lg.Error("the sets the signer acts by are not kept: a restart takes its copy's", "zone", mpzd.ZoneName, "err", err)
+			}
 		}
 	}
 
