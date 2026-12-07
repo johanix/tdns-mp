@@ -2709,18 +2709,6 @@ inherited: |
   -v, --verbose         verbose output
   -z, --zone string     zone name
 
-=== tdns-mpcli agent stop
-use: stop
-short: Send stop command to the daemon
-inherited: |
-      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
-  -d, --debug           debug output
-  -H, --headers         show headers
-  -Z, --pzone string    parent zone name
-      --tcp             reach daemons over TCP even where their local admin socket can be used
-  -v, --verbose         verbose output
-  -z, --zone string     zone name
-
 === tdns-mpcli agent transaction
 use: transaction
 short: Transaction diagnostics
@@ -5114,18 +5102,6 @@ short: Send an API ping request and present the response
 flags: |
   -c, --count int   #pings to send
   -n, --newapi      use new api client
-inherited: |
-      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
-  -d, --debug           debug output
-  -H, --headers         show headers
-  -Z, --pzone string    parent zone name
-      --tcp             reach daemons over TCP even where their local admin socket can be used
-  -v, --verbose         verbose output
-  -z, --zone string     zone name
-
-=== tdns-mpcli auditor stop
-use: stop
-short: Send stop command to the daemon
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -7854,18 +7830,6 @@ inherited: |
       --tcp             reach daemons over TCP even where their local admin socket can be used
   -v, --verbose         verbose output
 
-=== tdns-mpcli combiner stop
-use: stop
-short: Send stop command to the daemon
-inherited: |
-      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
-  -d, --debug           debug output
-  -H, --headers         show headers
-  -Z, --pzone string    parent zone name
-      --tcp             reach daemons over TCP even where their local admin socket can be used
-  -v, --verbose         verbose output
-  -z, --zone string     zone name
-
 === tdns-mpcli combiner transaction
 use: transaction
 short: Transaction diagnostics
@@ -10253,18 +10217,6 @@ inherited: |
 === tdns-mpcli signer router walk
 use: walk
 short: Walk all handlers with visitor pattern
-inherited: |
-      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
-  -d, --debug           debug output
-  -H, --headers         show headers
-  -Z, --pzone string    parent zone name
-      --tcp             reach daemons over TCP even where their local admin socket can be used
-  -v, --verbose         verbose output
-  -z, --zone string     zone name
-
-=== tdns-mpcli signer stop
-use: stop
-short: Send stop command to the daemon
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output

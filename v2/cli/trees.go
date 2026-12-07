@@ -57,7 +57,6 @@ func NewAgentTree(use, role string) *cobra.Command {
 
 	c.AddCommand(
 		tdnscli.NewPingCmd(role),
-		tdnscli.NewStopCmd(role),
 		tdnscli.NewDaemonCmd(role),
 		tdnscli.NewDebugCmd(role, debugAgentLeaves(kind)...),
 		tdnscli.NewConfigCmdFor(role, kind),
@@ -91,7 +90,6 @@ func NewCombinerTree(use, role string) *cobra.Command {
 
 	c.AddCommand(
 		tdnscli.NewPingCmd(role),
-		tdnscli.NewStopCmd(role),
 		tdnscli.NewDaemonCmd(role),
 		tdnscli.NewDebugCmd(role),
 		combinerConfigCmd(role, kind),
@@ -146,7 +144,6 @@ func NewSignerTree(use, role string) *cobra.Command {
 
 	c.AddCommand(
 		tdnscli.NewPingCmd(role),
-		tdnscli.NewStopCmd(role),
 		tdnscli.NewDaemonCmd(role),
 		tdnscli.NewDebugCmd(role),
 		tdnscli.NewConfigCmdFor(role, kind),
@@ -200,7 +197,6 @@ func NewAuditorTree(use, role string) *cobra.Command {
 
 	c.AddCommand(
 		tdnscli.NewPingCmd(role),
-		tdnscli.NewStopCmd(role),
 		tdnscli.NewDaemonCmd(role),
 		tdnscli.NewDebugCmd(role),
 		tdnscli.NewConfigCmdFor(role, kind),
