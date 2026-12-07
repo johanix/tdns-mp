@@ -444,7 +444,7 @@ func serverAddrs(imr *tdns.Imr, names []string) []string {
 	var addrs []string
 	for _, name := range names {
 		for _, rrtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
-			resp, err := imr.ImrQuery(context.Background(), name, rrtype, dns.ClassINET, nil)
+			resp, err := imr.ImrQuery(context.Background(), name, rrtype, dns.ClassINET)
 			if err != nil || resp == nil || resp.RRset == nil {
 				continue
 			}
