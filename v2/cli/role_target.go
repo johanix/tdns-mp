@@ -18,9 +18,11 @@
  * forgotten in the way a threaded parameter can. Prefer it in new code.
  *
  * This file is a copy of tdns v2/cli/role_target.go (tdns commit d9071e65,
- * 2026-09-07) adapted to tdns-mp, which pins a tdns/v2/cli that predates it.
- * When tdns-mp re-pins, delete this file and import the tdns one: same names,
- * same behaviour. See docs/2026-09-10-mpcli-multi-instance-assessment.md.
+ * 2026-09-07), made when tdns-mp pinned a tdns/v2/cli that predated it. The
+ * tdns it pins now has that file, with the same names, behaviour and
+ * annotation key (tdns.role), so a tree tagged by either package resolves in
+ * both. Deleting this copy and importing tdns's is a follow-up. See
+ * docs/2026-09-10-mpcli-multi-instance-assessment.md.
  *
  * Two words are kept apart throughout this package:
  *
