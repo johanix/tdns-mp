@@ -30,6 +30,13 @@ import (
 // It is a method so that tests reach it; StartMPAgent wires it into the
 // election's and the arrival's callbacks.
 func (conf *Config) leaderKeySetup(ctx context.Context, zone ZoneName, elected bool) error {
+	return conf.leaderKeySetupAt(ctx, zone, elected, false)
+}
+
+// leaderKeySetupAt is leaderKeySetup; afterFreeze is the take-up after a
+// freeze (takeUp), which polls the key that the freeze held even while
+// that poll is still counted as running.
+func (conf *Config) leaderKeySetupAt(ctx context.Context, zone ZoneName, elected, afterFreeze bool) error {
 	lem := conf.InternalMp.LeaderElectionManager
 	zd, ok := Zones.Get(string(zone))
 	if !ok || zd == nil {
@@ -86,14 +93,16 @@ func (conf *Config) leaderKeySetup(ctx context.Context, zone ZoneName, elected b
 	// again and no poll, whatever the poll's outcome. A new lead, a new or
 	// taken key, and a restart publish and poll as before. A poll that runs
 	// may be the one the zone's first load started (#407): a second set-up
-	// meanwhile would hand the combiner the KEY again and poll twice. A
-	// publication that failed since is retried: the zone stays held until
-	// the key is published (keyPolls' unpublished).
+	// meanwhile would hand the combiner the KEY again and poll twice. The
+	// take-up after a freeze does not count a running poll: one that the
+	// freeze held counts as running until it returns, and leaves the key
+	// unpolled (plan S6). A publication that failed since is retried: the
+	// zone stays held until the key is published (keyPolls' unpublished).
 	leadStart := lem.LeadStart(zone)
 	polled, runs, unpublished := conf.InternalMp.keyPolls.renewalPoll(zone, zk.held.keyid, leadStart)
 	how := "bootstrapped in this lead"
-	if runs {
-		how = "its poll in this lead runs"
+	if runs && !afterFreeze {
+		polled, how = keyPollEnd{keyid: zk.held.keyid, leadStart: leadStart}, "its poll in this lead runs"
 	}
 	if !unpublished && renewalKeepsKey(zk, polled, leadStart) {
 		lgAgent.Info("a renewal of the lead keeps the zone's SIG(0) key as it is: published, and "+how,

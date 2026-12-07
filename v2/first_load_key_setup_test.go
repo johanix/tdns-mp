@@ -357,3 +357,22 @@ func TestARenewalWhileTheFirstLoadsPollRunsKeepsTheKey(t *testing.T) {
 		}
 	})
 }
+
+// The take-up after a freeze polls the zone's key whatever poll is counted
+// as running: a poll that the freeze held is counted until it returns, and
+// ends with the key unpolled (plan S6). The first load's poll that runs
+// stands for it here. A renewal keeps the key while that poll runs.
+func TestTheTakeUpPollsTheKeyWhileAPollIsCounted(t *testing.T) {
+	r := newFirstLoadRig(t, "takeup.firstload.example.")
+	r.gossipLead(7, r.us)
+	r.setUpReturned(t, "the lead taken from gossip")
+	r.firstLoad()
+	r.keySent(t, "the first load")
+	r.polled(t, "the first load")
+
+	r.conf.takeUp(r.ctx, r.zone)
+	r.keySent(t, "the take-up")
+	if keyid := r.polled(t, "the take-up"); keyid != r.key.keyid {
+		t.Errorf("the take-up's poll is of key %d, want the zone's key %d", keyid, r.key.keyid)
+	}
+}

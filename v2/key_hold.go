@@ -197,21 +197,18 @@ func (b *keyPollBook) pollEnded(zone ZoneName, keyid uint16, leadStart uint64, f
 }
 
 // renewalPoll is what a set-up in the lead leadStart reads of the zone's
-// key keyid, in one read: the poll that ran to its end last, or the poll of
-// the key that runs in the lead (runs), and whether a publication failed
-// since (unpublished). pollEnded moves a poll from the one to the other
-// under the same lock, so a poll that ends meanwhile is seen as the one or
-// the other.
-func (b *keyPollBook) renewalPoll(zone ZoneName, keyid uint16, leadStart uint64) (polled keyPollEnd, runs, unpublished bool) {
+// key keyid, in one read: the poll that ran to its end last (ended),
+// whether a poll of the key that started in the lead is counted as running
+// (runs), and whether a publication failed since (unpublished). pollEnded
+// moves a poll from running to ended under the same lock, so a poll that
+// ends meanwhile is seen as the one or the other.
+func (b *keyPollBook) renewalPoll(zone ZoneName, keyid uint16, leadStart uint64) (ended keyPollEnd, runs, unpublished bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
 	zone = canonZone(zone)
-	polled, unpublished = b.ended[zone], b.unpublished[zone]
-	if leadStart != 0 && b.polling[zone][keyPollEnd{keyid, leadStart}] > 0 {
-		polled, runs = keyPollEnd{keyid, leadStart}, true
-	}
-	return polled, runs, unpublished
+	runs = leadStart != 0 && b.polling[zone][keyPollEnd{keyid, leadStart}] > 0
+	return b.ended[zone], runs, b.unpublished[zone]
 }
 
 // sentTo notes where the zone's KEY keyid went, in the lead leadStart.
