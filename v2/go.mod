@@ -7,12 +7,12 @@ require (
 	github.com/gookit/goutil v0.6.15
 	github.com/gorilla/mux v1.8.1
 	github.com/johanix/tdns-transport/v2 v2.0.0-20261206213447-2952eb1ab208
-	github.com/johanix/tdns/v2 v2.0.0-20261206213439-c6d635d84df1
-	github.com/johanix/tdns/v2/cache v0.0.0-20261206213439-c6d635d84df1
-	github.com/johanix/tdns/v2/cli v0.0.0-20261206213439-c6d635d84df1
-	github.com/johanix/tdns/v2/core v0.0.0-20261206213439-c6d635d84df1
-	github.com/johanix/tdns/v2/edns0 v0.0.0-20261206213439-c6d635d84df1
-	github.com/johanix/tdns/v2/imr v0.0.0-20261206213439-c6d635d84df1
+	github.com/johanix/tdns/v2 v2.0.0-20261207135130-3781f0e51109
+	github.com/johanix/tdns/v2/cache v0.0.0-20261207135130-3781f0e51109
+	github.com/johanix/tdns/v2/cli v0.0.0-20261207135130-3781f0e51109
+	github.com/johanix/tdns/v2/core v0.0.0-20261207135130-3781f0e51109
+	github.com/johanix/tdns/v2/edns0 v0.0.0-20261207135130-3781f0e51109
+	github.com/johanix/tdns/v2/imr v0.0.0-20261207135130-3781f0e51109
 	github.com/miekg/dns v1.1.72
 	github.com/mitchellh/mapstructure v1.5.0
 	github.com/ryanuber/columnize v2.1.2+incompatible
@@ -36,7 +36,7 @@ require (
 	github.com/hashicorp/hcl v1.0.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/johanix/dnssec-algorithms v0.0.0-20261111143226-7198849ded4b // indirect
-	github.com/johanix/tdns/v2/algorithms v0.0.0-20261206213439-c6d635d84df1 // indirect
+	github.com/johanix/tdns/v2/algorithms v0.0.0-20261207135130-3781f0e51109 // indirect
 	github.com/leodido/go-urn v1.4.0 // indirect
 	github.com/magiconair/properties v1.8.7 // indirect
 	github.com/mattn/go-colorable v0.1.12 // indirect

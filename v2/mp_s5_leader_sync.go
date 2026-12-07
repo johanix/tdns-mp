@@ -818,7 +818,7 @@ func (conf *Config) delegationSyncRun(ctx context.Context, zone string) (runCtx 
 	// A lead lost while the run was being listed was stopped without it
 	// (stopRunsOfLostLead): the run stops itself.
 	if hold != 0 && conf.holdOf(zone) != hold {
-		cancel()
+		cancelFor(leadLost{})
 	}
 	return runCtx, func() {
 		c.mu.Lock()
@@ -920,7 +920,7 @@ func (conf *Config) retieRunsTo(zone string, hold uint64, other bool) {
 			run.hold = hold
 			c.runs[zone][id] = run
 		case other:
-			run.cancel()
+			run.stop(leadLost{})
 			stopped++
 		}
 	}
@@ -946,7 +946,7 @@ func (conf *Config) stopRunsOfLostLead(hold uint64) {
 	for zone, runs := range c.runs {
 		for _, run := range runs {
 			if run.hold == hold {
-				run.cancel()
+				run.stop(leadLost{})
 				stopped[zone]++
 			}
 		}
@@ -967,7 +967,8 @@ func (conf *Config) stopRunsOfLostLead(hold uint64) {
 // first load is no give-back (followParentSyncParam): at start-up the zone's
 // election runs the setup, and start-up may not yet have set the election
 // manager that this reads. A zone first loaded after its group has a leader
-// waits for the group's next lease renewal. It runs after PostRefresh, so
+// gets the setup from its first load (electAtFirstLoad, #407), or as an
+// arrival (zoneJoinedGroup). It runs after PostRefresh, so
 // that a refresh that also moves the zone between groups is judged on the
 // groups it gives.
 func (conf *Config) delegationSyncGivenBack(zone string) {
