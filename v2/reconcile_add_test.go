@@ -98,6 +98,18 @@ func (r *signerAddRig) thawed() *signerAddRig {
 	return r
 }
 
+// restart is the agent's start: its store read from disk, and nothing kept of
+// what it saw at the parent and the zone's nameservers.
+func (r *signerAddRig) restart() {
+	r.t.Helper()
+	r.thawRig.restart()
+	r.stamps.stepHeld = r.conf.holdsStep
+	b := &r.conf.InternalMp.signerAdds
+	b.mu.Lock()
+	b.zones = nil
+	b.mu.Unlock()
+}
+
 // stepBegan has the step held have been taken at.
 func (r *signerAddRig) stepBegan(at time.Time) {
 	r.t.Helper()
@@ -176,7 +188,7 @@ func setZoneNS(t *testing.T, zone string, names ...string) {
 func (r *signerAddRig) nameserversServeInventory(t *testing.T) {
 	t.Helper()
 	prev := servingKeysLookup
-	servingKeysLookup = func(_ context.Context, zone, _ string) (*core.RRset, error) {
+	servingKeysLookup = byOneAddress(func(_ context.Context, zone, _ string) (*core.RRset, error) {
 		rrset := &core.RRset{}
 		mpzd, _ := Zones.Get(zone)
 		if snap := mpzd.GetLastKeyInventory(); snap != nil {
@@ -191,7 +203,7 @@ func (r *signerAddRig) nameserversServeInventory(t *testing.T) {
 			}
 		}
 		return rrset, nil
-	}
+	})
 	t.Cleanup(func() { servingKeysLookup = prev })
 }
 
@@ -210,9 +222,9 @@ func (r *signerAddRig) nameserversServe(t *testing.T, serial uint32, key *dns.DN
 	t.Helper()
 	serving(t, soa(t, r.zone, serial, nil, nil), nil)
 	prev := servingKeysLookup
-	servingKeysLookup = func(context.Context, string, string) (*core.RRset, error) {
+	servingKeysLookup = byOneAddress(func(context.Context, string, string) (*core.RRset, error) {
 		return signedDNSKEYs(t, r.zone, key, priv), nil
-	}
+	})
 	t.Cleanup(func() { servingKeysLookup = prev })
 }
 
@@ -1315,6 +1327,39 @@ func TestAnAgentWithNoCopySaysSoAndItsSignerActsByItsOwnCopy(t *testing.T) {
 	if rr.mpzd.Withheld() || !rr.mpzd.Ready || len(rr.started) != 0 {
 		t.Errorf("no role by its copy: withheld %v, Ready %v, started %v", rr.mpzd.Withheld(), rr.mpzd.Ready, rr.started)
 	}
+
+	// a hand-over that names it a signer, taken as the turn is about to release
+	// the zone, keeps it withheld until it signs (CodeRabbit on #374)
+	const late = "late.nocopy.signer.adding.example."
+	rl := newSignerRig(t, late, noRole...)
+	rl.firstLoad(t, noRole...)
+	rl.hand(&ActingHandover{Zone: late, Phase: PhaseSteady, NoCopy: true, Made: time.Now()}, sigUs)
+	prevReleasing := releasing
+	releasing = func(string) {
+		releasing = func(string) {}
+		rl.hand(handoverFor(t, late, sigRecords(`serial="6" servers="us,p2" signers="us,p2"`)...), sigUs)
+	}
+	t.Cleanup(func() { releasing = prevReleasing })
+	rl.roleTurn()
+	if !rl.mpzd.Withheld() {
+		t.Error("a hand-over naming it a signer came as the turn released the zone, and the zone is released")
+	}
+	rl.roleTurn()
+	if len(rl.started) != 1 || rl.mpzd.Withheld() {
+		t.Errorf("at the hand-over's turn: started %v, withheld %v; want it signing", rl.started, rl.mpzd.Withheld())
+	}
+
+	// its agent's word was of the zone as loaded then: replaced, the zone is
+	// another, whose copy may be one its agent refused (CodeRabbit on #374)
+	if !rr.conf.agentHasNoCopy(rr.mpzd) {
+		t.Fatal("its agent's word is not kept")
+	}
+	loaded, _ := tdns.Zones.Get(relay)
+	tdns.Zones.Set(relay, &tdns.ZoneData{ZoneName: relay})
+	t.Cleanup(func() { tdns.Zones.Set(relay, loaded) })
+	if rr.conf.agentHasNoCopy(rr.mpzd) {
+		t.Error("its agent's word of the zone it replaced still stands")
+	}
 }
 
 // A withheld zone's inventory says so, and a provider whose keys are published is
@@ -1389,18 +1434,18 @@ func TestAZonesFirstSignerHasNoWait(t *testing.T) {
 	knownAs(t, r.store, r.zone, r.v)
 	asked := 0
 	prev := servingKeysLookup
-	servingKeysLookup = func(context.Context, string, string) (*core.RRset, error) {
+	servingKeysLookup = byOneAddress(func(context.Context, string, string) (*core.RRset, error) {
 		asked++
 		return nil, errServesNoRRset
-	}
+	})
 	t.Cleanup(func() { servingKeysLookup = prev })
 	mint := signerAddStepsOf(Provider{Label: "a", Identity: signerAddSelf}, true)[1]
 	r.keys(KeyStateStandby, KeyStateActive)
-	if w := mint.wait(r.conf, r.zone, time.Now()); !strings.Contains(w, "active") {
+	if w := mint.wait(r.conf, r.zone, heldStep{at: time.Now()}); !strings.Contains(w, "active") {
 		t.Errorf("its KSK standby, the first signer's keys' step waits for %q", w)
 	}
 	r.keys(KeyStateActive, KeyStateActive)
-	if w := mint.wait(r.conf, r.zone, time.Now()); w != "" {
+	if w := mint.wait(r.conf, r.zone, heldStep{at: time.Now()}); w != "" {
 		t.Errorf("its keys active, the first signer's keys' step waits for %q", w)
 	}
 	if asked != 0 {
@@ -1611,12 +1656,12 @@ func TestADSStepEndsAtOnceWhenTheParentServesNoDS(t *testing.T) {
 		ds := signerAddStepsOf(Provider{Label: "a", Identity: signerAddSelf}, true)[2]
 		rigs := parentDSLook
 		parentDSLook = func(*Config, string) (parentDSSeen, error) { return parentDSSeen{}, errors.New("no answer") }
-		if w := ds.wait(r.conf, r.zone, time.Now()); w == "" {
+		if w := ds.wait(r.conf, r.zone, heldStep{at: time.Now()}); w == "" {
 			t.Error("no server of the parent answers, and the first signer's DS step ends")
 		}
 		parentDSLook = rigs
 		r.parentLooks()
-		if w := ds.wait(r.conf, r.zone, time.Now()); w != "" {
+		if w := ds.wait(r.conf, r.zone, heldStep{at: time.Now()}); w != "" {
 			t.Errorf("the parent serves no DS, and the first signer's DS step waits for %q", w)
 		}
 	})
@@ -1705,7 +1750,7 @@ func TestAWithheldZoneReportsAtEveryRound(t *testing.T) {
 	records := sigRecords(`serial="5" servers="us,p2" signers="us,p2"`)
 	r := newSignerRig(t, zone, records...)
 	r.firstLoad(t, records...)
-	r.conf.InternalMp.MPZoneNames = []string{zone}
+	r.conf.InternalMp.mpZones.setForTest(zone)
 	reported := map[string]bool{}
 	for round := 1; round <= 3; round++ {
 		r.conf.signerStartReport(reported)
@@ -1718,7 +1763,7 @@ func TestAWithheldZoneReportsAtEveryRound(t *testing.T) {
 	// while it is withheld
 	const none = "noreading.rounds.withheld.signer.example."
 	o := newSignerRig(t, none, sigRecords(`servers="us,p2" signers="us,p2"`)...)
-	o.conf.InternalMp.MPZoneNames = []string{none}
+	o.conf.InternalMp.mpZones.setForTest(none)
 	o.restart(t)
 	if err := o.mpzd.Withhold(); err != nil {
 		t.Fatal(err)
@@ -1915,7 +1960,7 @@ func servedKeyTTLs(t *testing.T, zone string, ttls map[string]time.Duration) {
 	t.Helper()
 	k := testDnskey(t, zone, 256)
 	prev := servingKeysLookup
-	servingKeysLookup = func(_ context.Context, _ string, ns string) (*core.RRset, error) {
+	servingKeysLookup = byOneAddress(func(_ context.Context, _ string, ns string) (*core.RRset, error) {
 		ttl, ok := ttls[ns]
 		if !ok {
 			return nil, errors.New("no answer")
@@ -1923,7 +1968,7 @@ func servedKeyTTLs(t *testing.T, zone string, ttls map[string]time.Duration) {
 		key := *k
 		key.Hdr.Ttl = uint32(ttl / time.Second)
 		return &core.RRset{RRs: []dns.RR{&key}}, nil
-	}
+	})
 	t.Cleanup(func() { servingKeysLookup = prev })
 }
 
@@ -2147,10 +2192,10 @@ func TestAProviderThatSignsWaitsTheTTLItServesAndAsksNobody(t *testing.T) {
 		t.Error("it serves, and its first keys would sign before they have propagated")
 	}
 	prev := servingKeysLookup
-	servingKeysLookup = func(context.Context, string, string) (*core.RRset, error) {
+	servingKeysLookup = byOneAddress(func(context.Context, string, string) (*core.RRset, error) {
 		t.Error("a provider that signs asked the zone's servers")
 		return nil, errors.New("no answer")
-	}
+	})
 	t.Cleanup(func() { servingKeysLookup = prev })
 	if got, known := r.e.wire.ServedDnskeyTTL(zone); got != 5*time.Minute || !known {
 		t.Errorf("it waits %s (known %v), want its own copy's 5m0s", got, known)
@@ -2315,16 +2360,23 @@ func newKeysWait(t *testing.T, zone string) *keysWait {
 		}
 	}
 	prev := servingKeysLookup
-	servingKeysLookup = func(_ context.Context, _ string, ns string) (*core.RRset, error) {
+	servingKeysLookup = byOneAddress(func(_ context.Context, _ string, ns string) (*core.RRset, error) {
 		w.asked++
 		if answer := w.answers[ns]; answer != nil {
 			return answer()
 		}
 		return nil, errors.New("no answer")
-	}
+	})
 	t.Cleanup(func() { servingKeysLookup = prev })
+	// the parent's DS RRset known, which the keys' step asks for once they
+	// have propagated (cachedDSTTL)
+	b := &r.conf.InternalMp.signerAdds
+	b.mu.Lock()
+	l := b.looksLocked(r.conf, zone)
+	l.parentOK, l.parentAt = true, time.Now()
+	b.mu.Unlock()
 	mint := signerAddStepsOf(Provider{Label: "a", Identity: signerAddSelf}, false)[1]
-	w.wait = func() string { return mint.wait(r.conf, zone, w.now) }
+	w.wait = func() string { return mint.wait(r.conf, zone, heldStep{at: w.now}) }
 	return w
 }
 
@@ -2886,17 +2938,344 @@ func TestTheCachesTimeWaitsForItsOwnLookAtTheParent(t *testing.T) {
 	prev := parentDSLook
 	parentDSLook = func(*Config, string) (parentDSSeen, error) { return parentDSSeen{}, errors.New("no answer") }
 	t.Cleanup(func() { parentDSLook = prev })
-	if got := caches.wait(r.conf, r.zone, long); !strings.Contains(got, "the parent") {
+	if got := caches.wait(r.conf, r.zone, heldStep{at: long}); !strings.Contains(got, "the parent") {
 		t.Fatalf("the parent not known, it waits for %q, want the parent", got)
 	}
 	r.parentLooks()
 	parentDSLook = func(*Config, string) (parentDSSeen, error) {
 		return parentDSSeen{ttl: time.Hour}, nil
 	}
-	if got := caches.wait(r.conf, r.zone, time.Now()); !strings.Contains(got, "the DS TTL") {
+	if got := caches.wait(r.conf, r.zone, heldStep{at: time.Now()}); !strings.Contains(got, "the DS TTL") {
 		t.Errorf("the DS TTL just begun, it waits for %q", got)
 	}
-	if got := caches.wait(r.conf, r.zone, time.Now().Add(-time.Hour-time.Second)); got != "" {
+	if got := caches.wait(r.conf, r.zone, heldStep{at: time.Now().Add(-time.Hour - time.Second)}); got != "" {
 		t.Errorf("the DS TTL passed, it waits for %q", got)
+	}
+}
+
+// A parent server's reply is read by readServed's rules: a referral or a reply
+// with no SOA says nothing of the zone's DS, and is no answer, not "no DS"; a DS
+// another name owns is not the zone's (CodeRabbit on #374).
+func TestAParentReferralIsNoAnswerForTheDS(t *testing.T) {
+	const zone, parent = "child.parent.example.", "parent.example."
+	rr := func(s string) dns.RR {
+		r, err := dns.NewRR(s)
+		if err != nil {
+			t.Fatalf("NewRR %q: %v", s, err)
+		}
+		return r
+	}
+	ds := rr(zone + " 3600 IN DS 12345 15 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	otherDS := rr("other." + parent + " 3600 IN DS 54321 15 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	soa := rr(parent + " 3600 IN SOA ns1." + parent + " hostmaster." + parent + " 1 7200 1800 604800 300")
+	ns := rr(zone + " 3600 IN NS ns1." + zone)
+	query := new(dns.Msg)
+	query.SetQuestion(zone, dns.TypeDS)
+	reply := func(rcode int, answer, authority []dns.RR) *dns.Msg {
+		r := new(dns.Msg)
+		r.SetRcode(query, rcode)
+		r.Answer, r.Ns = answer, authority
+		return r
+	}
+	for _, c := range []struct {
+		name    string
+		r       *dns.Msg
+		records int
+		noReply bool
+	}{
+		{"the DS", reply(dns.RcodeSuccess, []dns.RR{ds, otherDS}, nil), 1, false},
+		{"NODATA with the parent's SOA", reply(dns.RcodeSuccess, nil, []dns.RR{soa}), 0, false},
+		{"NXDOMAIN with the parent's SOA", reply(dns.RcodeNameError, nil, []dns.RR{soa}), 0, false},
+		{"a referral", reply(dns.RcodeSuccess, nil, []dns.RR{ns}), 0, true},
+		{"NOERROR with no SOA", reply(dns.RcodeSuccess, nil, nil), 0, true},
+		{"NXDOMAIN with no SOA", reply(dns.RcodeNameError, nil, nil), 0, true},
+		{"another name's DS alone", reply(dns.RcodeSuccess, []dns.RR{otherDS}, nil), 0, true},
+		{"SERVFAIL", reply(dns.RcodeServerFailure, nil, nil), 0, true},
+	} {
+		got, err := parentDSIn(c.r, query, "192.0.2.53:53")
+		if (err != nil) != c.noReply || len(got) != c.records {
+			t.Errorf("%s: %d records, err %v; want %d records, no answer %v", c.name, len(got), err, c.records, c.noReply)
+		}
+	}
+	// every parent server refers: nothing is known, the zone is not unsigned
+	refer := func(string) ([]dns.RR, error) { return parentDSIn(reply(dns.RcodeSuccess, nil, []dns.RR{ns}), query, "x") }
+	if seen, err := dsAtEveryServer([]string{"a", "b"}, refer); err == nil || seen.unsigned {
+		t.Errorf("every parent server refers: seen %+v, err %v; want no answer", seen, err)
+	}
+}
+
+// A look at the joiner's keys that finds no nameserver's address asked nothing,
+// and says nothing of them, as one with no IMR: the keys step is not let go on
+// silent servers alone. One nameserver with no address is silent (CodeRabbit on
+// #374).
+func TestALookWithNoNameserverAddressIsBlind(t *testing.T) {
+	const zone = "blind.adding.signer.example."
+	const other = "ns.p2.example."
+	k := testDnskey(t, zone, 256)
+	r := newSignerRig(t, zone, append(sigRecords(`serial="5" servers="us,p2" signers="p2"`), `3600 IN NS `+other)...)
+	resolves := map[string]bool{}
+	prev := servingKeysLookup
+	servingKeysLookup = byOneAddress(func(_ context.Context, _ string, ns string) (*core.RRset, error) {
+		if !resolves[ns] {
+			return nil, fmt.Errorf("%w for %s", errNoAddress, ns)
+		}
+		return &core.RRset{RRs: []dns.RR{k}}, nil
+	})
+	t.Cleanup(func() { servingKeysLookup = prev })
+	if seen, err := lookForJoinerKeys(r.mpzd, []*dns.DNSKEY{k}); err == nil {
+		t.Errorf("no nameserver has an address: the look saw %+v, want it blind", seen)
+	}
+	resolves[other] = true
+	seen, err := lookForJoinerKeys(r.mpzd, []*dns.DNSKEY{k})
+	if err != nil || len(seen.silent) != 1 || len(seen.with) != 1 {
+		t.Errorf("one nameserver has an address: the look saw %+v, err %v; want one silent, one with the keys", seen, err)
+	}
+}
+
+// A parent server whose DS reply over UDP is truncated is asked again over TCP:
+// the dns fork's Exchange does not, and the truncated reply holds no DS
+// (CodeRabbit on #374).
+func TestATruncatedParentDSReplyIsAskedAgainOverTCP(t *testing.T) {
+	const zone = "child.parent.example."
+	ds, err := dns.NewRR(zone + " 3600 IN DS 12345 15 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	pc, err := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", port))
+	if err != nil {
+		ln.Close()
+		t.Fatalf("listen udp on the tcp port: %v", err)
+	}
+	serve := func(truncate bool) dns.HandlerFunc {
+		return func(w dns.ResponseWriter, q *dns.Msg) {
+			r := new(dns.Msg)
+			r.SetReply(q)
+			r.Authoritative = true
+			if truncate {
+				r.Truncated = true
+			} else {
+				r.Answer = []dns.RR{ds}
+			}
+			_ = w.WriteMsg(r)
+		}
+	}
+	var started sync.WaitGroup
+	started.Add(2)
+	tcpSrv := &dns.Server{Listener: ln, Handler: serve(false), NotifyStartedFunc: started.Done}
+	udpSrv := &dns.Server{PacketConn: pc, Handler: serve(true), NotifyStartedFunc: started.Done}
+	go func() { _ = tcpSrv.ActivateAndServe() }()
+	go func() { _ = udpSrv.ActivateAndServe() }()
+	started.Wait()
+	t.Cleanup(func() { _ = tcpSrv.Shutdown(); _ = udpSrv.Shutdown() })
+
+	got, err := askParentDS(zone, ln.Addr().String())
+	if err != nil || len(got) != 1 {
+		t.Fatalf("the DS over TCP: %v, err %v; want the one DS", got, err)
+	}
+}
+
+// byOneAddress has a test's lookup answer at one address of each nameserver, as
+// servingKeysLookup does: an error that says it answers with no RRset is that
+// address's answer, any other says nothing can be asked.
+func byOneAddress(look func(context.Context, string, string) (*core.RRset, error)) func(context.Context, string, string) ([]servedAnswer, error) {
+	return func(ctx context.Context, zone, ns string) ([]servedAnswer, error) {
+		rrset, err := look(ctx, zone, ns)
+		if err != nil && !errors.Is(err, errServesNoRRset) {
+			return nil, err
+		}
+		return []servedAnswer{{Addr: "192.0.2.53:53", RRset: rrset, Err: err}}, nil
+	}
+}
+
+// Each address of a nameserver is asked for the keys: one whose address serves
+// them while another serves an older DNSKEY RRset does not serve them, and the
+// largest TTL is that of any address. An address that does not answer is not
+// counted (CodeRabbit on #374).
+func TestEveryAddressOfANameserverIsAskedForTheKeys(t *testing.T) {
+	const zone = "addrs.adding.signer.example."
+	joiner, old := testDnskey(t, zone, 256), testDnskey(t, zone, 257)
+	at := func(k *dns.DNSKEY, ttl time.Duration) dns.RR {
+		c := *k
+		c.Hdr.Ttl = uint32(ttl / time.Second)
+		return &c
+	}
+	r := newSignerRig(t, zone, sigRecords(`serial="5" servers="us,p2" signers="p2"`)...)
+	answers := []servedAnswer{
+		{Addr: "192.0.2.1:53", RRset: &core.RRset{RRs: []dns.RR{at(old, time.Hour), at(joiner, time.Hour)}}},
+		{Addr: "[2001:db8::1]:53", RRset: &core.RRset{RRs: []dns.RR{at(old, 2*time.Hour)}}},
+	}
+	prev := servingKeysLookup
+	servingKeysLookup = func(context.Context, string, string) ([]servedAnswer, error) { return answers, nil }
+	t.Cleanup(func() { servingKeysLookup = prev })
+
+	seen, err := lookForJoinerKeys(r.mpzd, []*dns.DNSKEY{joiner})
+	if err != nil || len(seen.with) != 0 || len(seen.without) != 1 || seen.ttl != 2*time.Hour {
+		t.Errorf("its IPv6 address serves an older RRset: the look saw %+v, err %v; want it without the keys, at 2h", seen, err)
+	}
+	if largest, served, _, _, err := largestServedDnskeyTTL(r.mpzd); err != nil || largest != 2*time.Hour || len(served) != 1 {
+		t.Errorf("the largest TTL served is %s (served %v, err %v), want 2h", largest, served, err)
+	}
+	answers[1] = servedAnswer{Err: errors.New("[2001:db8::1]:53: i/o timeout")}
+	seen, err = lookForJoinerKeys(r.mpzd, []*dns.DNSKEY{joiner})
+	if err != nil || len(seen.with) != 1 || seen.ttl != time.Hour {
+		t.Errorf("its IPv6 address does not answer: the look saw %+v, err %v; want it with the keys, at 1h", seen, err)
+	}
+	// an address that answers with no DNSKEY RRset may have served one before,
+	// still cached: the server is not served, and the TTL the other serves counts
+	answers[0] = servedAnswer{Addr: "192.0.2.1:53", RRset: &core.RRset{RRs: []dns.RR{at(old, time.Minute), at(joiner, time.Minute)}}}
+	answers[1] = servedAnswer{Err: fmt.Errorf("no DNSKEY in the answer (NOERROR): %w", errServesNoRRset)}
+	if largest, served, without, silent, _ := largestServedDnskeyTTL(r.mpzd); largest != time.Minute || len(served) != 0 || len(without) != 1 || len(silent) != 0 {
+		t.Errorf("its IPv6 address serves no DNSKEY RRset: largest %s, served %v, without %v, silent %v; want 1m, it without", largest, served, without, silent)
+	}
+	if seen, err = lookForJoinerKeys(r.mpzd, []*dns.DNSKEY{joiner}); err != nil || len(seen.without) != 1 {
+		t.Errorf("its IPv6 address serves no DNSKEY RRset: the look saw %+v, err %v; want it without the keys", seen, err)
+	}
+}
+
+// A nameserver an earlier look saw serving the DNSKEY RRset, while one of its
+// addresses did not answer, that later answers with none at that address may have
+// served one there that no look saw, still cached: the book does not count it as
+// served until each of its addresses serves one again (CodeRabbit on #374).
+func TestANameserverThatServesNoDNSKEYAtAnAddressIsNotServedByAnEarlierLook(t *testing.T) {
+	const zone = "nodata.adding.signer.example."
+	k := testDnskey(t, zone, 256)
+	keys := func(addr string) servedAnswer {
+		c := *k
+		c.Hdr.Ttl = uint32(time.Hour / time.Second)
+		return servedAnswer{Addr: addr, RRset: &core.RRset{RRs: []dns.RR{&c}}}
+	}
+	const v4, v6 = "192.0.2.1:53", "[2001:db8::1]:53"
+	quiet := servedAnswer{Addr: v6, Err: errors.New(v6 + ": i/o timeout")}
+	nodata := servedAnswer{Addr: v6, Err: fmt.Errorf("no DNSKEY in the answer (NOERROR): %w", errServesNoRRset)}
+	r := newSignerRig(t, zone, sigRecords(`serial="5" servers="us,p2" signers="p2"`)...)
+	answers := []servedAnswer{keys(v4), quiet}
+	prev := servingKeysLookup
+	servingKeysLookup = func(context.Context, string, string) ([]servedAnswer, error) { return answers, nil }
+	t.Cleanup(func() { servingKeysLookup = prev })
+	b := &servedKeysBook{start: func(look func()) { look() }}
+	whole := func() bool {
+		t.Helper()
+		b.mu.Lock()
+		if l := b.zones[canonicalName(zone)]; l != nil {
+			l.at = time.Time{}
+		}
+		b.mu.Unlock()
+		_, whole, looked := b.largest(r.mpzd)
+		if !looked {
+			t.Error("a look has finished and none is said to have")
+		}
+		return whole
+	}
+
+	if !whole() {
+		t.Fatal("its IPv6 address does not answer: not whole, want whole, since an address that does not answer is not counted")
+	}
+	answers = []servedAnswer{keys(v4), nodata}
+	if whole() {
+		t.Error("its IPv6 address now serves no DNSKEY RRset: whole, want not whole")
+	}
+	answers = []servedAnswer{quiet}
+	if whole() {
+		t.Error("gone quiet after it served none at an address: whole, want not whole")
+	}
+	answers = []servedAnswer{keys(v4), keys(v6)}
+	if !whole() {
+		t.Error("each of its addresses serves the RRset again: not whole, want whole")
+	}
+}
+
+// The DS step carries the TTL the parent served the zone's DS RRset with before
+// the joiner's DS was in it, and the caches step the larger of that and what has
+// been seen since. A restart in either step keeps it: the looks after it see only
+// the parent's new set, here at a shorter TTL, and the caches' time is still the
+// old set's TTL (CodeRabbit on #374).
+func TestTheCachesTimeHoldsTheOldDSTTLOverARestart(t *testing.T) {
+	r := newSignerAddRig(t, "restart.caches.adding.example.", "owner").thawed()
+	r.at(r.next(), signerAddAccept)
+	r.at(r.next(), signerAddMint)
+	r.parentTTL = 24 * time.Hour
+	r.keys(KeyStateActive, KeyStateActive)
+	st := r.next()
+	r.at(st, signerAddDS)
+	if st.TTL != 24*3600 {
+		t.Fatalf("the DS step carries TTL %d, want the parent's set's from before it, 86400", st.TTL)
+	}
+
+	r.restart()
+	tag := r.keys(KeyStateActive, KeyStateActive)
+	r.parent[tag], r.parentTTL = true, time.Minute
+	r.parentLooks()
+	r.next()
+	st = r.next()
+	r.at(st, signerAddCaches)
+	if st.TTL != 24*3600 {
+		t.Fatalf("after a restart in the DS step the caches step carries TTL %d, want 86400", st.TTL)
+	}
+
+	r.restart()
+	r.stepBegan(time.Now().Add(-2 * time.Minute))
+	for range 2 {
+		r.at(r.next(), signerAddCaches) // past the new set's TTL, not the old one's
+	}
+	r.stepBegan(time.Now().Add(-24*time.Hour - time.Second))
+	if st = r.next(); st.Taken[len(st.Taken)-1] != lastStepKey {
+		t.Fatalf("after the old set's TTL the step is %+v, want the last", st)
+	}
+}
+
+// A member keeps the TTL the leader's caches step carries, over a restart too,
+// and waits the caches' time by it once it leads: its own looks see only the
+// parent's new set, at a shorter TTL.
+func TestANewLeaderWaitsTheCachesTimeByTheStepsTTL(t *testing.T) {
+	r := newSignerAddRig(t, "newleader.caches.adding.example.", "owner")
+	r.lead(roleB, time.Now().Add(time.Hour))
+	r.n = jAt(t, 41, `servers="b" signers="b" nsmgmt="owner" parentsync="owner" suffix="n"`, freezeRecords...)
+	knownAs(t, r.store, r.zone, r.n)
+	r.v = jAt(t, 42, `servers="b" signers="a,b" nsmgmt="owner" parentsync="owner" suffix="n"`, freezeRecords...)
+	r.agree()
+	th := tells(r.v, r.v)
+	th.Thaw, th.Reconciling = &Thaw{From: sd(r.n), To: sd(r.v)}, true
+	r.hear(roleB, th, true)
+	r.conf.thawTurn(r.zone)
+	if r.active() != r.v.Serial {
+		t.Fatalf("not thawed on its leader's word: active %d", r.active())
+	}
+	joiner := Provider{Label: "a", Identity: roleA}
+	sets := rolesFor(r.n, r.n, 0)
+	sets.KeySigners, sets.KeyConfirmers = addProvider(sets.KeySigners, joiner), addProvider(sets.KeyConfirmers, joiner)
+	sets.Signing, sets.DSSigners = addProvider(sets.Signing, joiner), addProvider(sets.DSSigners, joiner)
+	key := func(part string) string { return signerAddKey + part + " " + canonicalName(roleA) }
+	caches := r.leaderStep(4, sets, []string{key(signerAddAccept), key(signerAddMint), key(signerAddDS), key(signerAddCaches)})
+	caches.Step.TTL = 24 * 3600
+	r.hear(roleB, caches, true)
+	r.conf.thawTurn(r.zone)
+	got, ok := r.step()
+	if !ok {
+		t.Fatal("no step held")
+	}
+	r.at(got, signerAddCaches)
+	if got.TTL != 24*3600 {
+		t.Fatalf("the member holds the caches step with TTL %d, want the leader's 86400", got.TTL)
+	}
+	r.restart()
+	if got, _ = r.step(); got.TTL != 24*3600 {
+		t.Fatalf("after a restart the member holds the caches step with TTL %d, want 86400", got.TTL)
+	}
+
+	r.lead(roleA, time.Now().Add(time.Hour))
+	tag := r.keys(KeyStateActive, KeyStateActive)
+	r.parent[tag], r.parentTTL = true, time.Minute
+	r.stepBegan(time.Now().Add(-2 * time.Minute))
+	for range 2 {
+		r.at(r.next(), signerAddCaches)
+	}
+	r.stepBegan(time.Now().Add(-24*time.Hour - time.Second))
+	if st := r.next(); st.Taken[len(st.Taken)-1] != lastStepKey {
+		t.Fatalf("the new leader after the step's TTL is at %+v, want the last step", st)
 	}
 }

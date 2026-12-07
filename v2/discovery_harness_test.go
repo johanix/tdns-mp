@@ -37,6 +37,7 @@ import (
 	tdns "github.com/johanix/tdns/v2"
 	"github.com/johanix/tdns/v2/cache"
 	"github.com/johanix/tdns/v2/core"
+	imrcore "github.com/johanix/tdns/v2/imr"
 	"github.com/miekg/dns"
 )
 
@@ -229,15 +230,14 @@ func harnessImr(t *testing.T, zone *discoveryZone) *Imr {
 	c.DNSClient[core.TransportDo53] = core.NewDNSClient(core.TransportDo53, zone.port, nil)
 	c.DNSClient[core.TransportDo53TCP] = core.NewDNSClient(core.TransportDo53TCP, zone.port, nil)
 	if err := c.AddStub(harnessIdentitySuffix, []cache.AuthServer{
-		{Name: "ns." + harnessIdentitySuffix, Addrs: []string{zone.addr}, Alpn: []string{"do53"}},
+		{Name: "ns." + harnessIdentitySuffix, Addrs: []string{zone.addr}},
 	}); err != nil {
 		t.Fatalf("harness resolver: AddStub: %v", err)
 	}
-	return &Imr{Imr: &tdns.Imr{
+	return &Imr{Imr: &tdns.Imr{Imr: &imrcore.Imr{
 		Cache:         c,
-		Quiet:         true,
 		FamilyTracker: cache.NewFamilyTracker(10*time.Minute, 10*time.Minute, 30*time.Second, 5),
-	}}
+	}}}
 }
 
 // harnessKey is one long-term key pair of a harness peer.

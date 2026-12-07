@@ -29,12 +29,16 @@ import (
 // of what the nameserver serves.
 var errIMRNotRunning = errors.New("the IMR is not running")
 
+// errNoAddress: the IMR finds no address for the nameserver, so nothing can be
+// asked of it.
+var errNoAddress = errors.New("the IMR finds no address")
+
 // errServesNoRRset: the nameserver answers for the name, with NODATA or NXDOMAIN,
 // and holds no RRset of the type.
 var errServesNoRRset = errors.New("it serves no such RRset")
 
-// servedAnswer is one address's answer to the serving check's query: the
-// zone's SOA RRset with its RRSIGs, or why there is none.
+// servedAnswer is one address's answer to a serving query: the zone's RRset
+// of the type asked, with its RRSIGs, or why there is none.
 type servedAnswer struct {
 	Addr  string
 	RRset *core.RRset
@@ -46,24 +50,30 @@ type servedAnswer struct {
 // stands in for it.
 var servingLookup = imrServingLookup
 
-// servingKeysLookup asks the nameserver ns, by name, for the zone's DNSKEY
-// RRset (imrServingQuery). A test stands in for it.
-var servingKeysLookup = func(ctx context.Context, zone, ns string) (*core.RRset, error) {
-	return imrServingQuery(ctx, zone, ns, dns.TypeDNSKEY)
+// servingKeysLookup asks each address of the nameserver ns, found by name,
+// for the zone's DNSKEY RRset: an answer per address. A test stands in for it.
+var servingKeysLookup = func(ctx context.Context, zone, ns string) ([]servedAnswer, error) {
+	return imrServingAnswers(ctx, zone, ns, dns.TypeDNSKEY)
 }
 
-// imrServingLookup asks each of ns's addresses (servingAddrs) on its own for
-// the zone's SOA (askServing): over a list of addresses the first that
-// answers is taken, and another address of the same name can serve an older
-// or an unsigned copy. A failure's error names its address already.
+// imrServingLookup asks each of ns's addresses for the zone's SOA.
 func imrServingLookup(ctx context.Context, zone, ns string) ([]servedAnswer, error) {
+	return imrServingAnswers(ctx, zone, ns, dns.TypeSOA)
+}
+
+// imrServingAnswers asks each of ns's addresses (servingAddrs) on its own for
+// the zone's RRset of qtype (askServing): over a list of addresses the first
+// that answers is taken, and another address of the same name can serve an
+// older or an unsigned copy, or an older DNSKEY RRset. A failure's error names
+// its address already.
+func imrServingAnswers(ctx context.Context, zone, ns string, qtype uint16) ([]servedAnswer, error) {
 	addrs, err := servingAddrs(ctx, ns)
 	if err != nil {
 		return nil, err
 	}
 	answers := make([]servedAnswer, 0, len(addrs))
 	for _, addr := range addrs {
-		rrset, err := askServing(ctx, zone, dns.TypeSOA, []string{addr})
+		rrset, err := askServing(ctx, zone, qtype, []string{addr})
 		a := servedAnswer{RRset: rrset, Err: err}
 		if err == nil {
 			a.Addr = addr
@@ -76,16 +86,6 @@ func imrServingLookup(ctx context.Context, zone, ns string) ([]servedAnswer, err
 // servingAskTimeout bounds one exchange with one address of a nameserver.
 const servingAskTimeout = 2 * time.Second
 
-// imrServingQuery asks ns's addresses (servingAddrs) for the zone's RRset of
-// qtype (askServing): the first that answers.
-func imrServingQuery(ctx context.Context, zone, ns string, qtype uint16) (*core.RRset, error) {
-	addrs, err := servingAddrs(ctx, ns)
-	if err != nil {
-		return nil, err
-	}
-	return askServing(ctx, zone, qtype, addrs)
-}
-
 // servingAddrs are ns's addresses, found through the IMR, each with its port.
 func servingAddrs(ctx context.Context, ns string) ([]string, error) {
 	imr := tdns.Globals.ImrEngine
@@ -94,7 +94,7 @@ func servingAddrs(ctx context.Context, ns string) ([]string, error) {
 	}
 	var addrs []string
 	for _, addrType := range []uint16{dns.TypeA, dns.TypeAAAA} {
-		resp, err := imr.ImrQuery(ctx, ns, addrType, dns.ClassINET, nil)
+		resp, err := imr.ImrQuery(ctx, ns, addrType, dns.ClassINET)
 		if err != nil || resp == nil || resp.RRset == nil {
 			continue
 		}
@@ -110,7 +110,7 @@ func servingAddrs(ctx context.Context, ns string) ([]string, error) {
 		}
 	}
 	if len(addrs) == 0 {
-		return nil, fmt.Errorf("the IMR finds no address for %s", ns)
+		return nil, fmt.Errorf("%w for %s", errNoAddress, ns)
 	}
 	return addrs, nil
 }
@@ -167,6 +167,15 @@ func exchangeServing(ctx context.Context, m *dns.Msg, addr string) (*dns.Msg, er
 	return r, nil
 }
 
+// enclosingSOA: r's authority section holds the SOA of a zone at or above
+// name, as an authoritative NODATA or NXDOMAIN does and a referral does not.
+func enclosingSOA(r *dns.Msg, name string) bool {
+	return slices.ContainsFunc(r.Ns, func(rr dns.RR) bool {
+		_, ok := rr.(*dns.SOA)
+		return ok && dns.IsSubDomain(rr.Header().Name, name)
+	})
+}
+
 // readServed reads a whole reply to query. It has answered when it says what the
 // server does with the name: the RRset, errServesNoRRset when it serves the name
 // without one, or a referral, which is an error of its own as the server does not
@@ -179,10 +188,7 @@ func readServed(r, query *dns.Msg, qtype uint16) (rrset *core.RRset, answered bo
 		return nil, false, errors.New("a reply to another question")
 	}
 	noRRset := fmt.Errorf("no %s in the answer (%s): %w", dns.TypeToString[qtype], dns.RcodeToString[r.Rcode], errServesNoRRset)
-	soa := slices.ContainsFunc(r.Ns, func(rr dns.RR) bool {
-		_, ok := rr.(*dns.SOA)
-		return ok && dns.IsSubDomain(rr.Header().Name, q.Name)
-	})
+	soa := enclosingSOA(r, q.Name)
 	switch r.Rcode {
 	case dns.RcodeSuccess:
 		served := &core.RRset{}
@@ -228,6 +234,23 @@ func servingChainOK(ctx context.Context, zone string, nameservers []string, keys
 	if len(keys) == 0 {
 		return 0, errors.New("no DNSKEY of the expected signers is known here")
 	}
+	return servingSOAs(ctx, zone, nameservers, minSerial, func(rrset *core.RRset) error { return signedByOneOf(rrset, keys, now) })
+}
+
+// servingSerialOK: each of the nameservers serves the zone, at each of its
+// addresses, at an SOA serial no lower than minSerial (RFC 1982), signed or
+// not: the check where no provider's key signs the copy they serve.
+func servingSerialOK(ctx context.Context, zone string, nameservers []string, minSerial uint32) (uint32, error) {
+	if len(nameservers) == 0 {
+		return 0, errors.New("multi-provider.local.nameservers names none")
+	}
+	return servingSOAs(ctx, zone, nameservers, minSerial, nil)
+}
+
+// servingSOAs asks each address of each of the nameservers for the zone's
+// SOA: its serial no lower than minSerial, and signed passes, unless nil.
+// It returns the lowest serial served, and why the check fails.
+func servingSOAs(ctx context.Context, zone string, nameservers []string, minSerial uint32, signed func(*core.RRset) error) (uint32, error) {
 	var lowest uint32
 	seen := false
 	for _, ns := range nameservers {
@@ -263,7 +286,10 @@ func servingChainOK(ctx context.Context, zone string, nameservers []string, keys
 			if CompareSerial(soa.Serial, minSerial) < 0 {
 				return lowest, fmt.Errorf("%s serves serial %d, below %d", at, soa.Serial, minSerial)
 			}
-			if err := signedByOneOf(a.RRset, keys, now); err != nil {
+			if signed == nil {
+				continue
+			}
+			if err := signed(a.RRset); err != nil {
 				return lowest, fmt.Errorf("%s: %w", at, err)
 			}
 		}
@@ -272,7 +298,8 @@ func servingChainOK(ctx context.Context, zone string, nameservers []string, keys
 }
 
 // signedByOneOf: rrset has an RRSIG, and each is by one of keys, valid at
-// now, and verifies.
+// now, and verifies. Keys can share a key tag, algorithm and signer: an
+// RRSIG verifies when one of the keys that match it verifies it.
 func signedByOneOf(rrset *core.RRset, keys []dns.RR, now time.Time) error {
 	if len(rrset.RRSIGs) == 0 {
 		return errors.New("the SOA is not signed")
@@ -282,17 +309,25 @@ func signedByOneOf(rrset *core.RRset, keys []dns.RR, now time.Time) error {
 		if !ok {
 			continue
 		}
-		i := slices.IndexFunc(keys, func(k dns.RR) bool {
-			dk, ok := k.(*dns.DNSKEY)
-			return ok && dk.KeyTag() == sig.KeyTag && dk.Algorithm == sig.Algorithm && core.EqualNames(dk.Hdr.Name, sig.SignerName)
-		})
+		var matching []*dns.DNSKEY
+		for _, k := range keys {
+			if dk, ok := k.(*dns.DNSKEY); ok && dk.KeyTag() == sig.KeyTag && dk.Algorithm == sig.Algorithm && core.EqualNames(dk.Hdr.Name, sig.SignerName) {
+				matching = append(matching, dk)
+			}
+		}
 		switch {
-		case i < 0:
+		case len(matching) == 0:
 			return fmt.Errorf("the SOA's RRSIG by key %d is by none of the expected signers' keys", sig.KeyTag)
 		case !sig.ValidityPeriod(now):
 			return fmt.Errorf("the SOA's RRSIG by key %d is outside its validity period", sig.KeyTag)
 		}
-		if err := sig.Verify(keys[i].(*dns.DNSKEY), rrset.RRs); err != nil {
+		var err error
+		for _, dk := range matching {
+			if err = sig.Verify(dk, rrset.RRs); err == nil {
+				break
+			}
+		}
+		if err != nil {
 			return fmt.Errorf("the SOA's RRSIG by key %d does not verify: %w", sig.KeyTag, err)
 		}
 	}
@@ -314,26 +349,39 @@ func dnskeyTTLOf(rrset *core.RRset) (time.Duration, bool) {
 }
 
 // largestServedDnskeyTTL is the largest TTL any of the zone's nameservers, by the
-// NS RRset of its copy, serves its DNSKEY RRset with, the servers that served it and
-// those that did not, and why the last of those did not. Each is asked under a bound
-// of its own.
-func largestServedDnskeyTTL(mpzd *MPZoneData) (largest time.Duration, served, silent []string, err error) {
+// NS RRset of its copy, serves its DNSKEY RRset with; the servers that served it at
+// each address that answered; those that answered with none at an address; those
+// that did not answer; and why the last of those that did not serve it did not. Each
+// is asked under a bound of its own.
+func largestServedDnskeyTTL(mpzd *MPZoneData) (largest time.Duration, served, without, silent []string, err error) {
 	names, err := copyNameservers(mpzd)
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, nil, nil, nil, err
 	}
 	for _, ns := range names {
 		ctx, cancel := lookCtx()
-		keys, lookErr := servingKeysLookup(ctx, mpzd.ZoneName, ns)
+		answers, lookErr := servingKeysLookup(ctx, mpzd.ZoneName, ns)
 		cancel()
-		ttl, found := dnskeyTTLOf(keys)
+		k := readKeysAtAddrs(answers, nil)
 		switch {
 		case lookErr != nil:
 			err = fmt.Errorf("%s: %w", ns, lookErr)
-		case !found:
-			err = fmt.Errorf("%s serves no DNSKEY for the zone", ns)
+		case !k.answered:
+			err = fmt.Errorf("%s: %w", ns, k.why)
+		case !k.serves:
+			// an address that serves none may have served an RRset before, still
+			// cached: the TTL the others serve it with counts, and the server
+			// is not served until each of its addresses serves one
+			largest = max(largest, k.ttl)
+			if k.found {
+				err = fmt.Errorf("%s serves no DNSKEY for the zone at one of its addresses", ns)
+			} else {
+				err = fmt.Errorf("%s serves no DNSKEY for the zone", ns)
+			}
+			without = append(without, ns)
+			continue
 		default:
-			largest = max(largest, ttl)
+			largest = max(largest, k.ttl)
 			served = append(served, ns)
 			continue
 		}
@@ -342,7 +390,7 @@ func largestServedDnskeyTTL(mpzd *MPZoneData) (largest time.Duration, served, si
 	if len(served) == 0 && err == nil {
 		err = errors.New("the zone's copy names no nameserver")
 	}
-	return largest, served, silent, err
+	return largest, served, without, silent, err
 }
 
 // copyNameservers are the nameservers the NS RRset of the zone's copy names.
@@ -382,9 +430,12 @@ type joinerKeysServed struct {
 }
 
 // lookForJoinerKeys asks each of the zone's nameservers, by the NS RRset of its
-// copy, for its DNSKEY RRset, under a bound of its own, and looks for keys in it.
+// copy, for its DNSKEY RRset at each of its addresses, under a bound of its own,
+// and looks for keys in it: a nameserver serves them when each of its addresses
+// that answers does.
 // An error says the look says nothing of them: the copy names none, or nothing can
-// be asked.
+// be asked, as when no nameserver it names has an address the IMR finds. One
+// nameserver with no address is silent, as one that does not answer.
 func lookForJoinerKeys(mpzd *MPZoneData, keys []*dns.DNSKEY) (joinerKeysServed, error) {
 	names, err := copyNameservers(mpzd)
 	if err != nil {
@@ -394,26 +445,72 @@ func lookForJoinerKeys(mpzd *MPZoneData, keys []*dns.DNSKEY) (joinerKeysServed, 
 		return joinerKeysServed{}, errors.New("the zone's copy names no nameserver")
 	}
 	seen := joinerKeysServed{copyTTL: copyDnskeyTTL(mpzd)}
+	unresolved := 0
 	for _, ns := range names {
 		ctx, cancel := lookCtx()
-		rrset, err := servingKeysLookup(ctx, mpzd.ZoneName, ns)
+		answers, err := servingKeysLookup(ctx, mpzd.ZoneName, ns)
 		cancel()
-		switch {
-		case errors.Is(err, errIMRNotRunning):
+		if errors.Is(err, errIMRNotRunning) {
 			return joinerKeysServed{}, err
-		case err != nil && !errors.Is(err, errServesNoRRset):
+		}
+		k := readKeysAtAddrs(answers, keys)
+		if err == nil && !k.answered {
+			err = k.why
+		}
+		if err != nil {
+			if errors.Is(err, errNoAddress) {
+				unresolved++
+			}
 			seen.silent, seen.why = append(seen.silent, ns), fmt.Errorf("%s: %w", ns, err)
 			continue
 		}
-		ttl, _ := dnskeyTTLOf(rrset)
-		seen.ttl = max(seen.ttl, ttl)
-		if servesKeys(rrset, keys) {
+		seen.ttl = max(seen.ttl, k.ttl)
+		if k.serves {
 			seen.with = append(seen.with, ns)
 		} else {
 			seen.without = append(seen.without, ns)
 		}
 	}
+	if unresolved == len(names) {
+		return joinerKeysServed{}, fmt.Errorf("no nameserver of the zone's copy has an address: %w", seen.why)
+	}
 	return seen, nil
+}
+
+// keysAtAddrs is one nameserver's answers, one per address, read for keys:
+// whether any address answered, with the zone's DNSKEY RRset or with none;
+// whether each that answered serves a DNSKEY RRset holding every one of keys
+// (with no keys, whether each serves one at all); whether any serves a
+// DNSKEY RRset, and the largest TTL any serves it with; and why the first that
+// did not answer did not. An address that does not answer is not counted, as a
+// nameserver that does not answer is not.
+type keysAtAddrs struct {
+	answered, serves, found bool
+	ttl                     time.Duration
+	why                     error
+}
+
+func readKeysAtAddrs(answers []servedAnswer, keys []*dns.DNSKEY) keysAtAddrs {
+	k := keysAtAddrs{serves: true}
+	for _, a := range answers {
+		if a.Err != nil && !errors.Is(a.Err, errServesNoRRset) {
+			if k.why == nil {
+				k.why = a.Err
+			}
+			continue
+		}
+		k.answered = true
+		ttl, ok := dnskeyTTLOf(a.RRset)
+		if ok {
+			k.ttl, k.found = max(k.ttl, ttl), true
+		}
+		k.serves = k.serves && ok && servesKeys(a.RRset, keys)
+	}
+	k.serves = k.serves && k.answered
+	if !k.answered && k.why == nil {
+		k.why = errors.New("no address answers")
+	}
+	return k
 }
 
 // servesKeys: rrset holds each of keys, the key and not just its tag. A signer
@@ -479,7 +576,7 @@ func (b *servedKeysBook) largest(mpzd *MPZoneData) (ttl time.Duration, whole, lo
 	b.mu.Unlock()
 	if due {
 		look := func() {
-			seen, served, silent, err := largestServedDnskeyTTL(mpzd)
+			seen, served, without, silent, err := largestServedDnskeyTTL(mpzd)
 			b.mu.Lock()
 			l.running, l.at, l.looked = false, time.Now(), true
 			before, wasWhole := l.ttl, l.whole
@@ -490,9 +587,16 @@ func (b *servedKeysBook) largest(mpzd *MPZoneData) (ttl time.Duration, whole, lo
 			for _, ns := range served {
 				l.served[canonicalName(ns)] = true
 			}
+			// one that answers with none at an address may have served an RRset
+			// there that no look saw, still cached: what it served before does not
+			// count until each of its addresses serves one again
+			for _, ns := range without {
+				delete(l.served, canonicalName(ns))
+			}
 			missing := slices.DeleteFunc(silent, func(ns string) bool { return l.served[canonicalName(ns)] })
+			missing = append(missing, without...)
 			// a look that could list no server says nothing of them all
-			l.whole = len(served)+len(silent) > 0 && len(l.served) > 0 && len(missing) == 0
+			l.whole = len(served)+len(without)+len(silent) > 0 && len(l.served) > 0 && len(missing) == 0
 			grew, warn := l.whole && (!wasWhole || l.ttl > before), !l.whole && !l.said
 			l.said = l.said || warn
 			now := l.ttl

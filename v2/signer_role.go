@@ -43,6 +43,11 @@ const signerRoleEvery = 30 * time.Second
 var (
 	startSigning       = func(ctx context.Context, zd *tdns.ZoneData) error { return zd.StartSigning(ctx, 0) }
 	bindWithoutSigning = func(zd *tdns.ZoneData) error { return zd.BindPolicyWithoutSigning() }
+	// releasing is called as a turn is about to release the zone: a test hands
+	// a hand-over there
+	releasing = func(zone string) {}
+	// roleTurn is a zone's turn (signerRoleTurn); a test stands in for it
+	roleTurn = (*Config).signerRoleTurn
 )
 
 // signerRoleBook is the signer's turns of its zones' roles: the zones asked, the
@@ -56,7 +61,9 @@ type signerRoleBook struct {
 	pending     map[string]bool
 	wake        chan struct{}
 	said        map[string]roleSaid       // by zone, folded: the failure last logged
-	provisional map[string]*tdns.ZoneData // by zone, folded: its agent has no copy
+	running     map[string]bool           // by zone, folded: its turn runs now
+	again       map[string]bool           // by zone, folded: asked while its turn ran
+	provisional map[string]*tdns.ZoneData // by zone, folded: its agent has no copy of this ZoneData
 }
 
 // roleSaid is a failure logged, and the ZoneData it was logged for.
@@ -111,8 +118,8 @@ func (conf *Config) askSignerRole(zone string) {
 	}
 }
 
-// runSignerRoles takes the zones' turns, those asked at once and every zone on
-// a tick, until ctx ends.
+// runSignerRoles has the zones' turns taken, those asked at once and every zone
+// on a tick, until ctx ends.
 func (conf *Config) runSignerRoles(ctx context.Context) {
 	b := &conf.InternalMp.signerRoles
 	b.mu.Lock()
@@ -130,14 +137,51 @@ func (conf *Config) runSignerRoles(ctx context.Context) {
 			b.pending = nil
 			b.mu.Unlock()
 			for zone := range zones {
-				conf.signerRoleTurn(ctx, zone)
+				conf.takeSignerRoleTurn(ctx, zone)
 			}
 		case <-ticker.C:
-			for _, zone := range conf.InternalMp.MPZoneNames {
-				conf.signerRoleTurn(ctx, zone)
+			for _, zone := range conf.mpZoneNames() {
+				conf.takeSignerRoleTurn(ctx, zone)
 			}
 		}
 	}
+}
+
+// takeSignerRoleTurn takes the zone's turn on a goroutine of its own: a start
+// signs the whole zone, and holds up no other zone's turn. A zone's turns are
+// taken one at a time; one asked while another runs is taken once that ends.
+func (conf *Config) takeSignerRoleTurn(ctx context.Context, zone string) {
+	b := &conf.InternalMp.signerRoles
+	key := canonicalName(zone)
+	b.mu.Lock()
+	if b.running[key] {
+		if b.again == nil {
+			b.again = map[string]bool{}
+		}
+		b.again[key] = true
+		b.mu.Unlock()
+		return
+	}
+	if b.running == nil {
+		b.running = map[string]bool{}
+	}
+	b.running[key] = true
+	b.mu.Unlock()
+	go func() {
+		for {
+			roleTurn(conf, ctx, zone)
+			b.mu.Lock()
+			again := b.again[key] && ctx.Err() == nil
+			delete(b.again, key)
+			if !again {
+				delete(b.running, key)
+			}
+			b.mu.Unlock()
+			if !again {
+				return
+			}
+		}
+	}()
 }
 
 // signerRoleTurn brings the zone to the role this signer acts by. Nothing for a
@@ -149,12 +193,14 @@ func (conf *Config) signerRoleTurn(ctx context.Context, zone string) {
 	if !ok || mpzd == nil || mp == nil || !mpzd.HasPublishedData() {
 		return
 	}
+	held, handed := actingHeld.Load().get(zone)
 	var r Roles
-	if handed, ok := actingHeld.Load().roles(zone); ok {
-		r = handed
-	} else if conf.agentHasNoCopy(mpzd) {
+	switch {
+	case handed:
+		r = held.handover.Sets
+	case conf.agentHasNoCopy(mpzd):
 		_, r = signerSets(mpzd, mp)
-	} else {
+	default:
 		return
 	}
 	self := labelOfIdentity(r, ourHsyncIdentities(mp))
@@ -193,7 +239,21 @@ func (conf *Config) signerRoleTurn(ctx context.Context, zone string) {
 		}
 		return
 	}
+	// A hand-over taken since this turn read what it acts by is acted by at its
+	// own turn, asked as it was taken: one that names this provider a signer
+	// takes the zone from withheld straight to signing. A hand-over is taken
+	// before it is acted by under the zone's MP lock, so one this check misses
+	// comes after the release, as any hand-over after a release does.
+	releasing(zone)
+	mpMu := mpDataLock(mpzd.ZoneName)
+	mpMu.Lock()
+	now, handedNow := actingHeld.Load().get(zone)
+	if handedNow != handed || (handed && now.handover != held.handover) {
+		mpMu.Unlock()
+		return
+	}
 	mpzd.ReleaseWithheld()
+	mpMu.Unlock()
 	if withheld {
 		pushSignerInventory(conf, zone)
 	}
@@ -272,12 +332,24 @@ func (conf *Config) noRoleFailure(mpzd *MPZoneData) {
 	b.mu.Unlock()
 }
 
-// agentHasNoCopy: the agent has said it has no copy of this ZoneData.
+// agentHasNoCopy: the zone's agent said it has no copy of this ZoneData, the
+// zone as it is loaded now. Its word was of the ZoneData it was given for; a
+// zone removed and added again, or replaced, is another, whose copy may be one
+// its agent refused, and its agent says so again.
 func (conf *Config) agentHasNoCopy(mpzd *MPZoneData) bool {
 	b := &conf.InternalMp.signerRoles
+	key := canonicalName(mpzd.ZoneName)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.provisional[canonicalName(mpzd.ZoneName)] == mpzd.ZoneData
+	given := b.provisional[key]
+	if given == nil {
+		return false
+	}
+	if now, ok := tdns.Zones.Get(mpzd.ZoneName); !ok || now != given {
+		delete(b.provisional, key)
+		return false
+	}
+	return given == mpzd.ZoneData
 }
 
 // signerAgentHasNoCopy is the agent's word that it has no copy of the zone this

@@ -39,6 +39,7 @@
 package tdnsmp
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -140,41 +141,62 @@ func signerAddStepsOf(joiner Provider, first bool) []plannedStep {
 			h.Signing = addProvider(h.Signing, joiner)
 			return h
 		},
-		wait: func(conf *Config, zone string, _ time.Time) string {
+		wait: func(conf *Config, zone string, _ heldStep) string {
 			switch {
 			case !conf.joinerKeysIn(zone, id, KeyStateActive):
 				return id + " (its KSK and ZSK active)"
 			case first:
 				return ""
 			}
-			return conf.InternalMp.signerAdds.keysPropagated(conf, zone, id)
+			if w := conf.InternalMp.signerAdds.keysPropagated(conf, zone, id); w != "" {
+				return w
+			}
+			// then the parent's DS RRset as it is before the joiner's DS
+			// can be in it, for its TTL (the DS step's, cachedDSTTL)
+			if _, known := conf.InternalMp.signerAdds.parentDS(conf, zone); !known {
+				return "the parent (the TTL of its DS RRset)"
+			}
+			return ""
 		}}
 	ds := plannedStep{key: key(signerAddDS), provider: id, keys: true, what: what(2, "its DS at the parent"),
 		sets: func(h Roles) Roles {
 			h.DSSigners = addProvider(h.DSSigners, joiner)
 			return h
 		},
-		wait: func(conf *Config, zone string, _ time.Time) string {
+		wait: func(conf *Config, zone string, _ heldStep) string {
 			if conf.joinerDSAtParent(zone, id) {
 				return ""
 			}
 			return "the parent (" + id + "'s DS)"
-		}}
+		},
+		ttl: cachedDSTTL}
 	caches := plannedStep{key: key(signerAddCaches), provider: id, what: what(3, "the caches' time"),
-		wait: func(conf *Config, zone string, since time.Time) string {
+		wait: func(conf *Config, zone string, step heldStep) string {
 			b := &conf.InternalMp.signerAdds
 			switch _, known := b.parentDS(conf, zone); {
 			case !known:
 				return "the parent (the TTL of its DS RRset)"
-			case time.Since(since) < b.parentDSTTL(conf, zone):
+			case time.Since(step.at) < cachedDSTTL(conf, zone, step):
 				return "the DS TTL at the parent, since every server there serves " + id + "'s DS"
 			}
 			return ""
-		}}
+		},
+		ttl: cachedDSTTL}
 	if first {
 		return []plannedStep{accept, mint, ds}
 	}
 	return []plannedStep{accept, mint, ds, caches}
+}
+
+// cachedDSTTL is the TTL a signer's DS and caches steps carry, and the caches'
+// time: the largest the parent was seen serving the zone's DS RRset with, by
+// this agent's looks or by the step held. The DS step is taken only after a
+// look made before the joiner's DS could be in the parent's set, so the TTL it
+// carries is that of the set caches may hold until the caches' time is over.
+// Carried in the steps, it holds over a restart and a change of leader, whose
+// looks see only the set the parent serves then.
+func cachedDSTTL(conf *Config, zone string, held heldStep) time.Duration {
+	return max(conf.InternalMp.signerAdds.parentDSTTL(conf, zone), held.ttl())
 }
 
 // forOwnSigner is what this agent hands its signer of h: at its own provider's
@@ -375,22 +397,44 @@ var parentDSLook = func(conf *Config, zone string) (parentDSSeen, error) {
 }
 
 // askParentDS asks one parent server for the zone's DS RRset. NODATA and NXDOMAIN
-// are answers that hold none; any other rcode is no answer. tdns.AuthQuery makes
-// an error of NXDOMAIN.
+// with the parent's SOA are answers that hold none; a referral, a reply with no
+// SOA and any other rcode are no answer (parentDSIn). tdns.AuthQuery makes an
+// error of NXDOMAIN.
 func askParentDS(zone, server string) ([]dns.RR, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(zone, dns.TypeDS)
 	m.SetEdns0(dns.DefaultMsgSize, false)
-	res, err := dns.Exchange(m, server)
-	switch {
-	case err != nil:
-		return nil, err
-	case res.Rcode == dns.RcodeNameError:
-		return nil, nil
-	case res.Rcode != dns.RcodeSuccess:
-		return nil, fmt.Errorf("%s answers %s", server, dns.RcodeToString[res.Rcode])
+	ctx, cancel := context.WithTimeout(context.Background(), parentDSAskBound)
+	defer cancel()
+	// over TCP when the reply is truncated: the dns fork's Exchange does not,
+	// and what a truncated reply leaves out says nothing of the DS
+	res, err := exchangeServing(ctx, m, server)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", server, err)
 	}
-	return res.Answer, nil
+	return parentDSIn(res, m, server)
+}
+
+// parentDSAskBound bounds one parent server's DS query, a retry over TCP
+// included.
+const parentDSAskBound = 2 * servingAskTimeout
+
+// parentDSIn is the zone's DS records in a parent server's reply r to query, by
+// readServed's rules: only DS records the zone owns count, and a referral or an
+// NXDOMAIN with no SOA is no answer, not "no DS". So is a NOERROR with no DS and
+// no SOA: the parent's SOA comes with each of its authoritative replies, and a
+// server that does not serve the parent zone says nothing of the zone's DS.
+func parentDSIn(r, query *dns.Msg, server string) ([]dns.RR, error) {
+	rrset, _, err := readServed(r, query, dns.TypeDS)
+	switch {
+	case err == nil:
+		return rrset.RRs, nil
+	case !errors.Is(err, errServesNoRRset):
+		return nil, fmt.Errorf("%s: %w", server, err)
+	case !enclosingSOA(r, query.Question[0].Name):
+		return nil, fmt.Errorf("%s: no DS and no SOA in its reply (%s)", server, dns.RcodeToString[r.Rcode])
+	}
+	return nil, nil
 }
 
 // dsAtEveryServer is parentDSSeen from asking each of servers. A validator may
