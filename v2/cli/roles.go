@@ -1,45 +1,50 @@
 /*
  * Copyright (c) 2026 Johan Stenstam, johani@johani.org
  *
- * Role → clientKey registrations for tdns-mp daemons. Registered in
- * init() so any binary that imports this package (mpcli, in practice)
- * picks up the mp-specific daemon mappings — and the "agent" override
- * so mpcli talks to tdns-mpagent, not tdns-agent.
+ * tdns-mpcli's roles, registered with tdns's CLI package in init(), before
+ * package main builds any command: the name the CLI goes by, its CLI config,
+ * the four daemons it drives with the daemon behind each, their entries' old
+ * names, and the tree factory of each role's instances.
  */
 package cli
 
 import (
+	"strings"
+
 	"github.com/spf13/cobra"
 
 	tdnscli "github.com/johanix/tdns/v2/cli"
 )
 
-// oldEntryNames are the apiservers entry names of the past, each with the
-// name the entry has now. An entry's name is its command word (signer,
-// combiner, agent, auditor), as in tdns; until the re-pin to a tdns without
-// API keys it was the daemon's program name. There is no compatibility: an
-// entry with an old name is not used, and tdns-mpcli says to rename it.
-var oldEntryNames = map[string]string{
-	"tdns-mpsigner":   "signer",
-	"tdns-mpcombiner": "combiner",
-	"tdns-mpagent":    "agent",
-	"tdns-mpauditor":  "auditor",
+// ToolName is the name tdns-mpcli goes by in every command line it prints.
+const ToolName = "tdns-mpcli"
+
+// mpDaemons are the daemons tdns-mpcli drives, by role, in the order its
+// advice and help name them: a missing CLI config's advice names the
+// first. Each daemon reads /etc/tdns/<program>.yaml unless told otherwise
+// (tdns.GetDefaultConfigFile), and its service.name is the program's name
+// in capitals (TDNS-MPSIGNER).
+var mpDaemons = []struct{ role, program string }{
+	{"signer", "tdns-mpsigner"},
+	{"combiner", "tdns-mpcombiner"},
+	{"agent", "tdns-mpagent"},
+	{"auditor", "tdns-mpauditor"},
 }
 
-// mpDaemonConfigs are the daemon configs the four roles' entries name by
-// default (config-file:), for the advice that adds a missing entry.
-var mpDaemonConfigs = map[string]string{
-	"signer":   "/etc/tdns/tdns-mpsigner.yaml",
-	"combiner": "/etc/tdns/tdns-mpcombiner.yaml",
-	"agent":    "/etc/tdns/tdns-mpagent.yaml",
-	"auditor":  "/etc/tdns/tdns-mpauditor.yaml",
+// mpDaemonRecord is the daemon record of program: its default config, and
+// its name less "tdns-" as the word that identifies it in a service.name
+// (TDNS-MPSIGNER) or a file name (tdns-mpsigner2.yaml).
+func mpDaemonRecord(program string) tdnscli.RoleDaemon {
+	return tdnscli.RoleDaemon{
+		DefaultConfig: "/etc/tdns/" + program + ".yaml",
+		Words:         []string{strings.TrimPrefix(program, "tdns-")},
+	}
 }
 
 // instanceRoles are the roles an apiservers entry may name to be an instance
 // of its own (`tdns-mpcli p2-agent ...`), each with the factory that builds
-// its tree. tdns's WireInstanceTrees wires them (RegisterInstanceRole), and
-// WireInstances passes it only entries of these roles: tdns's own auth and
-// imr trees are not tdns-mpcli's.
+// its tree. agent's replaces tdns's own agent tree, which drives a
+// tdns-agent.
 var instanceRoles = map[string]func(use, role string) *cobra.Command{
 	"signer":   NewSignerTree,
 	"combiner": NewCombinerTree,
@@ -48,17 +53,30 @@ var instanceRoles = map[string]func(use, role string) *cobra.Command{
 }
 
 func init() {
-	// Each role's entry is named after the role: `tdns-mpcli signer ...`
-	// uses the entry named signer.
-	tdnscli.RegisterRole("signer", "signer")
-	tdnscli.RegisterRole("combiner", "combiner")
-	tdnscli.RegisterRole("agent", "agent") // tdns registers the same; kept to say whose it is
-	tdnscli.RegisterRole("auditor", "auditor")
-	for old, now := range oldEntryNames {
-		tdnscli.RegisterOldEntryName(old, now)
-	}
+	tdnscli.ToolName = ToolName
+	// $TDNS_MPCLI_CONFIG, else /etc/tdns/tdns-mpcli.yaml: the file every
+	// tdns CLI command reads and writes when not given --config.
+	tdnscli.DefaultCliConfigFile = DefaultConfigPath()
 
-	// agent replaces tdns's own agent tree, which drives a tdns-agent.
+	tdnscli.ToolRoles = nil
+	for _, d := range mpDaemons {
+		tdnscli.ToolRoles = append(tdnscli.ToolRoles, d.role)
+		// Each role's entry is named after the role: `tdns-mpcli signer
+		// ...` uses the entry named signer.
+		tdnscli.RegisterRole(d.role, d.role)
+		// agent's record replaces tdns's, a tdns-agent's: config add then
+		// refuses a tdns-agent config by name.
+		tdnscli.RegisterRoleDaemon(d.role, mpDaemonRecord(d.program))
+		// The entry's name until the re-pin to a tdns without API keys
+		// was the daemon's program name. An entry with an old name is not
+		// used, and tdns says how to rename it.
+		tdnscli.RegisterOldEntryName(d.program, d.role)
+	}
+	// tdns's own old name for its agent's entry. Here agent is
+	// tdns-mpagent: an entry named tdns-agent is a tdns-agent's, not an old
+	// name of this agent's.
+	tdnscli.RegisterOldEntryName("tdns-agent", "")
+
 	for role, newTree := range instanceRoles {
 		tdnscli.RegisterInstanceRole(role, newTree)
 	}

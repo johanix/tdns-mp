@@ -20,9 +20,12 @@ package configure
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"slices"
 )
 
 // Spec describes one app's configure flow. All callbacks receive
@@ -54,6 +57,11 @@ type Spec struct {
 	// EnsureXxx helpers here to create missing JOSE keys, TLS
 	// certs, etc. Existing files must be left untouched.
 	GenerateMaterial func(state any) error
+
+	// CreateOnly are paths of Paths the flow writes only when they do
+	// not exist: an existing one is left as it is, whatever RenderAll
+	// gives for it. For a file other tools maintain once it is there.
+	CreateOnly []string
 }
 
 // Run drives the full bootstrap flow.
@@ -69,15 +77,27 @@ func run(spec Spec, w io.Writer, in *bufio.Reader) error {
 
 	fmt.Fprintln(w, "Reading any existing configuration…")
 	existing := make(map[string]string, len(spec.Paths))
+	keep := map[string]bool{} // CreateOnly paths that exist
 	for _, p := range spec.Paths {
 		content, err := ReadFileIfExists(p)
 		if err != nil {
 			return err
 		}
 		existing[p] = content
-		if content == "" {
+		if slices.Contains(spec.CreateOnly, p) {
+			// An empty file is there too: Lstat, not the content.
+			if _, err := os.Lstat(p); err == nil {
+				keep[p] = true
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		}
+		switch {
+		case keep[p]:
+			fmt.Fprintf(w, "  %s: %d bytes, left as it is\n", p, len(content))
+		case content == "":
 			fmt.Fprintf(w, "  %s: (not present)\n", p)
-		} else {
+		default:
 			fmt.Fprintf(w, "  %s: %d bytes\n", p, len(content))
 		}
 	}
@@ -103,6 +123,9 @@ func run(spec Spec, w io.Writer, in *bufio.Reader) error {
 		newTxt, ok := rendered[path]
 		if !ok {
 			return fmt.Errorf("RenderAll did not produce content for %s; a missing-key here would silently clobber the existing file with empty YAML", path)
+		}
+		if keep[path] {
+			continue
 		}
 		changes = append(changes, FileChange{
 			Path:   path,

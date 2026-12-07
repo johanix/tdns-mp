@@ -53,9 +53,13 @@ bump-johanix-deps:
 	done
 
 # Run the Go test suite (transport-boundary harness + SDE/API regression
-# tests). GOROOT is taken from the environment, as with the build.
+# tests), and tdns-mpcli's own (its command tree, the daemon each tree
+# reaches, its root). GOROOT is taken from the environment, as with the
+# build.
 test: check
 	cd v2 && CGO_ENABLED=1 go test -cover ./...
+	$(MAKE) -C cmd/mpcli version
+	cd cmd/mpcli && CGO_ENABLED=1 go test ./...
 
 # Same, with the race detector. Slower, but catches concurrency
 # regressions in the engines/handlers.
