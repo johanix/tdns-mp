@@ -967,7 +967,8 @@ func (conf *Config) stopRunsOfLostLead(hold uint64) {
 // first load is no give-back (followParentSyncParam): at start-up the zone's
 // election runs the setup, and start-up may not yet have set the election
 // manager that this reads. A zone first loaded after its group has a leader
-// waits for the group's next lease renewal. It runs after PostRefresh, so
+// gets the setup from its first load (electAtFirstLoad, #407), or as an
+// arrival (zoneJoinedGroup). It runs after PostRefresh, so
 // that a refresh that also moves the zone between groups is judged on the
 // groups it gives.
 func (conf *Config) delegationSyncGivenBack(zone string) {

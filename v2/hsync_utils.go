@@ -1649,10 +1649,12 @@ func withoutImplicitDS(dss tdns.DelegationSyncStatus) (bool, tdns.DelegationSync
 // option went on at a refresh after the zone's first. The callback then runs,
 // after PostRefresh, the leader's setup that an election skipped while the
 // owner synced the zone (delegationSyncGivenBack). At a first load the option
-// comes on too, and that is no give-back: at start-up the zone's election runs
-// the setup. A zone whose first load comes after its group already has a
-// leader (a zone added to a running agent, a late first transfer) has no
-// election of its own, and waits for its group's next lease renewal.
+// comes on too, and that is no give-back. A lead taken before the first load
+// (from gossip after a restart inside the lease, or by an election) skipped
+// the zone's setup for want of the option, and the first load runs it
+// (electAtFirstLoad, #407); a zone that the first load puts into a group this
+// agent leads is taken up as an arrival (zoneJoinedGroup). The same holds for
+// a zone added to a running agent and for a late first transfer.
 //
 // The option follows HSYNCPARAM only for a zone whose records name this
 // agent (matchHsyncIdentity, as the first-load detection asks; an OFF record
