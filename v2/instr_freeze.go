@@ -355,14 +355,13 @@ func (conf *Config) instrDone(ctx context.Context, zdr *ZoneDataRepo, zone ZoneN
 // the zone's freeze has ended: the key's set-up and the sync with the
 // parent, which the freeze held (syncHeld). The set-up runs under the
 // zone's key-setup lock, as an election's does, so the two never run at
-// once. A poll that the freeze held may still count as running: the
-// set-up polls the key all the same (leaderKeySetupAt).
+// once.
 func (conf *Config) takeUp(ctx context.Context, zone ZoneName) {
 	lem := conf.InternalMp.LeaderElectionManager
 	if lem == nil || !lem.IsLeader(zone) {
 		return
 	}
-	err := conf.keySetupLocked(zone, func() error { return conf.leaderKeySetupAt(ctx, zone, true, true) })
+	err := conf.keySetupLocked(zone, func() error { return conf.leaderKeySetup(ctx, zone, true) })
 	if err != nil && !errors.Is(err, errLeadMoved) && !errors.Is(err, errZoneKeyNotHeld) && !errors.Is(err, errHeldDuringTransition) {
 		lgAgent.Warn("the key set-up after the transition failed; the sync waits for the key", "zone", zone, "err", err)
 	}

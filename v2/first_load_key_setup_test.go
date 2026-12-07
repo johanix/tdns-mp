@@ -45,7 +45,9 @@ func newFirstLoadRig(t *testing.T, zone string) *firstLoadRig {
 	t.Cleanup(func() { stopElectionTimers(kr.lem) })
 	// The poll runs until the test ends, as one that waits for the KEY to be
 	// served and for the parent's word does. A second set-up in the lead
-	// meanwhile keeps the key as it is (renewalPoll).
+	// meanwhile would hand the combiner the KEY again and start a second
+	// poll: a renewal keeps the key only once a poll of the lead has ended
+	// (renewalKeepsKey).
 	kr.conf.InternalMp.keyPoll = func(ctx context.Context, _ ZoneName, _ string, keyid uint16, _ uint8) {
 		kr.polls <- keyid
 		<-ctx.Done()
@@ -279,122 +281,40 @@ func TestASkippedKeySetupRunsOnlyForTheLeadThatSkippedIt(t *testing.T) {
 	})
 }
 
-// A renewal of the lead while the poll that the first load's set-up started
-// still runs leaves the KEY and the poll as they are: one publication and
-// one poll, as before #407, when the renewal's set-up was the lead's first.
-// A publication that failed meanwhile is retried: the renewal publishes the
-// key, and the zone is no longer held for it. A new lead publishes the key
-// and polls anew, whatever runs of the old lead's poll.
-func TestARenewalWhileTheFirstLoadsPollRunsKeepsTheKey(t *testing.T) {
-	t.Run("renewal", func(t *testing.T) {
-		r := newFirstLoadRig(t, "renewal.firstload.example.")
-		r.gossipLead(7, r.us)
-		r.setUpReturned(t, "the lead taken from gossip")
-		r.firstLoad()
-		r.keySent(t, "the first load")
-		r.polled(t, "the first load")
-		lead := r.lem.LeadStart(r.zone)
-
-		r.gossipLead(8, r.us)
-		if err := r.setUpReturned(t, "the renewal"); err != nil {
-			t.Fatalf("the renewal's set-up: %v", err)
-		}
-		if got := r.lem.LeadStart(r.zone); lead == 0 || got != lead {
-			t.Fatalf("precondition: the renewal is of the same lead, %d, not %d", lead, got)
-		}
-		r.keyNotSent(t, "the renewal while the poll runs")
-		r.notPolled(t, "the renewal while the poll runs")
-		if !strings.Contains(r.alog.String(), "a renewal of the lead keeps the zone's SIG(0) key as it is: published, and its poll in this lead runs") {
-			t.Errorf("the renewal did not say that it keeps the key whose poll runs\n%s", r.alog)
-		}
-	})
-
-	t.Run("publication failed", func(t *testing.T) {
-		r := newFirstLoadRig(t, "failed.firstload.example.")
-		r.gossipLead(7, r.us)
-		r.setUpReturned(t, "the lead taken from gossip")
-		r.firstLoad()
-		r.keySent(t, "the first load")
-		r.polled(t, "the first load")
-		// a set-up in the lead whose publication failed, as one that retired
-		// a second active key and then could not send the KEY leaves it
-		r.conf.InternalMp.keyPolls.begin(r.zone).end(true)
-
-		r.gossipLead(8, r.us)
-		if err := r.setUpReturned(t, "the renewal after a failed publication"); err != nil {
-			t.Fatalf("the renewal's set-up: %v", err)
-		}
-		r.keySent(t, "the renewal after a failed publication")
-		r.polled(t, "the renewal after a failed publication")
-		if _, unpublished, _ := r.conf.InternalMp.keyPolls.state(r.zone); unpublished {
-			t.Errorf("the zone is still held for the failed publication after the renewal published the key\n%s", r.alog)
-		}
-	})
-
-	t.Run("new lead", func(t *testing.T) {
-		r := newFirstLoadRig(t, "newlead.firstload.example.")
-		r.gossipLead(7, r.us)
-		r.setUpReturned(t, "the lead taken from gossip")
-		r.firstLoad()
-		r.keySent(t, "the first load")
-		r.polled(t, "the first load")
-		lead := r.lem.LeadStart(r.zone)
-
-		r.gossipLead(8, r.them)
-		if r.lem.IsLeader(r.zone) {
-			t.Fatal("this agent still leads the zone after a newer term names the other provider")
-		}
-		r.gossipLead(9, r.us)
-		if err := r.setUpReturned(t, "the new lead"); err != nil {
-			t.Fatalf("the new lead's set-up: %v", err)
-		}
-		if got := r.lem.LeadStart(r.zone); got == 0 || got == lead {
-			t.Fatalf("precondition: a new lead, not %d (the first was %d)", got, lead)
-		}
-		r.keySent(t, "the new lead")
-		if keyid := r.polled(t, "the new lead"); keyid != r.key.keyid {
-			t.Errorf("the new lead's poll is of key %d, want the zone's key %d", keyid, r.key.keyid)
-		}
-	})
-}
-
-// The take-up after a freeze polls the zone's key whatever poll is counted
-// as running: a poll that the freeze held is counted until it returns, and
-// ends with the key unpolled (plan S6). The first load's poll that runs
-// stands for it here. A renewal keeps the key while that poll runs.
-func TestTheTakeUpPollsTheKeyWhileAPollIsCounted(t *testing.T) {
-	r := newFirstLoadRig(t, "takeup.firstload.example.")
+// A renewal after a publication that failed publishes the key again, though
+// a poll of the key has run to its end in the lead: the zone is held until
+// the key is published (keyPolls' unpublished), and a renewal that kept the
+// key as it is would leave it held for the rest of the lead.
+func TestARenewalAfterAFailedPublicationPublishesTheKey(t *testing.T) {
+	r := newFirstLoadRig(t, "failed.firstload.example.")
+	// the poll runs to its end at once
+	r.conf.InternalMp.keyPoll = func(_ context.Context, _ ZoneName, _ string, keyid uint16, _ uint8) {
+		r.polls <- keyid
+	}
 	r.gossipLead(7, r.us)
 	r.setUpReturned(t, "the lead taken from gossip")
 	r.firstLoad()
 	r.keySent(t, "the first load")
 	r.polled(t, "the first load")
+	lead := r.lem.LeadStart(r.zone)
+	waitFor(t, "the first load's poll to end in the lead", func() bool {
+		_, _, ended := r.conf.InternalMp.keyPolls.state(r.zone)
+		return lead != 0 && ended.leadStart == lead && ended.keyid == r.key.keyid
+	})
+	// a set-up in the lead whose publication failed, as one that retired
+	// a second active key and then could not send the KEY leaves it
+	r.conf.InternalMp.keyPolls.begin(r.zone).end(true)
 
-	r.conf.takeUp(r.ctx, r.zone)
-	r.keySent(t, "the take-up")
-	if keyid := r.polled(t, "the take-up"); keyid != r.key.keyid {
-		t.Errorf("the take-up's poll is of key %d, want the zone's key %d", keyid, r.key.keyid)
+	r.gossipLead(8, r.us)
+	if err := r.setUpReturned(t, "the renewal after a failed publication"); err != nil {
+		t.Fatalf("the renewal's set-up: %v", err)
 	}
-}
-
-// A poll that offers the key to the parent again, with no publication
-// (reofferZoneKey), does not stand for the set-up's: the set-up that runs
-// meanwhile hands the combiner the KEY, and polls. Only a poll that follows
-// a send of the key in the lead keeps it.
-func TestAPollOnlyOfferDoesNotKeepTheKeyFromTheSetUp(t *testing.T) {
-	r := newFirstLoadRig(t, "reoffer.firstload.example.")
-	r.gossipLead(7, r.us)
-	r.setUpReturned(t, "the lead taken from gossip")
-	r.mpzd.SetRuntimeOption(tdns.OptParentSync, true)
-	// a key round's offer again of the key the zone publishes, before the
-	// first load's callback runs: a poll, and no KEY to the combiner
-	r.conf.launchKeyPoll(r.ctx, nil, r.zone, string(r.zone), r.key.keyid, r.key.key.Algorithm)
-	r.polled(t, "the offer again")
-	r.keyNotSent(t, "the offer again")
-
-	r.lem.electAtFirstLoad(r.mpzd.ZoneData)
-	r.keySent(t, "the first load while the offer's poll runs")
-	if keyid := r.polled(t, "the first load while the offer's poll runs"); keyid != r.key.keyid {
-		t.Errorf("the first load's poll is of key %d, want the zone's key %d", keyid, r.key.keyid)
+	if got := r.lem.LeadStart(r.zone); got != lead {
+		t.Fatalf("precondition: the renewal is of the same lead, %d, not %d", lead, got)
+	}
+	r.keySent(t, "the renewal after a failed publication")
+	r.polled(t, "the renewal after a failed publication")
+	if _, unpublished, _ := r.conf.InternalMp.keyPolls.state(r.zone); unpublished {
+		t.Errorf("the zone is still held for the failed publication after the renewal published the key\n%s", r.alog)
 	}
 }
