@@ -43,7 +43,6 @@ type mpagentYAML struct {
 	} `yaml:"multi-provider"`
 	APIServer struct {
 		Addresses []string `yaml:"addresses"`
-		APIKey    string   `yaml:"apikey"`
 		CertFile  string   `yaml:"certfile"`
 	} `yaml:"apiserver"`
 }
@@ -55,7 +54,6 @@ type mpsignerYAML struct {
 	} `yaml:"multi-provider"`
 	APIServer struct {
 		Addresses []string `yaml:"addresses"`
-		APIKey    string   `yaml:"apikey"`
 	} `yaml:"apiserver"`
 }
 
@@ -66,7 +64,6 @@ type mpcombinerYAML struct {
 	} `yaml:"multi-provider"`
 	APIServer struct {
 		Addresses []string `yaml:"addresses"`
-		APIKey    string   `yaml:"apikey"`
 	} `yaml:"apiserver"`
 }
 
@@ -77,7 +74,6 @@ type mpauditorYAML struct {
 	} `yaml:"multi-provider"`
 	APIServer struct {
 		Addresses []string `yaml:"addresses"`
-		APIKey    string   `yaml:"apikey"`
 	} `yaml:"apiserver"`
 }
 
@@ -151,7 +147,6 @@ func parseAgentFile(path string, out *AgentValues, seeds *agentSeeds) error {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
 	out.Identity = y.MultiProvider.Identity
-	out.ApiKey = y.APIServer.APIKey
 	out.LocalNameservers = y.MultiProvider.Local.Nameservers
 	out.LocalNotify = y.MultiProvider.Local.Notify
 	seeds.josePriv = y.MultiProvider.LongTermJosePrivKey
@@ -181,7 +176,6 @@ func parseSignerFile(path string, out *SignerValues) error {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
 	out.Identity = y.MultiProvider.Identity
-	out.ApiKey = y.APIServer.APIKey
 	return nil
 }
 
@@ -198,7 +192,6 @@ func parseCombinerFile(path string, out *CombinerValues) error {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
 	out.Identity = y.MultiProvider.Identity
-	out.ApiKey = y.APIServer.APIKey
 	return nil
 }
 
@@ -215,6 +208,5 @@ func parseAuditorFile(path string, out *AuditorValues) error {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
 	out.Identity = y.MultiProvider.Identity
-	out.ApiKey = y.APIServer.APIKey
 	return nil
 }

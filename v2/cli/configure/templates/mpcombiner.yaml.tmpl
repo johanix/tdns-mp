@@ -42,9 +42,12 @@ authengine:
    # signer never sees it go backwards.
    outbound-soa-serial:  persist
 
+# Management API. tdns-mpcli, run as root on this host, uses the local
+# admin socket named after this file (no key, no certificate). The TCP
+# address is TLS 1.3 with client certificates, and turns every client
+# away until this file's access file lists it.
 apiserver:
    addresses:      [ '{{.CombinerApiListen}}' ]
-   apikey:         {{.Combiner.ApiKey}}
    certfile:       {{.Paths.CombinerCert}}
    keyfile:        {{.Paths.CombinerKey}}
 

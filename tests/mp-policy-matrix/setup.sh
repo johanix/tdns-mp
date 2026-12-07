@@ -2,8 +2,9 @@
 # Seed the mp-policy-matrix rig into $RIG (default /var/tmp/mp-policy-matrix).
 #
 # Copies the binaries in, generates every config and zone from cells.tsv,
-# mints API keys, TLS certificates and JOSE keypairs. Nothing secret is in
-# the repo; everything whose value changes per issuance is made here.
+# mints TLS certificates and JOSE keypairs. Nothing secret is in the repo;
+# everything whose value changes per issuance is made here. There are no API
+# keys: tdns-mpcli reaches each daemon on its local admin socket in $RIG/sock.
 #
 # Re-running is destructive to state (db, logs, keys). Pass -k to keep the
 # existing keys and certificates.
@@ -25,6 +26,9 @@ KEEP=0
 [ "$1" = "-k" ] && KEEP=1
 
 case "$RIG" in /*) ;; *) echo "RIG must be absolute: $RIG" >&2; exit 1 ;; esac
+# The daemons' admin sockets are $RIG/sock/<daemon>.sock, and a socket path
+# has a limit (100 characters in tdns).
+[ "${#RIG}" -le 78 ] || { echo "RIG is too long for the daemons' admin sockets ($RIG/sock/p1-combiner.sock): at most 78 characters" >&2; exit 1; }
 for tool in python3 openssl dig lsof; do
 	command -v "$tool" >/dev/null || { echo "need $tool on PATH" >&2; exit 1; }
 done
@@ -63,20 +67,6 @@ cp "$TDNS/cmdv2/auth/tdns-auth" "$RIG/bin/"
 python3 "$SRC/gen.py" "$RIG" "$SRC/cells.tsv" "$RIG" $CELLS
 # shellcheck disable=SC1091
 . "$RIG/ports.env"
-
-# --- API keys: one per daemon, substituted into every generated yaml -----
-subst() { # name
-	key=$(openssl rand -hex 16)
-	for f in "$RIG"/world/*.yaml "$RIG"/p?/*.yaml "$RIG"/auditor/*.yaml "$RIG"/tdns-mpcli.yaml; do
-		[ -f "$f" ] || continue
-		sed -i.bak "s|@APIKEY_$1@|$key|g" "$f" && rm -f "$f.bak"
-	done
-}
-subst world; subst auditor
-for p in $providers; do subst "${p}_agent"; subst "${p}_combiner"; subst "${p}_signer"; done
-if grep -rl '@APIKEY_' "$RIG"/*.yaml "$RIG"/*/*.yaml >/dev/null 2>&1; then
-	echo "unsubstituted placeholder left:" >&2; grep -rn '@APIKEY_' "$RIG"/*.yaml "$RIG"/*/*.yaml >&2; exit 1
-fi
 
 # --- TLS certificates for the management APIs (self-signed, CN = identity)
 cert() { # dir name cn
