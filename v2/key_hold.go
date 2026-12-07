@@ -61,7 +61,7 @@ type keyPollBook struct {
 	ended map[ZoneName]keyPollEnd
 	// polling: the polls that run, by the key and the lead they started in
 	// (launchKeyPoll). A renewal of that lead neither publishes the key
-	// again nor starts a second poll while one runs (pollRuns).
+	// again nor starts a second poll while one runs (renewalPoll).
 	polling map[ZoneName]map[keyPollEnd]int
 	// owed: zones held with no catch-up tracker to keep the owed mark.
 	owed map[ZoneName]bool
@@ -173,7 +173,7 @@ func (b *keyPollBook) published(zone ZoneName) {
 // renewal of the lead keeps the key. One that returned because the lead
 // moved notes nothing: the poll did not run to its end, and a later lead,
 // or the same one taking the zone up again, polls anew. The poll no longer
-// runs (pollRuns).
+// runs (polling): a renewal reads the one or the other (renewalPoll).
 func (b *keyPollBook) pollEnded(zone ZoneName, keyid uint16, leadStart uint64, finished bool) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -196,13 +196,22 @@ func (b *keyPollBook) pollEnded(zone ZoneName, keyid uint16, leadStart uint64, f
 	return b.running[zone]
 }
 
-// pollRuns: a poll of the zone's key keyid runs that started in the lead
-// leadStart (launchKeyPoll).
-func (b *keyPollBook) pollRuns(zone ZoneName, keyid uint16, leadStart uint64) bool {
+// renewalPoll is what a set-up in the lead leadStart reads of the zone's
+// key keyid, in one read: the poll that ran to its end last, or the poll of
+// the key that runs in the lead (runs), and whether a publication failed
+// since (unpublished). pollEnded moves a poll from the one to the other
+// under the same lock, so a poll that ends meanwhile is seen as the one or
+// the other.
+func (b *keyPollBook) renewalPoll(zone ZoneName, keyid uint16, leadStart uint64) (polled keyPollEnd, runs, unpublished bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
-	return leadStart != 0 && b.polling[canonZone(zone)][keyPollEnd{keyid, leadStart}] > 0
+	zone = canonZone(zone)
+	polled, unpublished = b.ended[zone], b.unpublished[zone]
+	if leadStart != 0 && b.polling[zone][keyPollEnd{keyid, leadStart}] > 0 {
+		polled, runs = keyPollEnd{keyid, leadStart}, true
+	}
+	return polled, runs, unpublished
 }
 
 // sentTo notes where the zone's KEY keyid went, in the lead leadStart.

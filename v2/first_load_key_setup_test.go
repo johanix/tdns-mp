@@ -45,7 +45,7 @@ func newFirstLoadRig(t *testing.T, zone string) *firstLoadRig {
 	t.Cleanup(func() { stopElectionTimers(kr.lem) })
 	// The poll runs until the test ends, as one that waits for the KEY to be
 	// served and for the parent's word does. A second set-up in the lead
-	// meanwhile keeps the key as it is (pollRuns).
+	// meanwhile keeps the key as it is (renewalPoll).
 	kr.conf.InternalMp.keyPoll = func(ctx context.Context, _ ZoneName, _ string, keyid uint16, _ uint8) {
 		kr.polls <- keyid
 		<-ctx.Done()
@@ -282,8 +282,9 @@ func TestASkippedKeySetupRunsOnlyForTheLeadThatSkippedIt(t *testing.T) {
 // A renewal of the lead while the poll that the first load's set-up started
 // still runs leaves the KEY and the poll as they are: one publication and
 // one poll, as before #407, when the renewal's set-up was the lead's first.
-// A new lead publishes the key and polls anew, whatever runs of the old
-// lead's poll.
+// A publication that failed meanwhile is retried: the renewal publishes the
+// key, and the zone is no longer held for it. A new lead publishes the key
+// and polls anew, whatever runs of the old lead's poll.
 func TestARenewalWhileTheFirstLoadsPollRunsKeepsTheKey(t *testing.T) {
 	t.Run("renewal", func(t *testing.T) {
 		r := newFirstLoadRig(t, "renewal.firstload.example.")
@@ -305,6 +306,28 @@ func TestARenewalWhileTheFirstLoadsPollRunsKeepsTheKey(t *testing.T) {
 		r.notPolled(t, "the renewal while the poll runs")
 		if !strings.Contains(r.alog.String(), "a renewal of the lead keeps the zone's SIG(0) key as it is: published, and its poll in this lead runs") {
 			t.Errorf("the renewal did not say that it keeps the key whose poll runs\n%s", r.alog)
+		}
+	})
+
+	t.Run("publication failed", func(t *testing.T) {
+		r := newFirstLoadRig(t, "failed.firstload.example.")
+		r.gossipLead(7, r.us)
+		r.setUpReturned(t, "the lead taken from gossip")
+		r.firstLoad()
+		r.keySent(t, "the first load")
+		r.polled(t, "the first load")
+		// a set-up in the lead whose publication failed, as one that retired
+		// a second active key and then could not send the KEY leaves it
+		r.conf.InternalMp.keyPolls.begin(r.zone).end(true)
+
+		r.gossipLead(8, r.us)
+		if err := r.setUpReturned(t, "the renewal after a failed publication"); err != nil {
+			t.Fatalf("the renewal's set-up: %v", err)
+		}
+		r.keySent(t, "the renewal after a failed publication")
+		r.polled(t, "the renewal after a failed publication")
+		if _, unpublished, _ := r.conf.InternalMp.keyPolls.state(r.zone); unpublished {
+			t.Errorf("the zone is still held for the failed publication after the renewal published the key\n%s", r.alog)
 		}
 	})
 

@@ -86,14 +86,16 @@ func (conf *Config) leaderKeySetup(ctx context.Context, zone ZoneName, elected b
 	// again and no poll, whatever the poll's outcome. A new lead, a new or
 	// taken key, and a restart publish and poll as before. A poll that runs
 	// may be the one the zone's first load started (#407): a second set-up
-	// meanwhile would hand the combiner the KEY again and poll twice.
+	// meanwhile would hand the combiner the KEY again and poll twice. A
+	// publication that failed since is retried: the zone stays held until
+	// the key is published (keyPolls' unpublished).
 	leadStart := lem.LeadStart(zone)
-	_, _, polled := conf.InternalMp.keyPolls.state(zone)
+	polled, runs, unpublished := conf.InternalMp.keyPolls.renewalPoll(zone, zk.held.keyid, leadStart)
 	how := "bootstrapped in this lead"
-	if conf.InternalMp.keyPolls.pollRuns(zone, zk.held.keyid, leadStart) {
-		polled, how = keyPollEnd{keyid: zk.held.keyid, leadStart: leadStart}, "its poll in this lead runs"
+	if runs {
+		how = "its poll in this lead runs"
 	}
-	if renewalKeepsKey(zk, polled, leadStart) {
+	if !unpublished && renewalKeepsKey(zk, polled, leadStart) {
 		lgAgent.Info("a renewal of the lead keeps the zone's SIG(0) key as it is: published, and "+how,
 			"zone", zone, "keyid", zk.held.keyid)
 		// a location the zone has gained since, at-ns once HSYNC3 is added,
