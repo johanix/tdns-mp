@@ -98,7 +98,7 @@ func TestRoleForCmdWalksUp(t *testing.T) {
 // instantiated as an instance and checks that every command in it resolves
 // to that instance -- the property the whole mechanism exists for.
 func TestEveryTreeLeafResolvesItsInstance(t *testing.T) {
-	for kind, newTree := range knownInstanceRoles {
+	for kind, newTree := range instanceRoles {
 		name := "x-" + kind
 		root := newTree(name, name)
 		var walk func(c *cobra.Command)

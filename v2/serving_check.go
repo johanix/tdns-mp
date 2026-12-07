@@ -94,7 +94,7 @@ func servingAddrs(ctx context.Context, ns string) ([]string, error) {
 	}
 	var addrs []string
 	for _, addrType := range []uint16{dns.TypeA, dns.TypeAAAA} {
-		resp, err := imr.ImrQuery(ctx, ns, addrType, dns.ClassINET, nil)
+		resp, err := imr.ImrQuery(ctx, ns, addrType, dns.ClassINET)
 		if err != nil || resp == nil || resp.RRset == nil {
 			continue
 		}
