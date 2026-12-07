@@ -90,9 +90,12 @@ multi-provider:
    # A change of the owner's instructions, in seconds; the default.
    transitions:
       # A telling heard longer ago does not count for the thaw, and a
-      # leaving voting member whose telling has not counted for this long
-      # is excused.
+      # leaving voting member whose telling has not counted for this long,
+      # or that has not confirmed a step for this long, is excused.
       leaving-timeout:        3600
+      # A step, a distribution and the leader's NOTIFY for its CSYNC wait
+      # this long for a member with no role, then go on without it.
+      no-role-timeout:        900
 
 service:
    name:           TDNS-MPAGENT
@@ -108,11 +111,12 @@ listeners:
    # listeners.certfile/keyfile.
    transports:     [ do53 ]
 
-# Management API (used by tdns-mpcli for control/inspection).
+# Management API. tdns-mpcli, run as root on this host, uses the local
+# admin socket named after this file (no key, no certificate). The TCP
+# address is TLS 1.3 with client certificates, and turns every client
+# away until this file's access file lists it.
 apiserver:
    addresses:      [ '{{.AgentApiListen}}' ]
-   # Pre-shared key for X-API-Key auth; matches mpcli's config.
-   apikey:         {{.Agent.ApiKey}}
    certfile:       {{.Paths.AgentCert}}
    keyfile:        {{.Paths.AgentKey}}
 

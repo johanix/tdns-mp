@@ -5,12 +5,15 @@ package tdnsmp
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	tdns "github.com/johanix/tdns/v2"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/edns0"
 	"github.com/miekg/dns"
 )
 
@@ -27,7 +30,14 @@ import (
 //   - a poll of the zone's key with its parent runs in this process
 //     (ParentSyncAfterKeyPublication): it bootstraps the key once the key
 //     is served, and the sync signed with it waits for that; or
-//   - a key this agent made or took was not published.
+//   - a key this agent made or took was not published; or
+//   - the parent's last verdict on the zone's key, as tdns recorded it, is
+//     that it does not trust the key yet (keyPending, plan S14): every sync
+//     the leader asks for, the election's included, waits until the key is
+//     usable, and tdns asks for one when the parent trusts it
+//     (ParentSyncAfterKeyPublication). A key the parent never gave a verdict
+//     on waits only until a poll of it has run to its end in this lead
+//     (parentHoldsKey).
 //
 // The held sync is owed, and asked for when the hold ends: when the last
 // poll of the zone's key ends (keyPollEnded), when the key is retired to one,
@@ -45,12 +55,24 @@ type keyPollBook struct {
 	unpublished map[ZoneName]bool
 	// ended: the zone's key whose poll last ended in this process, and the
 	// lead it ran in (LeaderElectionManager.LeadStart). A renewal of that
-	// lead neither publishes the key again nor starts another poll.
+	// lead neither publishes the key again nor starts another poll, and a
+	// key the parent gave no verdict on holds no sync after it
+	// (parentHoldsKey).
 	ended map[ZoneName]keyPollEnd
 	// owed: zones held with no catch-up tracker to keep the owed mark.
 	owed map[ZoneName]bool
+	// offered: when the zone's key was last offered to the parent (a poll
+	// launched), which paces the leader's offers again (plan S14).
+	offered map[ZoneName]time.Time
+	// lost: the zone publishes a KEY that no agent asked holds, by its key
+	// id, as the leader's last round found (step 7b); shown as LOST.
+	lost map[ZoneName]uint16
 	// logged: when the hold was last logged for the zone (once an hour).
 	logged map[ZoneName]time.Time
+	// sent: where the zone's KEY last went with its publish instruction,
+	// and the lead it went in (sendZoneKey). A location the zone has now that
+	// it did not name sends the KEY again (sendKeyToNewLocations).
+	sent map[ZoneName]keySent
 	// retesting: a backstop pass runs (retestKeyHoldsInBackground).
 	retesting atomic.Bool
 	// goroutines: the polls and the backstop passes, each to its end, the
@@ -67,6 +89,12 @@ type keyPollEnd struct {
 	leadStart uint64
 }
 
+type keySent struct {
+	keyid     uint16
+	leadStart uint64
+	locations []string
+}
+
 func (b *keyPollBook) init() {
 	if b.running == nil {
 		b.running = map[ZoneName]int{}
@@ -74,6 +102,9 @@ func (b *keyPollBook) init() {
 		b.ended = map[ZoneName]keyPollEnd{}
 		b.owed = map[ZoneName]bool{}
 		b.logged = map[ZoneName]time.Time{}
+		b.offered = map[ZoneName]time.Time{}
+		b.lost = map[ZoneName]uint16{}
+		b.sent = map[ZoneName]keySent{}
 	}
 }
 
@@ -149,6 +180,53 @@ func (b *keyPollBook) pollEnded(zone ZoneName, keyid uint16, leadStart uint64, f
 		b.ended[zone] = keyPollEnd{keyid: keyid, leadStart: leadStart}
 	}
 	return b.running[zone]
+}
+
+// sentTo notes where the zone's KEY keyid went, in the lead leadStart.
+func (b *keyPollBook) sentTo(zone ZoneName, keyid uint16, leadStart uint64, locations []string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.init()
+	b.sent[canonZone(zone)] = keySent{keyid: keyid, leadStart: leadStart, locations: slices.Clone(locations)}
+}
+
+// lastSent is where the zone's KEY last went, and in which lead.
+func (b *keyPollBook) lastSent(zone ZoneName) keySent {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.init()
+	return b.sent[canonZone(zone)]
+}
+
+// lastOffer is when the zone's key was last offered to the parent.
+func (b *keyPollBook) lastOffer(zone ZoneName) time.Time {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.init()
+	return b.offered[canonZone(zone)]
+}
+
+// setLost notes whether the zone's published KEY keyid is lost: no agent
+// asked holds it.
+func (b *keyPollBook) setLost(zone ZoneName, lost bool, keyid uint16) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.init()
+	if lost {
+		b.lost[canonZone(zone)] = keyid
+	} else {
+		delete(b.lost, canonZone(zone))
+	}
+}
+
+// lostKey is the zone's published KEY that no agent asked holds, if the
+// leader's last round found one.
+func (b *keyPollBook) lostKey(zone ZoneName) (uint16, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.init()
+	keyid, ok := b.lost[canonZone(zone)]
+	return keyid, ok
 }
 
 // state is what the hold reads of the zone.
@@ -241,14 +319,156 @@ func (conf *Config) keyHold(ctx context.Context, zone ZoneName) (uses bool, why 
 	if len(zk.active) != 1 {
 		return true, "signing key differs"
 	}
-	running, unpublished, _ := conf.InternalMp.keyPolls.state(zone)
+	running, unpublished, ended := conf.InternalMp.keyPolls.state(zone)
 	if running > 0 {
 		return true, "poll running"
 	}
 	if unpublished {
 		return true, "not published"
 	}
+	if parentHoldsKey(zk.held.parentState, conf.keyPolledInLead(zone, zk.held.keyid, ended)) {
+		return true, "the parent has not taken the key"
+	}
 	return true, ""
+}
+
+// parentHoldsKey: tdns's record of the zone's key (parent_state) holds the
+// leader's sync. The parent trusts the key: no hold. Any verdict the parent
+// gave that is not trusted holds, as it did.
+//
+// The parent never gave a verdict on the key (0, or tdns's uninitialised
+// sentinel): it holds until a poll of the key has run to its end in this
+// lead (polledInLead), and then no longer. A parent that does not answer
+// KeyState never gives a verdict, so after that poll the next sync tests the
+// key (tdns-mp #404, ruling (a)): tdns records the key trusted when the
+// parent answers that UPDATE with NOERROR, and a BADKEY starts tdns's
+// re-bootstrap, which waits for the key to be served. The cost: that one
+// sync may be signed with a key the parent has not verified yet, and only
+// where the parent never says.
+//
+// Until that poll ends, a key with no verdict is one the parent has not been
+// asked about yet: a key just made or taken up and published before its poll
+// starts, or one whose poll a freeze held. A sync signed with it gets BADKEY
+// (keys-k3).
+func parentHoldsKey(state uint8, polledInLead bool) bool {
+	switch state {
+	case edns0.KeyStateTrusted:
+		return false
+	case 0, edns0.KeyStateUninitialized:
+		return !polledInLead
+	}
+	return true
+}
+
+// keyPolledInLead: a poll of the zone's key keyid ran to its end in this
+// process, in the lead this agent holds now (keyPolls' ended, as pollEnded
+// notes it). A new lead, a restart, a poll the freeze held and a poll of
+// another key do not count.
+func (conf *Config) keyPolledInLead(zone ZoneName, keyid uint16, ended keyPollEnd) bool {
+	lem := conf.InternalMp.LeaderElectionManager
+	if lem == nil {
+		return false
+	}
+	leadStart := lem.LeadStart(zone)
+	return leadStart != 0 && ended.leadStart == leadStart && ended.keyid == keyid
+}
+
+// keyPending: this agent leads the zone, the zone uses a key, and this agent
+// holds no key, or holds one whose last verdict from the parent, as tdns
+// recorded it (parent_state), holds the sync (parentHoldsKey). While it is
+// true every sync the leader asks for is held (keyHold), and the key rounds
+// offer the key again (reofferZoneKey). Nothing is pending for a parent known
+// to take no UPDATE (plan S14), or for a key the parent never gave a verdict
+// on once a poll of it has run to its end in this lead (#404).
+func (conf *Config) keyPending(ctx context.Context, zone ZoneName) bool {
+	if lem := conf.InternalMp.LeaderElectionManager; lem == nil || !lem.IsLeader(zone) {
+		return false
+	}
+	if !conf.zoneUsesKey(ctx, zone) {
+		return false
+	}
+	kdb := conf.zoneKeyDB(zone)
+	if kdb == nil {
+		return true
+	}
+	zk, err := readZoneKey(kdb, zone)
+	if err != nil || zk.held == nil {
+		return true
+	}
+	_, _, ended := conf.InternalMp.keyPolls.state(zone)
+	return parentHoldsKey(zk.held.parentState, conf.keyPolledInLead(zone, zk.held.keyid, ended))
+}
+
+// rolloverInZone: a key rollover is under way in the zone, at this provider
+// or by the latest first-hand telling of a voting member, heard within the
+// time a telling counts (S5a's predicate, as the thaw reads it).
+func (conf *Config) rolloverInZone(zone string) bool {
+	tm := conf.InternalMp.MPTransport
+	if tm == nil {
+		return false
+	}
+	if tm.rolloverAt(zone) {
+		return true
+	}
+	voting := conf.InternalMp.Instructions.activeVoters(zone)
+	timeout := leavingTimeoutFor(conf.MpConfig())
+	for _, st := range tm.stamps.firstHand(canonicalName(zone)) {
+		if st.Rollover && isAmong(voting, AgentId(st.identity)) && time.Since(st.heard) <= timeout {
+			return true
+		}
+	}
+	return false
+}
+
+// offerHeld holds the publication of the zone's key and its offers to the
+// parent (the poll, and the bootstrap in it) while the zone is frozen, as
+// syncHeld holds every other change (plan S6), except while a key rollover
+// under way in the zone waits for the parent to trust the key (keyPending):
+// the rollover's DS sync waits for the key, so holding its offers would
+// leave the rollover and the thaw waiting for each other (design 3.1, 6;
+// plan S14).
+func (conf *Config) offerHeld(ctx context.Context, zone ZoneName) (held bool, why string) {
+	if len(conf.zoneFrozen(string(zone))) > 0 && conf.rolloverInZone(string(zone)) && conf.keyPending(ctx, zone) {
+		lgAgent.Info("the zone's SIG(0) key is offered during the transition: a rollover under way waits for the parent to trust it", "zone", zone)
+		return false, ""
+	}
+	return conf.syncHeld(string(zone), syncOther)
+}
+
+// zoneKeyLine is the status of the zone's SIG(0) key at the leader, for
+// `agent parentsync status`: LOST when its last round found the published
+// KEY held by no agent asked, and while the parent does not trust the key
+// held, that it was offered and not taken, or that the parent refuses it
+// (decision 99). "" otherwise.
+func (conf *Config) zoneKeyLine(ctx context.Context, zone ZoneName) string {
+	if lem := conf.InternalMp.LeaderElectionManager; lem == nil || !lem.IsLeader(zone) {
+		return ""
+	}
+	kdb := conf.zoneKeyDB(zone)
+	if kdb == nil {
+		return ""
+	}
+	zk, err := readZoneKey(kdb, zone)
+	if err != nil {
+		return ""
+	}
+	if zk.held == nil {
+		if keyid, lost := conf.InternalMp.keyPolls.lostKey(zone); lost && len(zk.published) == 1 && zk.published[0].KeyTag() == keyid {
+			return "LOST"
+		}
+		return ""
+	}
+	if !conf.keyPending(ctx, zone) {
+		return ""
+	}
+	switch zk.held.parentState {
+	case edns0.KeyStateRefused, edns0.KeyStateInvalid:
+		return fmt.Sprintf("key %d: the parent refuses it (%s)", zk.held.keyid, edns0.KeyStateToString(zk.held.parentState))
+	}
+	if zk.held.creator == "leader-election" {
+		return fmt.Sprintf("new key %d made and offered; the parent has not taken it yet", zk.held.keyid)
+	}
+	return fmt.Sprintf("key %d offered; the parent has not taken it yet", zk.held.keyid)
 }
 
 // holdForZoneKey holds the leader's sync of a multi-provider zone while the
@@ -386,6 +606,10 @@ func (conf *Config) launchKeyPoll(ctx context.Context, tk *keyPollToken, zone Zo
 		tk = b.begin(zone)
 	}
 	tk.handed = true
+	b.mu.Lock()
+	b.init()
+	b.offered[canonZone(zone)] = time.Now()
+	b.mu.Unlock()
 	var leadStart uint64
 	if lem := conf.InternalMp.LeaderElectionManager; lem != nil {
 		leadStart = lem.LeadStart(zone)

@@ -1,6 +1,6 @@
 # Changes to the zone owner's instructions: numbered by the owner, agreed before they act, carried out by the leader
 
-**Status:** PROPOSAL, 2026-10-18, revision 6 (2026-10-26); rule 2 amended 2026-10-28.
+**Status:** PROPOSAL, 2026-10-18, revision 6 (2026-10-26); rule 2 amended 2026-10-28; 3.2 amended 2026-11-02.
 
 This document describes how tdns-mp handles a change of a zone owner's instructions: every edit of the zone's HSYNC3 or HSYNCPARAM records. It describes the design as it is meant to stand. The difference from today's code and the steps of the work are in the plan beside it, `2026-10-18-owner-instruction-transitions-plan.md`, whose section 6 lists the decisions this design rests on and the parts of the membership design it changes.
 
@@ -90,7 +90,7 @@ An agent enters this phase for a zone when it holds a serial above its active on
 The leader of the zone's group under N thaws the zone to a serial V when all of these hold:
 
 - every voting member under N, the leader included, tells, first hand and in its latest message, active N and that it agrees on V, by serial and digest, and has its signer's hold confirmed; a refusal of a serial above V holds nothing; the leader agrees on V too;
-- no key rollover is under way in the zone, by every voting member's latest telling, an emergency rollover included;
+- no key rollover is under way in the zone, by every voting member's latest telling, an emergency rollover included. *Amended 2026-11-02 (the project owner's ruling: "addition of a standby key is not the start of a key rollover"):* a key on its way to being a standby key, and not a rollover's, holds no thaw; a key whose distribution to the other signers is still in flight does;
 - the leader has nothing in flight towards the parent: no sync, no retry of an UPDATE, no offer of the zone's key, no NOTIFY waiting. Entering agreeing, the leader stops starting such work except for a rollover under way, and cancels what it has left at the thaw's turn through a context of its own for the zone. The same drain is made at every hand-over of the zone's leadership.
 
 **A leaving voting member** is one that votes under N and not under V. One whose telling has not met the first two conditions for a configured time, counted from when this agent first holds V, heard or not, is excused from these conditions, its rollover flag included:
@@ -117,7 +117,12 @@ The leader under V carries out what the difference between N and V calls for, st
 - **A provider whose removal is under way stays a member,** with no role, until its removal is done. Every agent keeps the removal's state on disk, from the leader's first-hand steps, and tells it in its stamp. An agent that missed the end drops it when the leader's first-hand stamp shows the transition done. A leader without the state takes it from the members' stamps.
 - **A newer serial during reconciling waits** until the transition under way is done. Agents hold it and tell it as their newest, and nothing of it is agreed or thawed before "done": one transition at a time. An owner who made a mistake publishes the correction; it takes effect after "done". So no later thaw ever lands inside a reconciliation, and a removal is never interrupted.
 - **The last step of every transition** is that every voting member's combiner and signer hold V. Members with no role are waited for within their time-out (section 4); excused leaving members are not waited for.
+
+  *Amended 2026-11-02:* a step does not wait for a member with no role whose stamp tells no active serial, or one above V: it cannot hold a step of V (plan S12, its status item 9).
+
 - **Done.** The leader says so, first hand, and every agent's status and the auditor show the zone at V, done. Then each agent drops from its own stores what the active instructions do not entitle any provider to (the sweep), never while the zone is frozen and never towards its peers. A newer serial that waited is then agreed. The agent's own kept changes are handled by V, in order. (The distributions of others that were kept are handled at the activation, rule 6.) The owner can see that the next edit may follow.
+
+  *Amended 2026-10-29 (Johan):* when a newer serial waited, the zone goes from reconciling straight to agreeing on it, frozen throughout, and the agent's own kept changes go out after that serial's transition is done, by its instructions (plan S12, its status item 7).
 
 ### 3.4 After a start
 

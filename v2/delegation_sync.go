@@ -43,6 +43,18 @@ func (hdb *HsyncDB) handleDelegationSyncRequest(ctx context.Context, notifyq cha
 	zd := ds.ZoneData
 	dss := ds.SyncStatus
 
+	// The agent's own identity zone has no delegation sync
+	// (tdns-mp #391), whoever asks: an election, the DS engine,
+	// an update from outside. Nothing is analysed or sent, and
+	// the parent's DSYNC is not looked up.
+	if conf.isIdentityZone(ds.ZoneName) {
+		lg.Debug("DelegationSyncher: the identity zone has no delegation sync, skipping", "zone", ds.ZoneName, "command", ds.Command)
+		if ds.Response != nil {
+			ds.Response <- tdns.DelegationSyncStatus{ZoneName: ds.ZoneName, Time: time.Now(), Msg: identityZoneNoSync}
+		}
+		return
+	}
+
 	switch ds.Command {
 
 	case "DELEGATION-SYNC-SETUP":
@@ -104,8 +116,8 @@ func (hdb *HsyncDB) handleDelegationSyncRequest(ctx context.Context, notifyq cha
 		}
 
 		// Only the elected leader of a multi-provider zone sends to the
-		// parent; a zone this daemon is primary for alone (its
-		// identity zone) has no election to wait for.
+		// parent; a zone this daemon is primary for alone has no
+		// election to wait for.
 		if lem := conf.InternalMp.LeaderElectionManager; lem != nil && ds.ZoneData != nil && ds.ZoneData.Options[tdns.OptMultiProvider] {
 			if !lem.IsLeader(ZoneName(ds.ZoneName)) {
 				lg.Info("DelegationSyncher: not the delegation sync leader, skipping DDNS", "zone", ds.ZoneName)
@@ -161,10 +173,10 @@ func (hdb *HsyncDB) handleDelegationSyncRequest(ctx context.Context, notifyq cha
 		msg, rcode, ur, pending, err := hdb.syncDelegation(ctx, conf, notifyq, ds, ds.SyncStatus, imr().Imr)
 		if err != nil {
 			if !retried() {
-				lg.Error("DelegationSyncher: error from SyncZoneDelegation, ignoring sync request", "zone", ds.ZoneName, "err", err)
+				logSyncFailed("DelegationSyncher: error from SyncZoneDelegation, ignoring sync request", ds.ZoneName, err)
 				return
 			}
-			lg.Error("DelegationSyncher: error from SyncZoneDelegation", "zone", ds.ZoneName, "err", err)
+			logSyncFailed("DelegationSyncher: error from SyncZoneDelegation", ds.ZoneName, err)
 			conf.leaderSyncFailed(ctx, ds, err)
 			return
 		}
@@ -210,8 +222,8 @@ func (hdb *HsyncDB) handleDelegationSyncRequest(ctx context.Context, notifyq cha
 			return
 		}
 		// Only the elected leader of a multi-provider zone sends to the
-		// parent; a zone this daemon is primary for alone (its
-		// identity zone) has no election to wait for.
+		// parent; a zone this daemon is primary for alone has no
+		// election to wait for.
 		if lem := conf.InternalMp.LeaderElectionManager; lem != nil && ds.ZoneData != nil && ds.ZoneData.Options[tdns.OptMultiProvider] {
 			if !lem.IsLeader(ZoneName(ds.ZoneName)) {
 				lg.Info("DelegationSyncher: not the delegation sync leader, skipping DDNS", "zone", ds.ZoneName)
@@ -310,7 +322,7 @@ func (hdb *HsyncDB) handleDelegationSyncRequest(ctx context.Context, notifyq cha
 		}
 		msg, rcode, ur, pending, err := hdb.syncDelegation(ctx, conf, notifyq, ds, syncstate, imr().Imr)
 		if err != nil {
-			lg.Error("DelegationSyncher: error from SyncZoneDelegation", "zone", ds.ZoneName, "err", err)
+			logSyncFailed("DelegationSyncher: error from SyncZoneDelegation", ds.ZoneName, err)
 			syncstate.Error = true
 			syncstate.ErrorMsg = err.Error()
 			syncstate.UpdateResult = ur
@@ -407,12 +419,21 @@ func (hdb *HsyncDB) syncDelegation(ctx context.Context, conf *Config, notifyq ch
 	runCtx, done := conf.delegationSyncRun(ctx, ds.ZoneName)
 	defer done()
 	// A sync cancelled at the thaw's turn (cancelParentWork) is owed until
-	// the transition is done, not retried as a failure (plan S7)
+	// the transition is done, not retried as a failure (plan S7). The error
+	// of a sync this agent cancelled carries the cause, so the syncher can
+	// tell the stop from a failure (logSyncFailed).
 	defer func() {
+		if err == nil {
+			return
+		}
 		var pw parentWorkCancelled
-		if err != nil && errors.As(context.Cause(runCtx), &pw) {
+		var lost leadLost
+		switch cause := context.Cause(runCtx); {
+		case errors.As(cause, &pw):
 			conf.syncHeld(ds.ZoneName, syncOther)
 			err = fmt.Errorf("%w: %w", pw, err)
+		case errors.As(cause, &lost):
+			err = fmt.Errorf("%w: %w", lost, err)
 		}
 	}()
 	if ownerSyncsDelegation(ds.ZoneData) {

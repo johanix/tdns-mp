@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -164,12 +165,37 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 					resp.ErrorMsg = fmt.Sprintf("RR type %s is not allowed", dns.TypeToString[rr.Header().Rrtype])
 					return
 				}
+				// A delete stays: it is how an operator leaves one KEY.
+				if isAdd && rr.Header().Rrtype == dns.TypeKEY {
+					resp.Error = true
+					resp.ErrorMsg = addedKEYRefusal(amp.Zone)
+					return
+				}
 				if isAdd {
 					rr.Header().Class = dns.ClassINET
 				} else {
 					rr.Header().Class = dns.ClassNONE
 				}
 				parsedRRs = append(parsedRRs, rr)
+			}
+
+			// A KEY delete at the leader does not take away the KEY it
+			// publishes: the operator's delete of that KEY is refused, and
+			// the replace below keeps it (#340).
+			var publishedKEY *dns.KEY
+			if !isAdd && slices.ContainsFunc(parsedRRs, func(rr dns.RR) bool { return rr.Header().Rrtype == dns.TypeKEY }) {
+				key, err := conf.keyLeaderPublishes(amp.Zone)
+				if err != nil {
+					resp.Error = true
+					resp.ErrorMsg = fmt.Sprintf("zone %s: the zone's SIG(0) keys could not be read: %v", amp.Zone, err)
+					return
+				}
+				if key != nil && slices.ContainsFunc(parsedRRs, func(rr dns.RR) bool { return isThisKey(rr, key) }) {
+					resp.Error = true
+					resp.ErrorMsg = publishedKEYRefusal(amp.Zone)
+					return
+				}
+				publishedKEY = key
 			}
 
 			zu := &ZoneUpdate{
@@ -274,6 +300,9 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 						}
 						newSet = filtered
 					}
+				}
+				if rrtype == dns.TypeKEY && publishedKEY != nil && !slices.ContainsFunc(newSet, func(rr dns.RR) bool { return isThisKey(rr, publishedKEY) }) {
+					newSet = append(newSet, publishedKEY)
 				}
 				records := make([]string, 0, len(newSet))
 				for _, rr := range newSet {
@@ -537,6 +566,7 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 			status.Frozen, status.Kept = conf.freezeLines(string(amp.Zone))
 			status.Combiner = conf.InternalMp.Handover.statusLine(string(amp.Zone))
 			status.Signer = conf.InternalMp.SignerHandover.statusLine(string(amp.Zone))
+			status.Sets = zd.setsLine()
 			if tm := conf.InternalMp.MPTransport; tm != nil {
 				status.InstructionMembers = tm.stamps.members(string(amp.Zone))
 			}
@@ -546,6 +576,7 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 				if why := conf.keyHoldReason(ctx, amp.Zone); why != "" {
 					status.KeyHold = "held until the zone's SIG(0) key is held and bootstrapped (" + why + ")"
 				}
+				status.ZoneKey = conf.zoneKeyLine(ctx, amp.Zone)
 			}
 			resp.Data = status
 			resp.Msg = fmt.Sprintf("Parent sync status for zone %s", amp.Zone)
@@ -1199,6 +1230,9 @@ func (conf *Config) APIagentDebug() func(w http.ResponseWriter, r *http.Request)
 
 		case "inject-replace":
 			conf.debugInjectReplace(r.Context(), mp, amp, &resp)
+
+		case "withdraw":
+			conf.debugWithdraw(&amp, &resp)
 
 		default:
 			resp.Error = true

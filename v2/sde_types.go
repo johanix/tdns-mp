@@ -36,7 +36,10 @@ type SynchedDataUpdate struct {
 	// established it, which the update's own word on where it comes from
 	// (AgentId) is not. A CSYNC is taken from the zone's leader only, and
 	// that is asked of this sender.
-	DeliveredBy   AgentId
+	DeliveredBy AgentId
+	// Withdraw: the update is the leader's withdrawal of AgentId's records
+	// (plan S16), which DeliveredBy sent; its answers go to DeliveredBy.
+	Withdraw      *Withdraw
 	Force         bool     // Bypass dedup check (always send even if RR already present)
 	SkipCombiner  bool     // Don't send to combiner (e.g. local DNSKEY changes — signer adds its own)
 	DnskeyKeyTags []uint16 // Key tags for DNSKEY propagation tracking (mpdist flow)
@@ -56,11 +59,17 @@ type SynchedDataUpdate struct {
 	// It passes a freeze (plan S6): a rollover under way, or an emergency
 	// one, as the signer starts no other.
 	Inventory bool
+	// Step: a step of the reconciliation sends this update, as its own
+	// distribution (plan S12). It passes a freeze.
+	Step bool
 	// replay: an owed change the release hands the engine again (plan S6);
 	// owed: this agent's owed changes, which a delete is checked against
 	// with the data (EvaluateUpdate).
 	replay bool
 	owed   []keptEntry
+	// leaderJudged: the kept list released this update, which is judged
+	// now and not kept again for the zone's leader (plan S15).
+	leaderJudged bool
 	// CatchUp: the update is the answer to a request for the zone's state
 	// (the membership design, 5.4).
 	CatchUp  *CatchUp `json:"catch_up,omitempty"`
@@ -74,10 +83,15 @@ type SynchedDataUpdate struct {
 
 // dropStaleOperations takes the operations the repo found stale out of the
 // update, so that they go no further: not to the key states, and not to the
-// combiner, which would put an older set back in the zone it publishes.
+// combiner, which would put an older set back in the zone it publishes. A
+// KEY's publish instruction goes with its KEY (#206, S14): it names the
+// same older KEY.
 func (u *SynchedDataUpdate) dropStaleOperations() {
 	if u.Update != nil && len(u.staleTypes) > 0 {
 		u.Update.Operations = u.freshOperations()
+		if u.staleTypes[dns.TypeKEY] {
+			u.Update.Publish = nil
+		}
 	}
 }
 
@@ -139,7 +153,9 @@ type SynchedDataCmd struct {
 	TargetAgent AgentId // For "resync-targeted": send only to this agent
 	// CatchUp: the request for the zone's state that a "resync-targeted"
 	// answers (the membership design, 5.3).
-	CatchUp  *CatchUp `json:"catch_up,omitempty"`
+	CatchUp *CatchUp `json:"catch_up,omitempty"`
+	// Withdraw: for "withdraw", the leader's withdrawal to send (plan S16)
+	Withdraw *Withdraw
 	Response chan *SynchedDataCmdResponse
 	// ownRead: for "own-read", what a re-read of the zone brought
 	// (own_read.go)
@@ -190,19 +206,30 @@ type ZoneDataRepo struct {
 	// DNSKEY replaces whose final confirmation waits for the combiner's word
 	// on that distribution's set (waitForCombiner). Engine only.
 	staleWaits map[string][]*staleWait
+	// withdrawals: the leader's withdrawals this agent sent, by
+	// distribution (withdrawal.go, plan S16). Under mu.
+	withdrawals map[string]sentWithdrawal
 }
 
 type replaceOrigin struct {
 	Time   time.Time
 	DistID string
+	// Under is the active serial stamped at the send, when the stamp
+	// told one (HasUnder): replaces are ordered by it first (plan S16).
+	Under    uint32
+	HasUnder bool
 }
 
 type PendingRemoteConfirmation struct {
 	OriginatingDistID string
 	OriginatingSender string
-	Mechanism         string
-	Zone              ZoneName
-	CreatedAt         time.Time
+	// Origin is whose records the update carries: its agent, and for the
+	// leader's withdrawal the provider, while OriginatingSender is the
+	// leader its answer goes to (plan S16)
+	Origin    AgentId
+	Mechanism string
+	Zone      ZoneName
+	CreatedAt time.Time
 	// StaleHeld: the records of the update's stale replaces that the repo
 	// holds. They did not go to the combiner; the confirmation to the
 	// sender names them beside what the combiner applied.
@@ -377,6 +404,9 @@ type ZoneAgentData struct {
 	Agents        []*Agent
 	MyUpstream    AgentId
 	MyDownstreams []AgentId
+	// Standing is each agent's standing in the zone, as zone mplist's This
+	// column names it (standingName, plan S15).
+	Standing map[AgentId]string
 }
 
 // ZoneAgentInfo is ZoneAgentData as the management API reports it.
@@ -385,6 +415,7 @@ type ZoneAgentInfo struct {
 	Agents        []*AgentInfo
 	MyUpstream    AgentId
 	MyDownstreams []AgentId
+	Standing      map[AgentId]string
 }
 
 // --- From zone_utils.go ---

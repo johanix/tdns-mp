@@ -53,7 +53,6 @@ type GlobalValues struct {
 // operator will fill them in later.
 type AgentValues struct {
 	Identity         string
-	ApiKey           string
 	LocalNameservers []string
 	LocalNotify      []string
 }
@@ -61,13 +60,11 @@ type AgentValues struct {
 // SignerValues is the coordinated config for tdns-mpsigner.
 type SignerValues struct {
 	Identity string
-	ApiKey   string
 }
 
 // CombinerValues is the coordinated config for tdns-mpcombiner.
 type CombinerValues struct {
 	Identity string
-	ApiKey   string
 }
 
 // AuditorValues is the coordinated config for tdns-mpauditor.
@@ -78,5 +75,4 @@ type CombinerValues struct {
 // generation alongside the three core roles.
 type AuditorValues struct {
 	Identity string
-	ApiKey   string
 }

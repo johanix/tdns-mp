@@ -94,7 +94,7 @@ func (conf *Config) SynchedDataEngine(ctx context.Context, msgQs *MsgQs) {
 	// 1. RFI EDITS -> combiner: all agents' contributions (baseline)
 	// 2. RFI KEYSTATE -> signer: DNSKEY inventory (local vs foreign keys)
 	//
-	// Uses conf.InternalMp.MPZoneNames (collected at parse time) instead of
+	// Uses conf.mpZoneNames() (collected at parse time) instead of
 	// scanning Zones.IterBuffered() -- avoids race with RefreshEngine.
 	tm := conf.InternalMp.MPTransport
 	hasCombiner := tm != nil && conf.namesCombiner()
@@ -103,8 +103,9 @@ func (conf *Config) SynchedDataEngine(ctx context.Context, msgQs *MsgQs) {
 	lgEngine.Info("SynchedDataEngine started")
 
 	if hasCombiner || hasSigner {
-		lgEngine.Info("startup hydration: MP zones to hydrate", "count", len(conf.InternalMp.MPZoneNames), "zones", conf.InternalMp.MPZoneNames)
-		for _, zname := range conf.InternalMp.MPZoneNames {
+		zones := conf.mpZoneNames()
+		lgEngine.Info("startup hydration: MP zones to hydrate", "count", len(zones), "zones", zones)
+		for _, zname := range zones {
 			zd, ok := Zones.Get(zname)
 			if !ok || zd == nil {
 				lgEngine.Warn("startup hydration: zone not in Zones map, skipping", "zone", zname)
@@ -169,6 +170,7 @@ func (conf *Config) SynchedDataEngine(ctx context.Context, msgQs *MsgQs) {
 
 		case <-trackingEvictTicker.C:
 			zdr.evictStaleTracking(1 * time.Hour)
+			conf.csyncsLookAgain(ctx, zdr)
 
 		case <-ownReadTicker.C:
 			owner.tick(ctx)
@@ -571,17 +573,42 @@ func (conf *Config) SynchedDataEngine(ctx context.Context, msgQs *MsgQs) {
 					Msg: note + fmt.Sprintf("Re-synced %d RRs for zone %s", totalRRs, sdcmd.Zone),
 				}
 
+			case "withdraw":
+				// the leader's withdrawal of another provider's records
+				// (agent debug withdraw, plan S16)
+				var r SynchedDataCmdResponse
+				if sdcmd.Withdraw == nil {
+					r.Error, r.Msg = true, "no withdrawal named"
+				} else if distID, err := conf.sendWithdrawal(zdr, sdcmd.Zone, AgentId(sdcmd.Withdraw.Provider), sdcmd.Withdraw.RRtype); err != nil {
+					r.Error, r.Msg = true, err.Error()
+				} else {
+					r.Msg = fmt.Sprintf("withdrawing %s's %s records in zone %s (distribution %s)", sdcmd.Withdraw.Provider, sdcmd.Withdraw.RRtype, sdcmd.Zone, distID)
+				}
+				if sdcmd.Response != nil {
+					sdcmd.Response <- &r
+				}
+
 			case "instr-activated":
 				// the zone's active serial changed, became known or went:
 				// what it kept of others goes on, and what waits for the
 				// two sides to be in step is sent again (plan S8)
 				conf.instrActivated(ctx, zdr, sdcmd.Zone)
 
+			case "put-back":
+				// a thaw put this agent's provider in a list it was not
+				// in: what it contributes goes out again (plan S18a)
+				conf.putBack(zdr, sdcmd.Zone)
+
 			case "instr-done":
 				// the zone's freeze has ended: what it kept goes out, and a
 				// zone this agent leads is taken up (plan S6)
 				conf.instrDone(ctx, zdr, sdcmd.Zone)
 				go conf.takeUp(ctx, sdcmd.Zone)
+
+			case "csync-progress":
+				// the time-out for the members with no role that the zone's
+				// CSYNC waits for has passed (plan S12)
+				conf.delegationCsyncProgress(ctx, zdr, sdcmd.Zone, nil)
 
 			case "own-read":
 				// A re-read's answer (ownReader), applied here because the
@@ -1116,6 +1143,12 @@ func (zdr *ZoneDataRepo) ProcessConfirmation(detail *ConfirmationDetail, msgQs *
 	// (rule 6, plan S8): what it applied or removed is a fact and is taken,
 	// what it rejected or ignored leaves the record waiting for it, and
 	// the distribution goes to it again once the two are in step.
+	// A success of the leader's withdrawal removes every record of the
+	// provider's of its type at the recipient, named or not: an empty
+	// replace leaves none (plan S16).
+	_, withdrawal := zdr.withdrawalSent(detail.DistributionID)
+	withdrawn := withdrawal && !detail.NotYet && (strings.EqualFold(detail.Status, "SUCCESS") || detail.Status == "ok") // not-a-name: a confirmation status
+
 	if detail.NotYet {
 		rejectedMap, ignoredSet = nil, nil
 	}
@@ -1180,7 +1213,7 @@ func (zdr *ZoneDataRepo) ProcessConfirmation(detail *ConfirmationDetail, msgQs *
 					}
 
 				case RRStatePendingRemoval:
-					if removedSet[rrStr] {
+					if removedSet[rrStr] || withdrawn {
 						setConfirmation(tr, "removed", "")
 						tr.UpdatedAt = now
 						matched++
@@ -1276,7 +1309,7 @@ func (zdr *ZoneDataRepo) ProcessConfirmation(detail *ConfirmationDetail, msgQs *
 		// published here: the word is PARTIAL and names the keys that are
 		// held, as on the other paths (heldSuccess).
 		var message string
-		status, message, appliedRecords = zdr.heldSuccess(prc.Zone, AgentId(prc.OriginatingSender), prc.DnskeyOps, status, detail.Message, appliedRecords)
+		status, message, appliedRecords = zdr.heldSuccess(prc.Zone, prc.Origin, prc.DnskeyOps, status, detail.Message, appliedRecords)
 
 		lgEngine.Info("triggering remote confirmation", "source", source, "originDistID", prc.OriginatingDistID, "to", prc.OriginatingSender, "status", status, "applied", len(appliedRecords), "ignored", len(ignoredRecords))
 		remoteDetail := &RemoteConfirmationDetail{
@@ -1517,7 +1550,7 @@ func (zdr *ZoneDataRepo) heldRecords(zone ZoneName, agentId AgentId, ops []core.
 // confirmation (SUCCESS or IGNORED) with no record lists.
 func (zdr *ZoneDataRepo) reconstructRecordsFromRepo(prc *PendingRemoteConfirmation) []string {
 	var records []string
-	agentId := AgentId(prc.OriginatingSender)
+	agentId := prc.Origin
 	if agentRepo, ok := zdr.Repo.Get(prc.Zone); ok {
 		if nod, ok := agentRepo.Get(agentId); ok {
 			for _, rrtype := range nod.RRtypes.Keys() {
@@ -1573,9 +1606,25 @@ func (conf *Config) applyRemoteUpdate(ctx context.Context, zdr *ZoneDataRepo, sy
 		return
 	}
 
-	// A CSYNC is taken from the zone's delegation sync leader
-	// only; the sender of any other has been told. What else
-	// the update carries goes on.
+	// A CSYNC or a KEY that comes before this agent knows the zone's
+	// leader is kept whole until it does (plan S15), and so is a withdrawal
+	// (plan S16).
+	if conf.keepForLeader(synchedDataUpdate, msgQs) {
+		return
+	}
+
+	// A withdrawal is taken from the zone's leader only, of a provider the
+	// active instructions do not list for its type (plan S16).
+	if synchedDataUpdate.Withdraw != nil {
+		if why := conf.acceptWithdrawal(synchedDataUpdate); why != "" {
+			refuseWithdrawal(synchedDataUpdate, withdrawalRefused, why, msgQs)
+			return
+		}
+	}
+
+	// A CSYNC or a KEY is taken from the zone's delegation sync
+	// leader only (plan S14 for the KEY); the sender of any
+	// other has been told. What else the update carries goes on.
 	if reason := conf.refuseCsyncNotFromLeader(synchedDataUpdate, msgQs); reason != "" && len(synchedDataUpdate.Update.Operations) == 0 {
 		if synchedDataUpdate.Response != nil {
 			select {
@@ -1690,6 +1739,14 @@ func (conf *Config) applyRemoteUpdate(ctx context.Context, zdr *ZoneDataRepo, sy
 		staleIgnored := recordsOfTypes(staleHeld, ignoredSets)
 		staleHeld = recordsNotOfTypes(staleHeld, failedSets)
 		synchedDataUpdate.dropStaleOperations()
+		// A withdrawal older than the provider's own replace applied here
+		// is refused, not confirmed and not passed on: the provider's
+		// records stay, and the leader's removal stays open, and it sends
+		// the withdrawal again (plan S16).
+		if err == nil && synchedDataUpdate.Withdraw != nil && synchedDataUpdate.Update != nil && len(synchedDataUpdate.Update.Operations) == 0 {
+			refuseWithdrawal(synchedDataUpdate, staleWithdrawal, "older than the provider's own records applied here", msgQs)
+			return
+		}
 		if err == nil && !change && synchedDataUpdate.Update != nil {
 			fresh := updateRRtypes(synchedDataUpdate.Update)
 			inFlight := zdr.setsNotHandedOver(synchedDataUpdate.Zone, synchedDataUpdate.AgentId, fresh, false)
@@ -1701,6 +1758,14 @@ func (conf *Config) applyRemoteUpdate(ctx context.Context, zdr *ZoneDataRepo, sy
 					break
 				}
 			}
+		}
+		// The leader's publish instruction goes to the combiner
+		// whether or not its KEY changed the repo: a member may
+		// hold the KEY from before the instruction came with it
+		// (#206). So does the leader's withdrawal: the combiner may hold
+		// what this agent no longer does (plan S16).
+		if err == nil && !change && synchedDataUpdate.Update != nil && (synchedDataUpdate.Update.Publish != nil || synchedDataUpdate.Withdraw != nil) {
+			change = true
 		}
 		if err != nil {
 			lgEngine.Error("failed to add remote update to agent data repo", "err", err)
@@ -1772,7 +1837,8 @@ func (conf *Config) applyRemoteUpdate(ctx context.Context, zdr *ZoneDataRepo, sy
 						}
 						zdr.PendingRemoteConfirms[distID] = &PendingRemoteConfirmation{
 							OriginatingDistID: synchedDataUpdate.OriginatingDistID,
-							OriginatingSender: string(synchedDataUpdate.AgentId),
+							OriginatingSender: string(synchedDataUpdate.answerTo()),
+							Origin:            synchedDataUpdate.AgentId,
 							Mechanism:         synchedDataUpdate.Mechanism,
 							Zone:              synchedDataUpdate.Zone,
 							CreatedAt:         time.Now(),
@@ -1915,7 +1981,7 @@ func (conf *Config) applyRemoteUpdate(ctx context.Context, zdr *ZoneDataRepo, sy
 				// of these keys waiting for good.
 				zdr.waitForCombiner(staleKeysWaitOn, &staleWait{
 					origDistID: synchedDataUpdate.OriginatingDistID,
-					sender:     agentId,
+					sender:     synchedDataUpdate.answerTo(),
 					zone:       zone,
 					ops:        received,
 					mechanism:  synchedDataUpdate.Mechanism,
@@ -1931,7 +1997,7 @@ func (conf *Config) applyRemoteUpdate(ctx context.Context, zdr *ZoneDataRepo, sy
 					"originDistID", synchedDataUpdate.OriginatingDistID)
 				msgQs.OnRemoteConfirmationReady(&RemoteConfirmationDetail{
 					OriginatingDistID: synchedDataUpdate.OriginatingDistID,
-					OriginatingSender: string(agentId),
+					OriginatingSender: string(synchedDataUpdate.answerTo()),
 					Mechanism:         synchedDataUpdate.Mechanism,
 					Zone:              zone,
 					Status:            status,
@@ -2062,7 +2128,7 @@ func (conf *Config) applyLocalUpdate(ctx context.Context, zdr *ZoneDataRepo, syn
 					if err != nil {
 						lgEngine.Error("cannot get agents for DNSKEY propagation tracking", "zone", synchedDataUpdate.Zone, "err", err)
 					} else if len(agents) > 0 {
-						tm.TrackDnskeyPropagation(synchedDataUpdate.Zone, distID, synchedDataUpdate.DnskeyKeyTags, synchedDataUpdate.DnskeyRemovedKeyTags, agents)
+						tm.TrackDnskeyPropagation(ctx, synchedDataUpdate.Zone, distID, synchedDataUpdate.DnskeyKeyTags, synchedDataUpdate.DnskeyRemovedKeyTags, agents)
 						if synchedDataUpdate.Resend {
 							tm.foldIntoResend(synchedDataUpdate.Zone, distID)
 						}

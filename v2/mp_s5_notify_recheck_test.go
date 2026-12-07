@@ -30,6 +30,7 @@ import (
 	tdns "github.com/johanix/tdns/v2"
 	"github.com/johanix/tdns/v2/cache"
 	"github.com/johanix/tdns/v2/core"
+	imrcore "github.com/johanix/tdns/v2/imr"
 	"github.com/miekg/dns"
 	"github.com/spf13/viper"
 )
@@ -345,7 +346,7 @@ func newNotifyRigWith(t *testing.T, zone, scheme string, signed bool, setup func
 	zd.ParentServers = []string{r.parent.udp}
 
 	// what the DSYNC discovery and the target lookup ask the resolver for
-	imr := &tdns.Imr{Cache: cache.NewRRsetCache(log.New(io.Discard, "", 0), false, false)}
+	imr := &tdns.Imr{Imr: &imrcore.Imr{Cache: cache.NewRRsetCache(log.New(io.Discard, "", 0), false, false)}}
 	target := "dsync." + parentZone
 	cached := func(name string, rrtype uint16, rrs ...dns.RR) {
 		c := &cache.CachedRRset{Name: name, RRtype: rrtype, Context: cache.ContextNoErrNoAns,
@@ -577,6 +578,7 @@ func TestAnUpdateIsDoneWhenTheParentHasAnswered(t *testing.T) {
 		Keyname: z, Algorithm: dns.ED25519, State: tdns.Sig0StateActive, Creator: "test"}); err != nil {
 		t.Fatalf("the zone's SIG(0) key: %v", err)
 	}
+	trustActiveKeys(t, r.mpzd.KeyDB, z)
 	// the parent takes the UPDATE and goes on listing the old nameserver:
 	// if anything looked again, it would send again
 	r.parent.holdsNS("ns1."+z, r.oldNS)
@@ -686,12 +688,14 @@ func TestASecondAskWhileACheckWaitsStartsNoSecondChain(t *testing.T) {
 	r := newNotifyRig(t, "twice.notify.example.", "NOTIFY", repeat(delay, 400)...)
 	z := r.mpzd.ZoneName
 	r.parent.holdsNS("ns1."+z, r.oldNS)
-	// both are on the syncher's queue before it has sent for the first
+	// the second is asked once the first has gone, while its check waits:
+	// two asks that wait in the zone's queue together are merged into one
+	// sync (tdns #1002's per-parent queues), and only one NOTIFY would go
 	r.ask()
+	r.notified(t, "the first trigger", dns.TypeCSYNC)
 	if !r.conf.requestDelegationSync(r.ctx, z, "this agent was elected the zone's delegation sync leader") {
 		t.Fatal("the second request was not queued")
 	}
-	r.notified(t, "the first trigger", dns.TypeCSYNC)
 	r.notified(t, "the second trigger", dns.TypeCSYNC)
 	// the parent catches up before any check comes due
 	r.parent.holdsNS("ns1." + z)
@@ -1119,7 +1123,7 @@ func TestTheAgentAnnouncesItsConfiguredPropagationDelay(t *testing.T) {
 			t.Errorf("%s with propagation-delay %q: its own value is %s, want %s", c.role, c.setting, got, c.want)
 		}
 		// and it is in the agent's own row of a group, in whole seconds
-		gst.UpdateLocalState("0123456789abcdef", nil, nil, 30)
+		gst.UpdateLocalState("0123456789abcdef", nil, 30)
 		gst.mu.RLock()
 		got := gst.States["0123456789abcdef"][gst.LocalID].PropagationDelay
 		gst.mu.RUnlock()

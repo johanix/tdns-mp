@@ -116,11 +116,12 @@ func (lem *LeaderElectionManager) SetOnLeaderElected(f func(zone ZoneName) error
 // inKeySetup runs f with the zone's key-setup lock held. Every setup of a
 // zone's SIG(0) key takes it: the leader's after an election, a renewal or a
 // sync given back (SetOnLeaderElected), the one at an arrival
-// (SetOnZoneJoined), and a key round's decision (decideZoneKey). For one zone
-// they run one at a time, so that two of them never both find no key and
-// each make one, and a setup's clean-up of a key it made for a lead that
-// moved never takes a key another setup has just adopted. It is taken once
-// per setup and never nested: a sync.Mutex is not re-entrant.
+// (SetOnZoneJoined), the one a first load runs for a lead that skipped it
+// (SetOnSkippedKeySetup), and a key round's decision (decideZoneKey). For
+// one zone they run one at a time, so that two of them never both find no
+// key and each make one, and a setup's clean-up of a key it made for a lead
+// that moved never takes a key another setup has just adopted. It is taken
+// once per setup and never nested: a sync.Mutex is not re-entrant.
 func (lem *LeaderElectionManager) inKeySetup(zone ZoneName, f func() error) error {
 	mu, _ := lem.keySetups.LoadOrStore(zone, new(sync.Mutex))
 	mu.(*sync.Mutex).Lock()
@@ -183,6 +184,83 @@ func (lem *LeaderElectionManager) SetOnZoneJoined(f func(zone ZoneName) error) {
 	lem.onZoneJoined = func(zone ZoneName) error {
 		return lem.inKeySetup(zone, func() error { return f(zone) })
 	}
+}
+
+// SetOnKeyLocations sets the callback invoked when a zone this agent leads
+// has a change of its active instructions (zoneChanged): it sends the KEY to
+// a location the zone has gained, with no new lead. It runs with the zone's
+// key-setup lock held, as every setup of the zone's key does.
+func (lem *LeaderElectionManager) SetOnKeyLocations(f func(zone ZoneName) error) {
+	lem.onKeyLocations = func(zone ZoneName) error {
+		return lem.inKeySetup(zone, func() error { return f(zone) })
+	}
+}
+
+// SetOnSkippedKeySetup sets the callback that runs, at a zone's first load,
+// the key set-up that this agent's present lead of the zone skipped because
+// the zone had no parentsync option yet (noteKeySetupSkipped, #407). It runs
+// with the zone's key-setup lock held, as every setup of the zone's key
+// does, and only while the skip is the present lead's: a setup that has run
+// since, or a lead that has moved, leaves nothing to run.
+func (lem *LeaderElectionManager) SetOnSkippedKeySetup(f func(zone ZoneName) error) {
+	lem.onSkippedKeySetup = func(zone ZoneName) error {
+		return lem.inKeySetup(zone, func() error {
+			if !lem.keySetupSkippedInThisLead(zone) {
+				return nil
+			}
+			return f(zone)
+		})
+	}
+}
+
+// noteKeySetupSkipped notes that the leader's key set-up of the zone was
+// skipped in this agent's present lead because the zone has no parentsync
+// option yet. A zone gets the option from HSYNCPARAM at its first load
+// (followParentSyncParam), so a lead taken before that, from gossip after a
+// restart inside the lease or by an election, skips the zone, and no later
+// event of that lead runs the set-up: the zone joined its group before it
+// loaded, from the serials its agent stored. The first load runs it
+// (electAtFirstLoad). Called by the setup, under the zone's key-setup lock.
+func (lem *LeaderElectionManager) noteKeySetupSkipped(zone ZoneName) {
+	if lead := lem.LeadStart(zone); lead != 0 {
+		lem.skippedKeySetups.Store(zone, lead)
+	}
+}
+
+// keySetupRan notes that a setup of the zone's key has run past its first
+// test (keySetupApplies): no skipped one is left to run.
+func (lem *LeaderElectionManager) keySetupRan(zone ZoneName) {
+	lem.skippedKeySetups.Delete(zone)
+}
+
+// keySetupSkippedInThisLead: the zone's key set-up was skipped in the lead
+// this agent holds now, and no setup has run since.
+func (lem *LeaderElectionManager) keySetupSkippedInThisLead(zone ZoneName) bool {
+	v, ok := lem.skippedKeySetups.Load(zone)
+	if !ok {
+		return false
+	}
+	lead := lem.LeadStart(zone)
+	return lead != 0 && v.(uint64) == lead
+}
+
+// skippedKeySetupAtFirstLoad runs, in a goroutine of its own, the key set-up
+// that this agent's present lead of the zone skipped (onSkippedKeySetup).
+// The test of the skip is made under the zone's key-setup lock: a lead's
+// setup that has read the option as off and not yet noted the skip holds
+// that lock, and one that runs after this reads the option as on and runs
+// the setup itself. So the setup runs once, from whichever comes first.
+func (lem *LeaderElectionManager) skippedKeySetupAtFirstLoad(zone ZoneName) {
+	if lem.onSkippedKeySetup == nil {
+		return
+	}
+	lem.hooks.Add(1)
+	go func() {
+		defer lem.hooks.Done()
+		if err := lem.onSkippedKeySetup(zone); err != nil {
+			logLeaderCallback("onSkippedKeySetup", err, "zone", zone)
+		}
+	}()
 }
 
 // StartGroupElection initiates a leader election for a provider group.
@@ -1066,8 +1144,11 @@ func (lem *LeaderElectionManager) ApplyGossipElection(groupHash string, state Gr
 	// group is loaded finds no group and asks nothing, and no later word of
 	// the same term asks either: the gossip table hands a term on once
 	// (MergeGossip). Each zone is asked for when it arrives in the group
-	// (zoneJoinedGroup). A term this agent won by election has asked
-	// already.
+	// (zoneJoinedGroup). A zone the group has here before its first load,
+	// placed by the serials its agent stored, has no parentsync option
+	// yet: its key set-up is skipped, and its first load runs it
+	// (electAtFirstLoad, #407). A term this agent won by election has
+	// asked already.
 	if le.Leader == lem.localID && le.askedTerm != le.Term && lem.onLeaderElected != nil && lem.providerGroupMgr != nil {
 		if pg := lem.providerGroupMgr.GetGroup(groupHash); pg != nil {
 			le.askedTerm = le.Term
@@ -1140,6 +1221,11 @@ func (lem *LeaderElectionManager) ApplyGossipElection(groupHash string, state Gr
 // leader that acts only when the views of a zone agree is what closes that
 // window (the membership design).
 func (lem *LeaderElectionManager) zoneJoinedGroup(zone ZoneName, from, to string) {
+	was := "no group"
+	if from != "" {
+		was = shortHash(from)
+	}
+	lg.Info("the zone joined a provider group", "zone", zone, "group", shortHash(to), "was_in", was)
 	// The parent work under way for the zone belongs to the hold of the lead
 	// it began in, the zone's own election's or the group's it left. From
 	// now on a loss of the new group's lead is the one that ends this
@@ -1163,10 +1249,6 @@ func (lem *LeaderElectionManager) zoneJoinedGroup(zone ZoneName, from, to string
 			"zone", zone, "group", shortHash(to))
 		return
 	}
-	was := "no group"
-	if from != "" {
-		was = shortHash(from)
-	}
 	lgElect.Info("zone joined a group this agent leads, asking for its delegation sync",
 		"zone", zone, "group", shortHash(to), "was_in", was)
 	go func() {
@@ -1184,11 +1266,26 @@ func (lem *LeaderElectionManager) zoneJoinedGroup(zone ZoneName, from, to string
 // zone in a group is the group's; otherwise the election waits for the
 // peers to become OPERATIONAL. The leader's work at the parent stays gated
 // on parentsync=agent.
+//
+// A zone this agent already leads, whose key set-up that lead skipped
+// because the zone had no parentsync option yet, gets that set-up now, and
+// its delegation sync (skippedKeySetupAtFirstLoad, #407): the first load has
+// given the zone its option, and nothing else of that lead runs the set-up.
+// A setup that has run in the lead since, or a lead that has moved, leaves
+// nothing to run.
 func (lem *LeaderElectionManager) electAtFirstLoad(zd *tdns.ZoneData) {
 	if !zd.Options[tdns.OptParentSync] && !zd.Options[tdns.OptMultiProvider] {
 		return
 	}
+	// The agent's own identity zone holds no election, whatever its
+	// options: it has no delegation sync (tdns-mp #391).
+	if sameName(zd.ZoneName, string(lem.localID)) {
+		return
+	}
 	zone := ZoneName(zd.ZoneName)
+	if zd.Options[tdns.OptParentSync] {
+		defer lem.skippedKeySetupAtFirstLoad(zone)
+	}
 	// A zone with an HSYNC3 RRset is checked by zoneChanged, from its first
 	// load's post-refresh, after the groups are recomputed (step 8), and
 	// once more here. It changes nothing for a zone already led, or that a
@@ -1226,11 +1323,16 @@ func (lem *LeaderElectionManager) electAtFirstLoad(zd *tdns.ZoneData) {
 //     nothing else is done; the group's election decides;
 //  3. no group covers the zone and this agent is its only voting member:
 //     it elects itself, unless it leads already (#149).
+//
+// And when this agent votes in the zone and leads it, a location the zone
+// has gained for its KEY gets the KEY with no new lead (onKeyLocations):
+// at-ns once HSYNC3 is added to a zone that says pubkey.
 func (lem *LeaderElectionManager) zoneChanged(zone ZoneName) {
 	if !votesInZone(zone, lem.localID) {
 		lem.dropZoneElection(zone)
 		return
 	}
+	defer lem.keyLocationsChanged(zone)
 	if lem.providerGroupMgr != nil {
 		if pg := lem.providerGroupMgr.GetGroupForZone(zone); pg != nil {
 			lem.dropZoneElection(zone)
@@ -1240,6 +1342,19 @@ func (lem *LeaderElectionManager) zoneChanged(zone ZoneName) {
 	if lem.configuredPeers(zone) == 0 && !lem.IsLeader(zone) {
 		lem.StartElection(zone, 0)
 	}
+}
+
+// keyLocationsChanged runs onKeyLocations for a zone this agent leads, in
+// a goroutine of its own.
+func (lem *LeaderElectionManager) keyLocationsChanged(zone ZoneName) {
+	if lem.onKeyLocations == nil || !lem.IsLeader(zone) {
+		return
+	}
+	go func() {
+		if err := lem.onKeyLocations(zone); err != nil {
+			logLeaderCallback("onKeyLocations", err, "zone", zone)
+		}
+	}()
 }
 
 // dropZoneElection drops the zone's own election, its timers and a deferred
@@ -2237,7 +2352,7 @@ func importSig0KeyFromPeer(hdb *HsyncDB, keyName string, configData map[string]s
 
 // broadcastElectToZone sends an election RFI message to the zone's voting
 // members and its auditors (the plan's 3.2), by an explicit test: Agents
-// holds the role holders today, and every member from the switch on.
+// holds every member, those with no role too (plan S15).
 func (ar *AgentRegistry) broadcastElectToZone(zone ZoneName, rfiType string, records map[string][]string) error {
 	zad, err := ar.GetZoneAgentData(zone)
 	if err != nil {
@@ -2357,6 +2472,11 @@ func (lem *LeaderElectionManager) GetParentSyncStatus(zone ZoneName, zd *tdns.Zo
 	// The same test as IsLeader: a lead that no longer counts is not shown
 	// as this agent's.
 	status.IsLeader = status.Leader == lem.localID && time.Now().Before(status.LeaderExpiry) && votesInZone(zone, lem.localID)
+	// This agent's standing (plan S15): one that does not vote learns the
+	// leader from gossip, and the status says so.
+	if status.Standing = zoneStandingName(string(zone), string(lem.localID)); status.Standing != "" {
+		status.NoVote = !votesInZone(zone, lem.localID)
+	}
 
 	// The zone's catch-up (catchup.go), which needs neither the zone's data
 	// nor the keystore.
@@ -2447,7 +2567,7 @@ func (lem *LeaderElectionManager) GetParentSyncStatus(zone ZoneName, zd *tdns.Zo
 		status.KeyPublication = make(map[string]bool)
 		for _, ns := range status.ChildNS {
 			ownerName := Sig0KeyOwnerName(string(zone), ns)
-			resp, err := imr.ImrQuery(context.Background(), ownerName, dns.TypeKEY, dns.ClassINET, nil)
+			resp, err := imr.ImrQuery(context.Background(), ownerName, dns.TypeKEY, dns.ClassINET)
 			published := err == nil && resp != nil && resp.RRset != nil && len(resp.RRset.RRs) > 0
 			status.KeyPublication[ownerName] = published
 		}
