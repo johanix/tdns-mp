@@ -94,7 +94,7 @@ func (conf *Config) SynchedDataEngine(ctx context.Context, msgQs *MsgQs) {
 	// 1. RFI EDITS -> combiner: all agents' contributions (baseline)
 	// 2. RFI KEYSTATE -> signer: DNSKEY inventory (local vs foreign keys)
 	//
-	// Uses conf.InternalMp.MPZoneNames (collected at parse time) instead of
+	// Uses conf.mpZoneNames() (collected at parse time) instead of
 	// scanning Zones.IterBuffered() -- avoids race with RefreshEngine.
 	tm := conf.InternalMp.MPTransport
 	hasCombiner := tm != nil && conf.namesCombiner()
@@ -103,8 +103,9 @@ func (conf *Config) SynchedDataEngine(ctx context.Context, msgQs *MsgQs) {
 	lgEngine.Info("SynchedDataEngine started")
 
 	if hasCombiner || hasSigner {
-		lgEngine.Info("startup hydration: MP zones to hydrate", "count", len(conf.InternalMp.MPZoneNames), "zones", conf.InternalMp.MPZoneNames)
-		for _, zname := range conf.InternalMp.MPZoneNames {
+		zones := conf.mpZoneNames()
+		lgEngine.Info("startup hydration: MP zones to hydrate", "count", len(zones), "zones", zones)
+		for _, zname := range zones {
 			zd, ok := Zones.Get(zname)
 			if !ok || zd == nil {
 				lgEngine.Warn("startup hydration: zone not in Zones map, skipping", "zone", zname)
@@ -598,6 +599,11 @@ func (conf *Config) SynchedDataEngine(ctx context.Context, msgQs *MsgQs) {
 				// what it kept of others goes on, and what waits for the
 				// two sides to be in step is sent again (plan S8)
 				conf.instrActivated(ctx, zdr, sdcmd.Zone)
+
+			case "put-back":
+				// a thaw put this agent's provider in a list it was not
+				// in: what it contributes goes out again (plan S18a)
+				conf.putBack(zdr, sdcmd.Zone)
 
 			case "instr-done":
 				// the zone's freeze has ended: what it kept goes out, and a

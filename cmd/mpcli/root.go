@@ -45,21 +45,14 @@ var rootCmd = &cobra.Command{
 // before PersistentPreRun, where the config is normally loaded. A tree that
 // does not exist by then cannot be routed to.
 //
-// The read is deliberately best-effort (see mpcli.EarlyApiServers): commands
-// that need no config at all -- keys generate, configure -- must keep working
-// with no config file present, and at this point we do not yet know which
-// command was typed. The authoritative config load, with real error
-// reporting, still happens in PersistentPreRun.
+// The wiring is tdns's (mpcli.WireInstances hands it the entries), and the
+// read is best-effort: commands that need no config at all (configure,
+// show-cmds) must keep working with no config file present, and at this
+// point we do not yet know which command was typed. The authoritative config
+// load, with real error reporting, still happens in PersistentPreRun.
 func wireInstances() {
-	// cobra adds "help" and "completion" lazily, during Execute -- i.e. after
-	// this runs. Force them in first so the collision check can see them: an
-	// instance named "help" would otherwise be accepted here and then fight
-	// cobra's own command. Both initialisers are idempotent.
-	rootCmd.InitDefaultHelpCmd()
-	rootCmd.InitDefaultCompletionCmd()
-
 	cfgPath := mpcli.ConfigPathFromArgs(os.Args[1:])
-	for _, w := range mpcli.WireInstanceTrees(rootCmd, mpcli.EarlyApiServers(cfgPath)) {
+	for _, w := range mpcli.WireInstances(rootCmd, cfgPath) {
 		fmt.Fprintf(os.Stderr, "tdns-mpcli: %s\n", w)
 	}
 }
@@ -130,10 +123,10 @@ func initConfig() {
 		log.Fatalf("Could not load config %s: Error: %v", viper.ConfigFileUsed(), err)
 	}
 
-	// Expand any top-level "include:" directives (single-level; see
-	// mpcli.MergeIncludes, which the early apiservers read uses too so that
-	// an instance entry living in an include: file becomes a command word).
-	if err := mpcli.MergeIncludes(viper.GetViper(), cfgFileUsed); err != nil {
+	// Expand any top-level "include:" directives (single-level), as tdns's
+	// early apiservers read does, so that an instance entry living in an
+	// include: file becomes a command word.
+	if err := tdns.MergeViperIncludes(viper.GetViper(), cfgFileUsed); err != nil {
 		log.Fatalf("%v", err)
 	}
 
@@ -160,6 +153,9 @@ func initConfig() {
 	if err := viper.Unmarshal(&cconf); err != nil {
 		log.Fatalf("FATAL: viper.Unmarshal failed: %v", err)
 	}
+	// The file a refusal names. Never from the config itself
+	// (mapstructure:"-"): it is the file this run read.
+	cconf.File = cfgFileUsed
 }
 
 var cconf cli.CliConf

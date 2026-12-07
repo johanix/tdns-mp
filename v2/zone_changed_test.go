@@ -160,6 +160,7 @@ func TestAGroupWithParentsyncOwnerElects(t *testing.T) {
 // load gets all three: the parentsync detection, the first-load election,
 // and zoneChanged.
 func TestAFirstLoadAfterTheSetUpGetsEveryElectionCheck(t *testing.T) {
+	noZoneHooks(t) // the set-up installs the agent's zone hooks (#396)
 	multi := seedZoneWithHSYNC3(t, "multi.firstload.example.")
 	multi.Logger = log.New(io.Discard, "", 0)
 	plain := seedZoneWithHSYNC3(t, "plain.setup.firstload.example.")
@@ -177,7 +178,7 @@ func TestAFirstLoadAfterTheSetUpGetsEveryElectionCheck(t *testing.T) {
 
 	lem := conf.setUpLeaderElection(context.Background(), conf.MpConfig())
 	t.Cleanup(func() { stopElectionTimers(lem) })
-	if conf.InternalMp.LeaderElectionManager != lem || lem.onLeaderElected == nil || lem.onZoneJoined == nil {
+	if conf.InternalMp.LeaderElectionManager != lem || lem.onLeaderElected == nil || lem.onZoneJoined == nil || lem.onKeyLocations == nil {
 		t.Fatal("the set-up did not wire the election manager and its callbacks")
 	}
 	// the multi-provider zone: the parentsync detection and the first-load
