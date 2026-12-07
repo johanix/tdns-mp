@@ -186,7 +186,7 @@ func TestSyncIdentityDelegationQueuesSetupFirst(t *testing.T) {
 			defer cancel()
 			done := make(chan struct{})
 			go func() {
-				conf.syncIdentityDelegation(ctx, zd)
+				conf.syncIdentityDelegation(ctx, zd, false)
 				close(done)
 			}()
 
@@ -282,7 +282,7 @@ func newIdentitySyncRigWith(t *testing.T, zone string, pace identitySyncPace, sc
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
 	go func() {
-		conf.syncIdentityDelegation(ctx, zd)
+		conf.syncIdentityDelegation(ctx, zd, false)
 		close(r.done)
 	}()
 	// The goroutine reads the logger and the pace: the pace is put back once

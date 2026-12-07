@@ -199,18 +199,26 @@ func (conf *Config) commitIdentityZone(ctx context.Context, zd *tdns.ZoneData, t
 // together and one of them lost: either the update was refused and the zone
 // published no CDS, or no key was generated and the setup was queued
 // without one.
+//
+// A CDS publish that fails here is owed: nothing else publishes this CDS,
+// so the delegation sync tries it again at the start of each of its rounds,
+// in its own goroutine, before the round prepares a key or asks the
+// syncher anything. The sync is not held up for it: the UPDATE and API
+// schemes do not read the CDS.
 func (conf *Config) startIdentityParentSync(ctx context.Context, zd *tdns.ZoneData) {
 	if !zd.Options[tdns.OptParentSync] {
 		return
 	}
 	// A role that runs the DS engine made its queue at its start
 	// (ensureDSEngineQueue).
+	cdsOwed := false
 	if zd.KeyDB == nil || zd.KeyDB.DSEngineQ == nil {
 		if err := publishIdentityCds(ctx, zd); err != nil {
-			lgAgent.Warn("identity zone: could not publish CDS", "zone", zd.ZoneName, "err", err)
+			cdsOwed = true
+			lgAgent.Warn("identity zone: could not publish CDS; the delegation sync tries again", "zone", zd.ZoneName, "err", err)
 		}
 	}
-	go conf.syncIdentityDelegation(ctx, zd)
+	go conf.syncIdentityDelegation(ctx, zd, cdsOwed)
 }
 
 // publishIdentityCds publishes the CDS for the SEP keys of the zone's served
@@ -820,11 +828,15 @@ var identitySync = identitySyncPace{fast: 12, interval: 15 * time.Second, max: t
 // It ends once the parent is in sync: a change of the zone's keys after
 // that is not followed up from here.
 //
+// cdsOwed says that the zone's CDS, which only startIdentityParentSync
+// publishes, could not be published there: each round tries it again,
+// before anything else, until it is published.
+//
 // The parent is not set here: tdns resolves it through the resolver as for
 // any other zone (AnalyseZoneDelegation, via ResolveParentVia), because the
 // name one label up need not be a zone cut and a parent set on the zone is
 // used as the UPDATE zone as it stands.
-func (conf *Config) syncIdentityDelegation(ctx context.Context, zd *tdns.ZoneData) {
+func (conf *Config) syncIdentityDelegation(ctx context.Context, zd *tdns.ZoneData, cdsOwed bool) {
 	pace := identitySync
 	if pace.recheck <= 0 {
 		pace.recheck = pace.max
@@ -852,6 +864,17 @@ func (conf *Config) syncIdentityDelegation(ctx context.Context, zd *tdns.ZoneDat
 	var quiet time.Duration // waited since the last warning
 	var toldSent, toldRefused bool
 	for attempt := 1; ; attempt++ {
+		// The CDS the start could not publish, before the round's key
+		// preparation and its requests: one key store transaction at a
+		// time (startIdentityParentSync).
+		if cdsOwed {
+			if err := publishIdentityCds(ctx, zd); err != nil {
+				lgAgent.Debug("identity zone: the CDS is still not published; tried again next round", "zone", zd.ZoneName, "err", err)
+			} else {
+				cdsOwed = false
+				lgAgent.Info("identity zone: CDS published", "zone", zd.ZoneName)
+			}
+		}
 		// Nothing is asked of a parent that offers no scheme this zone can
 		// use: it is looked at again later, quietly.
 		off, oerr := conf.parentOfferOf(ctx, zd, zd.KeyDB)

@@ -358,6 +358,89 @@ func TestTheIdentityZonesParentSyncStartsAfterItsCommit(t *testing.T) {
 	}
 }
 
+// A CDS publish that fails at the start is not the end of it. Where no DS
+// engine runs (the auditor) nothing else publishes the identity zone's CDS,
+// so the delegation sync tries it again at the start of its next round, and
+// the zone serves it from then on. Here the first publish meets the zone
+// still held, as a publish that fails for any passing reason would, and the
+// zone is committed before the sync's next round.
+func TestAFailedIdentityCDSPublishIsTriedAgain(t *testing.T) {
+	kdb := newMPTestKeyDB(t)
+	conf, _ := identityTestConfig(t, kdb)
+	ctx := startIdentityUpdater(t, kdb)
+	conf.Config.ParentSync.Schemes = []string{"notify"}
+	conf.Config.Internal.ImrReady = tdns.NewImrReadiness()
+	conf.Config.Internal.ImrReady.Publish()
+	syncq := make(chan tdns.DelegationSyncRequest)
+	conf.Config.Internal.DelegationSyncQ = syncq
+	conf.InternalMp.parentOffer = func(context.Context, *tdns.ZoneData) (parentOffer, error) {
+		return parentOffer{parent: "example.", found: "will try NOTIFY", usable: true, schemes: "NOTIFY"}, nil
+	}
+	savedPace := identitySync
+	identitySync = identitySyncPace{fast: savedPace.fast, interval: time.Millisecond, max: 8 * time.Millisecond, remind: time.Hour}
+	logs := captureAgentLog(t)
+
+	zd, txid, err := conf.SetupAgentAutoZone(ctx, identityTestZone)
+	if err != nil {
+		t.Fatalf("SetupAgentAutoZone: %v", err)
+	}
+	if zd.KeyDB.DSEngineQ != nil {
+		t.Fatal("the key store has a DS engine queue; the CDS would be the engine's")
+	}
+	syncCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("the identity sync did not stop")
+		}
+		identitySync = savedPace
+	})
+	go func() {
+		defer close(done)
+		conf.startIdentityParentSync(syncCtx, zd)
+		<-syncCtx.Done()
+	}()
+
+	servesCds := func() bool {
+		rrset, err := zd.GetRRset(identityTestZone, dns.TypeCDS)
+		return err == nil && rrset != nil && len(rrset.RRs) > 0
+	}
+	take := func() tdns.DelegationSyncRequest {
+		t.Helper()
+		select {
+		case req := <-syncq:
+			if req.Command != "EXPLICIT-SYNC-DELEGATION" || req.Response == nil {
+				t.Fatalf("request %q (response channel %v), want EXPLICIT-SYNC-DELEGATION with a response channel", req.Command, req.Response != nil)
+			}
+			return req
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no delegation sync request: %s", logs)
+		}
+		return tdns.DelegationSyncRequest{}
+	}
+
+	// The held zone has no apex to synthesise the CDS from: the first
+	// publish fails, and the sync starts all the same.
+	req := take()
+	if !strings.Contains(logs.String(), "could not publish CDS") {
+		t.Fatalf("the CDS publish on the held zone did not fail: %s", logs)
+	}
+	if err := conf.commitIdentityZone(ctx, zd, txid); err != nil {
+		t.Fatalf("commitIdentityZone: %v", err)
+	}
+	req.Response <- tdns.DelegationSyncStatus{Error: true, ErrorMsg: "the parent did not answer"}
+
+	// The next round publishes the CDS before it asks again.
+	req = take()
+	if !servesCds() {
+		t.Errorf("the identity zone serves no CDS at the sync's next round: %s", logs)
+	}
+	req.Response <- tdns.DelegationSyncStatus{InSync: true}
+}
+
 // A config-defined identity zone is not held (step 2 is the auto zone), but
 // its hello waits too: the gate opens from the last of the zone's first-load
 // callbacks, once the zone is served and its transport records are queued,
