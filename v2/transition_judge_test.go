@@ -223,7 +223,6 @@ func TestAKindWithoutItsStepsIsRefused(t *testing.T) {
 		{jServers2 + ` nsmgmt="agent"`, "changes nsmgmt"},
 		{jServers2 + ` pubkey`, "changes pubkey"},
 		{jServers2 + ` pubcds`, "changes pubcds"},
-		{jServers3, "gives agent.charlie.example. a server role"},
 	} {
 		to := jAt(t, 42, c.param, jAlpha, jBeta, jCharlie)
 		wantRefusals(t, c.reason, judgeTransition(from, to), Refusal{RefusedNotBuilt, c.reason + ": not built yet"})
@@ -296,7 +295,8 @@ func TestARefusedSerialIsJudgedAgainWhenTheActiveSerialChanges(t *testing.T) {
 	if err := s.Activate(storeZone, Thaw{From: sd(from), To: sd(record)}); err != nil {
 		t.Fatal(err)
 	}
-	wantRefusals(t, "43 against 42", heldAt(t, s, 43).Refused, Refusal{RefusedNotBuilt, "gives agent.charlie.example. a server role: not built yet"})
+	// a role for a provider with a record: built (S18a)
+	wantRefusals(t, "43 against 42", heldAt(t, s, 43).Refused)
 }
 
 // A kind not built stays refused until its step lands: the zone stays at its

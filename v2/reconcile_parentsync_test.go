@@ -890,7 +890,12 @@ func TestATakeUpTheParentDoesNotTrustYetIsDoneAndTheSyncOwed(t *testing.T) {
 	t.Run("a key the parent has not taken", func(t *testing.T) {
 		r := takeUpRig(t, "owed.takeup.example.")
 		zone := string(r.zone)
-		r.conf.InternalMp.keyPoll = func(_ context.Context, _ ZoneName, _ string, keyid uint16, _ uint8) { r.polls <- keyid }
+		// the poll records the parent's "unknown", as tdns's does: a key
+		// with no verdict holds nothing once its poll has ended (#404)
+		r.conf.InternalMp.keyPoll = func(_ context.Context, _ ZoneName, _ string, keyid uint16, _ uint8) {
+			parentDoesNotKnowKey(r.mpzd.KeyDB, zone, keyid)
+			r.polls <- keyid
+		}
 		r.lem.SetOnZoneJoined(func(z ZoneName) error {
 			return r.conf.leaderKeySetup(r.ctx, z, false)
 		})

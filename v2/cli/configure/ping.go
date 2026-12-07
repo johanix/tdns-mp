@@ -3,10 +3,11 @@
  *
  * Bootstrap-configure library: live-server gate.
  *
- * Before overwriting a running server's config, probe its API
- * using the *existing* credentials (the new apikey is not yet
- * accepted by the running server). A responsive server requires
- * a typed confirmation string per role, e.g.
+ * Before overwriting a running server's config, ask it whether it runs:
+ * a ping on the local admin socket its *existing* config names, the way
+ * tdns-mpcli reaches it. No key and no certificate: whoever may open the
+ * socket is admin, and configure writes /etc/tdns, so it runs as root. A
+ * responsive server requires a typed confirmation string per role, e.g.
  * `yes, reconfigure mpagent`.
  *
  * Refusing any gate aborts the entire write. This library does
@@ -16,45 +17,94 @@ package configure
 
 import (
 	"bufio"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"strings"
+	"syscall"
+	"time"
 
 	tdns "github.com/johanix/tdns/v2"
+	tdnscli "github.com/johanix/tdns/v2/cli"
 )
 
-// LiveTarget is the per-role input the gate needs. The app
-// builds these from its parsed *existing* config.
+// LiveTarget is one daemon whose config the flow may replace.
 type LiveTarget struct {
-	Role      string // short label for messages, e.g. "mpagent"
-	Path      string // config path this target corresponds to
-	BaseURL   string // https://host:port/api/v1
-	APIKey    string
-	HasConfig bool // false if no existing config file was found
+	Role string // short label for messages, e.g. "mpagent"
+	Path string // the daemon's config file, as it is on disk now
 }
 
-// isAlive returns true if the API at t.BaseURL accepts a ping
-// signed with t.APIKey. All errors (connection refused, timeout,
-// auth failure) are treated as "not alive".
+// probeTimeout bounds each ask: a daemon that hangs is reported as live
+// (something took the connection) rather than holding up configure.
+const probeTimeout = 2 * time.Second
+
+// probe asks the daemon running t.Path whether it is there, and says why it
+// thinks so. live is true for a daemon that answers, and for one it cannot
+// tell about (a socket this user may not open): the gate then asks, which is
+// the safe way to be wrong.
 //
-// Uses "insecure" TLS on purpose: in a bootstrap context the
-// server's cert is commonly self-signed (this very tool may have
-// generated it on a prior run) and we have no trust store yet.
-// The goal here is a liveness probe, not authentication — a
-// responsive apikey-accepting HTTPS endpoint is all we need to
-// gate the rewrite. Switching this to verified TLS would require
-// the operator to thread a rootCA path through config bootstrap,
-// which defeats the purpose of an interactive bootstrap tool.
-func (t LiveTarget) isAlive() bool {
-	if !t.HasConfig || t.BaseURL == "" || t.APIKey == "" {
-		return false
+// The ask is a ping on the local admin socket the config names, carrying the
+// config's path, as tdns-mpcli's requests do. When no daemon is on the socket
+// (or the config serves none), a TCP connect to its apiserver addresses
+// catches one that serves no socket: a build from before the socket, still
+// running while configure moves the configs on.
+func (t LiveTarget) probe() (live bool, why string) {
+	// The role is given, so tdns does not refuse an mp daemon's config.
+	info, err := tdnscli.ReadDaemonApi(t.Path, t.Role)
+	if err != nil {
+		return false, "" // no config there, or none with an API: nothing runs from it
 	}
-	c := tdns.NewClient(t.Role, t.BaseURL, t.APIKey, "X-API-Key", "insecure")
-	if c == nil {
-		return false
+	if info.Socket != "" {
+		c := tdns.NewClientWithOptions(t.Role, "unix://"+info.Socket,
+			tdns.ClientOptions{ExpectConfigFile: info.ConfigFile})
+		c.Client.Timeout = probeTimeout
+		body, _ := json.Marshal(tdns.PingPost{Msg: "tdns-mpcli configure", Pings: 1})
+		_, _, err := c.Post("/ping", body)
+		var errno syscall.Errno
+		var uerr *url.Error
+		switch {
+		case err == nil:
+			return true, "answers a ping on its local admin socket"
+		case errors.As(err, &errno) && (errno == syscall.EACCES || errno == syscall.EPERM):
+			return true, fmt.Sprintf("cannot tell: its local admin socket %s is not\n    yours to open; run configure as root", info.Socket)
+		case errors.As(err, &errno) && (errno == syscall.ENOENT || errno == syscall.ECONNREFUSED || errno == syscall.ENOTSOCK):
+			// No daemon on the socket; try its TCP addresses below.
+		case errors.As(err, &uerr):
+			return true, fmt.Sprintf("its local admin socket took the connection but\n    did not answer the ping (%v)", err)
+		default:
+			// A reply, if not to a ping: something is there.
+			return true, fmt.Sprintf("answers on its local admin socket (%v)", err)
+		}
 	}
-	_, err := c.SendPing(1, false)
-	return err == nil
+	for _, a := range info.Addresses {
+		if addr := dialable(a); addr != "" {
+			if conn, err := net.DialTimeout("tcp", addr, probeTimeout); err == nil {
+				conn.Close()
+				return true, fmt.Sprintf("its API address %s answers, though nothing\n    answers on a local admin socket (a build from before the socket?)", a)
+			}
+		}
+	}
+	return false, ""
+}
+
+// dialable is an apiserver address as a client on this host dials it: a
+// wildcard listener by its loopback address. "" for one that is not
+// host:port.
+func dialable(a string) string {
+	host, port, err := net.SplitHostPort(a)
+	if err != nil {
+		return ""
+	}
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // gateLiveServers probes each target whose config is about to
@@ -80,8 +130,8 @@ func gateLiveServers(
 		if !changing[t.Path] {
 			continue
 		}
-		if t.isAlive() {
-			fmt.Fprintf(w, "  %s: LIVE (existing config responds to ping)\n", t.Role)
+		if ok, why := t.probe(); ok {
+			fmt.Fprintf(w, "  %s: LIVE (%s)\n", t.Role, why)
 			live = append(live, t)
 		} else {
 			fmt.Fprintf(w, "  %s: quiet\n", t.Role)
@@ -93,8 +143,8 @@ func gateLiveServers(
 
 	fmt.Fprintln(w, "\nOne or more target servers are currently running.")
 	fmt.Fprintln(w, "Rewriting their configs will not affect the running")
-	fmt.Fprintln(w, "daemon until it is restarted, but a mismatched apikey")
-	fmt.Fprintln(w, "or identity can surprise operators who restart later.")
+	fmt.Fprintln(w, "daemon until it is restarted, but a changed identity")
+	fmt.Fprintln(w, "or address can surprise operators who restart later.")
 	fmt.Fprintln(w, "Confirm each live server explicitly.")
 
 	for _, t := range live {
