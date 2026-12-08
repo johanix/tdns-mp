@@ -41,8 +41,10 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 			Identity: AgentId(mp.Identity),
 		}
 
+		status := http.StatusOK
 		defer func() {
 			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
 			sanitizedResp := tdns.SanitizeForJSON(resp)
 			err := json.NewEncoder(w).Encode(sanitizedResp)
 			if err != nil {
@@ -70,12 +72,10 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 
 		switch amp.Command {
 		case "config":
-			tmp := tdns.SanitizeForJSON(mp)
+			tmp := tdns.SanitizeForJSON(mpConfWithoutKeys(mp))
 			if p, ok := tmp.(*MultiProviderConf); ok && p != nil {
 				resp.AgentConfig = *p
 			}
-			resp.AgentConfig.Api.CertData = ""
-			resp.AgentConfig.Api.KeyData = ""
 
 		case "update-local-zonedata":
 			lgApi.Debug("update-local-zonedata", "addedRRs", amp.AddedRRs, "removedRRs", amp.RemovedRRs)
@@ -534,6 +534,14 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 			resp.Status = "ok"
 
 		case "send-rfi":
+			id, known := tdns.ApiIdentityFrom(r.Context())
+			if why := sig0KeyRfiRefusal(id, known, &amp); why != "" {
+				lgApi.Info("agent send-rfi refused: the zone's SIG(0) key needs admin", "client", id.Name, "role", id.Role, "zone", amp.Zone)
+				status = http.StatusForbidden
+				resp.Error = true
+				resp.ErrorMsg = why
+				return
+			}
 			switch amp.MessageType {
 			case AgentMsgRfi:
 				conf.InternalMp.MsgQs.Command <- &AgentMgmtPostPlus{
@@ -848,6 +856,21 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 	}
 }
 
+// mpConfWithoutKeys is mp as a management response may carry it: a copy
+// without the agent API's certificate and private key (Api.CertData,
+// Api.KeyData), which SetupAgent reads from their files into the live
+// config. config and dump-agentregistry are reports, read-only over TCP, and
+// key material is admin in tdns. mp itself is not changed; nil stays nil.
+func mpConfWithoutKeys(mp *MultiProviderConf) *MultiProviderConf {
+	if mp == nil {
+		return nil
+	}
+	c := *mp
+	c.Api.CertData = ""
+	c.Api.KeyData = ""
+	return &c
+}
+
 func (conf *Config) APIagentDebug() func(w http.ResponseWriter, r *http.Request) {
 	if conf.InternalMp.MsgQs.DebugCommand == nil {
 		lgApi.Error("DebugCommand channel is not set, cannot forward debug commands, fatal")
@@ -865,8 +888,10 @@ func (conf *Config) APIagentDebug() func(w http.ResponseWriter, r *http.Request)
 		var amp AgentMgmtPost
 		err := decoder.Decode(&amp)
 
+		status := http.StatusOK
 		defer func() {
 			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
 			sanitizedResp := tdns.SanitizeForJSON(resp)
 			err := json.NewEncoder(w).Encode(sanitizedResp)
 			if err != nil {
@@ -887,6 +912,16 @@ func (conf *Config) APIagentDebug() func(w http.ResponseWriter, r *http.Request)
 
 		switch amp.Command {
 		case "send-notify", "send-rfi":
+			// The engine runs a send-rfi by its RFI type, whatever the
+			// message type: the zone's SIG(0) key needs admin here too.
+			id, known := tdns.ApiIdentityFrom(r.Context())
+			if why := sig0KeyRfiRefusal(id, known, &amp); why != "" {
+				lgApi.Info("agent debug send-rfi refused: the zone's SIG(0) key needs admin", "client", id.Name, "role", id.Role, "zone", amp.Zone)
+				status = http.StatusForbidden
+				resp.Error = true
+				resp.ErrorMsg = why
+				return
+			}
 			// XXX: this is a bit bass-ackwards, in the debug case we're not using
 			// amp.Command but rather amp.MessageType.
 			switch amp.MessageType {
@@ -930,9 +965,11 @@ func (conf *Config) APIagentDebug() func(w http.ResponseWriter, r *http.Request)
 					regs[key] = ar.agentInfo(agent)
 				}
 			}
+			// A report, read-only: the live config without the agent API's
+			// certificate and private key, as config gives it.
 			resp.AgentRegistry = &AgentRegistryDump{
 				Agents:     regs,
-				LocalAgent: ar.LocalAgent,
+				LocalAgent: mpConfWithoutKeys(ar.LocalAgent),
 			}
 
 		case "dump-zonedatarepo":

@@ -19,8 +19,10 @@ import (
 )
 
 // SetupMPSignerRoutes registers signer-specific API routes on
-// the existing API router. Called from StartMPSigner.
+// the existing API router. Called from StartMPSigner. Their roles over
+// TCP are in mpRouteRoles.
 func (conf *Config) SetupMPSignerRoutes(ctx context.Context, apirouter *mux.Router) {
+	registerMPRouteRoles()
 	kdb := conf.Config.Internal.KeyDB
 	sr := apirouter.PathPrefix("/api/v1").Subrouter()
 	sr.HandleFunc("/signer", conf.APImpSigner()).Methods("POST")
