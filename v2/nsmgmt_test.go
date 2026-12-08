@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -631,6 +632,74 @@ func TestAFullQueueLosesNoDropOfAChangeToTheAgents(t *testing.T) {
 	r.conf.nsmgmtRound(zdr, time.Now())
 	if !zdr.holdsNS(zone) {
 		t.Error("under nsmgmt=agent, with the drop done, the round dropped a contribution")
+	}
+}
+
+// A look that read nsmgmt before a change records it before the look that saw
+// the change: the engine's round that read the owner and waits, while the
+// change to the agents is looked at, cannot record the owner over it. Were it
+// to, the next look after the change's drop would find the change again and
+// drop what the agents contribute since.
+func TestALookThatReadTheRoleBeforeAChangeRecordsNoOlderRole(t *testing.T) {
+	r := newReconcileRig(t, "readunderlock.nsmgmt.example.", roleA)
+	mpzd, _ := Zones.Get(r.zone)
+	zdr, err := NewZoneDataRepo()
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := make(chan *SynchedDataCmd, 4)
+	r.conf.InternalMp.ZoneDataRepo = zdr
+	r.conf.InternalMp.MsgQs = &MsgQs{SynchedDataCmd: queue}
+	zone := ZoneName(r.zone)
+	activeAs(t, r.store, r.zone, jAt(t, 43, `servers="a,b" nsmgmt="owner"`, freezeRecords...))
+	r.conf.followNSmgmt(mpzd) // the look of the zone's load: no change
+
+	read, resume := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	hook := func(m *MPZoneData) {
+		if m == mpzd && first.CompareAndSwap(false, true) { // the round's look waits; the change's does not
+			close(read)
+			<-resume
+		}
+	}
+	afterNSmgmtReadTest.Store(&hook)
+	t.Cleanup(func() { afterNSmgmtReadTest.Store(nil) })
+
+	roundDone := make(chan struct{})
+	go func() { defer close(roundDone); zdr.dropNSWhenDue(mpzd) }() // the engine's round
+	if _, ok := recvWithin(read, 5*time.Second); !ok {
+		t.Fatal("the round did not look")
+	}
+	activeAs(t, r.store, r.zone, jAt(t, 44, `servers="a,b" nsmgmt="agent"`, freezeRecords...))
+	changeDone := make(chan struct{})
+	go func() { defer close(changeDone); r.conf.followNSmgmt(mpzd) }() // the change's look
+	// it waits for the round's look, which holds the zone's lock
+	select {
+	case <-changeDone:
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(resume)
+	for _, done := range []chan struct{}{roundDone, changeDone} {
+		if _, ok := recvWithin(done, 5*time.Second); !ok {
+			t.Fatal("a look did not end")
+		}
+	}
+	if len(queue) != 1 {
+		t.Fatalf("the change asked for %d drops, not one", len(queue))
+	}
+	mpzd.Lock()
+	seen := mpzd.MP.nsmgmtSeen
+	mpzd.Unlock()
+	if seen != core.HsyncNSmgmtAGENT {
+		t.Errorf("the round recorded nsmgmt %d over the change's look", seen)
+	}
+
+	<-queue
+	zdr.dropNS(zone) // the drop the change owes is done
+	zdr.AddConfirmedRR(zone, roleB, mustRR(t, r.zone+" 3600 IN NS ns.b.example."))
+	zdr.dropNSWhenDue(mpzd) // the engine's next look, a round or a request
+	if !zdr.holdsNS(zone) {
+		t.Error("the next look found the change again and dropped what the agents contribute since")
 	}
 }
 

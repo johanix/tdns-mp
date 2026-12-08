@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	tdns "github.com/johanix/tdns/v2"
@@ -116,14 +117,19 @@ func (mpzd *MPZoneData) dropStoredNS() (int, error) {
 // nsDropOwed: the zone's nsmgmt is another than the last look saw, or a change
 // an earlier look saw has not had the agent's data dropped yet (dropNS). The
 // first look is no change: a start reads this agent's data from its combiner
-// by the role held then.
+// by the role held then. The role is read under the zone's lock, which
+// guards what the look records: a look that read the role before a change
+// cannot record it over the look that saw the change.
 func (mpzd *MPZoneData) nsDropOwed() bool {
 	if mpzd.instructions() == nil {
 		return false
 	}
-	now := mpzd.roles().NSmgmt
 	mpzd.Lock()
 	defer mpzd.Unlock()
+	now := mpzd.roles().NSmgmt
+	if f := afterNSmgmtReadTest.Load(); f != nil {
+		(*f)(mpzd)
+	}
 	mpzd.EnsureMP()
 	if mpzd.MP.nsmgmtKnown && mpzd.MP.nsmgmtSeen != now {
 		mpzd.MP.nsDropIsOwed = true
@@ -131,6 +137,10 @@ func (mpzd *MPZoneData) nsDropOwed() bool {
 	mpzd.MP.nsmgmtSeen, mpzd.MP.nsmgmtKnown = now, true
 	return mpzd.MP.nsDropIsOwed
 }
+
+// afterNSmgmtReadTest, when set (tests), runs between nsDropOwed's read of
+// the zone's nsmgmt and its record of what it saw.
+var afterNSmgmtReadTest atomic.Pointer[func(*MPZoneData)]
 
 // followNSmgmt asks the data engine, which owns the agent's data, to drop
 // the zone's NS when its nsmgmt changed, either way, or when the owner has
