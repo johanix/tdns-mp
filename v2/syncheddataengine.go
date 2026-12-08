@@ -116,7 +116,7 @@ func (conf *Config) SynchedDataEngine(ctx context.Context, msgQs *MsgQs) {
 				conf.RequestAndWaitForEdits(zd.ZoneData, ctx, conf.InternalMp.MPTransport, conf.InternalMp.MsgQs, conf.InternalMp.ZoneDataRepo, AgentId(conf.MpConfig().Identity))
 			}
 			weAreSigner := zd.MP != nil && zd.MP.MPdata != nil && zd.MP.MPdata.WeAreSigner
-			notASigner := zd.MP != nil && zd.MP.MPdata != nil && !zd.MP.MPdata.WeAreSigner
+			notASigner := zd.MP != nil && zd.MP.MPdata != nil && !zd.MP.MPdata.WeAreSigner && !zd.MP.MPdata.WeHoldKeys
 			if hasSigner && !notASigner {
 				lgEngine.Info("startup hydration: requesting key inventory from signer", "zone", zname, "weAreSigner", weAreSigner)
 				zd.RequestAndWaitForKeyInventory(ctx, conf.InternalMp.MPTransport)
@@ -198,6 +198,7 @@ func (conf *Config) SynchedDataEngine(ctx context.Context, msgQs *MsgQs) {
 			// what a zone kept, released when its freeze ended and the
 			// engine's queue had no room, or a restart came between
 			conf.releaseUnfrozen(ctx, zdr)
+			conf.nsmgmtRound(zdr, time.Now())
 
 		case <-owedRoomTicker.C:
 			if conf.InternalMp.CatchUp.roomWaits() {
@@ -626,6 +627,14 @@ func (conf *Config) SynchedDataEngine(ctx context.Context, msgQs *MsgQs) {
 				// zone this agent leads is taken up (plan S6)
 				conf.instrDone(ctx, zdr, sdcmd.Zone)
 				go conf.takeUp(ctx, sdcmd.Zone)
+
+			case "drop-ns":
+				// the zone's nsmgmt changed, or the owner has it and the
+				// data holds some (plan S19); looked at again here, as the
+				// engine's round may have done the drop since
+				if mpzd, ok := Zones.Get(string(sdcmd.Zone)); ok && mpzd != nil {
+					zdr.dropNSWhenDue(mpzd)
+				}
 
 			case "csync-progress":
 				// the time-out for the members with no role that the zone's
