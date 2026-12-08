@@ -185,6 +185,36 @@ func TestEachRoleHasItsDaemonRecord(t *testing.T) {
 	}
 }
 
+// Each role's daemon record names its daemon's binary where make install
+// and the package put it (cmd/mp<role>/Makefile, utils/Makefile.common):
+// daemon start and restart run it for an entry with no command:. No other
+// program runs an mp daemon. config add's entries, with no command:, and
+// their start are tested through the binary (cmd/mpcli,
+// TestConfigAddEntryStartsTheRoleBinary).
+func TestEachRoleHasItsDefaultBinary(t *testing.T) {
+	want := map[string]string{
+		"signer":   "/usr/local/libexec/tdns-mpsigner",
+		"combiner": "/usr/local/libexec/tdns-mpcombiner",
+		"agent":    "/usr/local/libexec/tdns-mpagent",
+		"auditor":  "/usr/local/libexec/tdns-mpauditor",
+	}
+	if len(mpDaemons) != len(want) {
+		t.Fatalf("%d daemons, want %d", len(mpDaemons), len(want))
+	}
+	for _, d := range mpDaemons {
+		rec := mpDaemonRecord(d.program)
+		if rec.Binary != want[d.role] {
+			t.Errorf("%s: binary %q, want %q", d.role, rec.Binary, want[d.role])
+		}
+		if len(rec.AltBinaries) != 0 {
+			t.Errorf("%s: other binaries %v, want none", d.role, rec.AltBinaries)
+		}
+		if rec.DefaultConfig != mpRoleFiles[d.role] {
+			t.Errorf("%s: default config %q, want %q", d.role, rec.DefaultConfig, mpRoleFiles[d.role])
+		}
+	}
+}
+
 // daemonConfigs writes a daemon config per name into a new directory: the
 // value is its service.name ("" for none, "imr" for a tdns-imr config, with
 // an imrengine: block and no service: block). The socket is one nothing

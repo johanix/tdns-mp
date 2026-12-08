@@ -66,8 +66,8 @@ func needsCliConfig(cmd *cobra.Command) bool {
 // at this point we do not yet know which command was typed. The
 // authoritative config load, with real error reporting, still happens in
 // PersistentPreRun.
-func wireInstances() {
-	for _, w := range wireInstanceTrees(os.Args[1:]) {
+func wireInstances(args []string) {
+	for _, w := range wireInstanceTrees(args) {
 		fmt.Fprintf(os.Stderr, "%s: %s\n", cli.ToolName, w)
 	}
 }
@@ -86,21 +86,31 @@ func wireInstanceTrees(args []string) []string {
 }
 
 func Execute() {
-	wireInstances()
-	cli.AttachShowCmds(rootCmd)
+	prepareTree(os.Args[1:])
 	cobra.CheckErr(rootCmd.Execute())
 }
 
 func ExecuteContext(ctx context.Context) {
+	prepareTree(os.Args[1:])
+	cobra.CheckErr(rootCmd.ExecuteContext(ctx))
+}
+
+// prepareTree completes the command tree before it runs, for the
+// command-line arguments args (without the program name), as tdns-cli's
+// does. Execute and ExecuteContext call it, and so do the tests that run
+// the tree as the binary does.
+func prepareTree(args []string) {
 	// Instance trees first, so show-cmds (attached below) sees them: it
 	// introspects the in-memory command tree, and a tree wired afterwards
 	// would be missing from its output.
-	wireInstances()
+	wireInstances(args)
 	// Attached here rather than from an init(): the command tree is wired up
 	// by init()s spread over several files in two packages, and show-cmds
 	// must not be attached until all of them have run.
 	cli.AttachShowCmds(rootCmd)
-	cobra.CheckErr(rootCmd.ExecuteContext(ctx))
+	// Last, on the whole tree, instance trees included: an unknown
+	// subcommand is an error (exit 1), not the parent's help with exit 0.
+	cli.RejectUnknownSubcommands(rootCmd)
 }
 
 // isRootKeysCommand and isConfigureCommand say whether cmd is in the
