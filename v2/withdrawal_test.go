@@ -689,7 +689,7 @@ func TestAMemberThatKnowsNoLeaderKeepsAWithdrawal(t *testing.T) {
 
 // The leader's withdrawal is done once every recipient has confirmed it,
 // but a member with no role that has not, after the time-out.
-func TestWithdrawalDoneReadsEveryRecipient(t *testing.T) {
+func TestAWithdrawalWaitsForTheVotersAlone(t *testing.T) {
 	r := newReceiveRig(t, "done.withdraw.example.")
 	ar := r.conf.InternalMp.AgentRegistry
 	for _, a := range []AgentId{roleB, roleN} {
@@ -697,8 +697,6 @@ func TestWithdrawalDoneReadsEveryRecipient(t *testing.T) {
 	}
 	r.heldForN(r.n, time.Now(), "ns1.n.example.")
 	r.leads(roleA)
-	tm := r.conf.InternalMp.MPTransport
-	tm.noRoleTimeout = 50 * time.Millisecond
 	distID, err := r.conf.sendWithdrawal(r.zdr, ZoneName(r.zone), roleN, "NS")
 	if err != nil {
 		t.Fatal(err)
@@ -706,7 +704,7 @@ func TestWithdrawalDoneReadsEveryRecipient(t *testing.T) {
 	zone := ZoneName(r.zone)
 	expected := r.zdr.Tracking[zone][roleN][dns.TypeNS].Tracked[0].ExpectedRecipients
 	if len(expected) != 3 {
-		t.Fatalf("the recipients the withdrawal waits for: %v, want the combiner, b and n", expected)
+		t.Fatalf("the recipients of the withdrawal: %v, want the combiner, b and n", expected)
 	}
 	confirm := func(source string) {
 		r.zdr.ProcessConfirmation(&ConfirmationDetail{DistributionID: distID, Zone: zone, Source: source, Status: "SUCCESS"}, r.conf.InternalMp.MsgQs)
@@ -716,12 +714,8 @@ func TestWithdrawalDoneReadsEveryRecipient(t *testing.T) {
 		t.Fatal("done before b confirmed")
 	}
 	confirm(roleB)
-	if r.conf.withdrawalDone(r.zdr, zone, roleN, "NS") {
-		t.Fatal("done before the time-out for n, which has no role")
-	}
-	time.Sleep(60 * time.Millisecond)
 	if !r.conf.withdrawalDone(r.zdr, zone, roleN, "NS") {
-		t.Error("not done after the time-out for n")
+		t.Fatal("not done with b's word: n has no vote")
 	}
 	confirm(roleN)
 	if got := r.nsOf(roleN); len(got) != 0 {
