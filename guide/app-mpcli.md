@@ -209,8 +209,8 @@ Role-specific commands include:
   them.)
 - **`signer zone bump`** / **`combiner zone bump`** —
   force a SOA bump and re-NOTIFY at each layer.
-- **`auditor zones / eventlog / observations`** —
-  auditor-specific introspection.
+- **`auditor zones / eventlog / observations /
+  confirmations`** — auditor-specific introspection.
 
 For per-command syntax, flags and example output, see
 the topical guides:
