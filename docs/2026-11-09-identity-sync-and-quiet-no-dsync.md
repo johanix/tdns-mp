@@ -252,3 +252,23 @@ New tests:
 Each fails without its fix (the lock test only under `-race`), except
 `TestOnlyAnEmptyPlanIsTakenForNoUsableScheme`, which guards the other side
 of `planOffersNothing`.
+
+### Follow-up after CodeRabbit's replies (rev. 2026-12-08)
+
+- **A CDS still owed when the parent is in sync.** The retry above ran
+  only while the loop did: a parent that answered "in sync" while the
+  publish still failed ended the loop with the CDS never published.
+  `syncIdentityDelegation` now ends, in that case, with
+  `publishOwedIdentityCds`: no more asks, and the publish tried again alone
+  in the same goroutine, at the loop's interval doubled up to the cap,
+  until the zone serves the CDS or the context ends. Test:
+  `TestAnOwedIdentityCDSIsTriedAgainAfterTheParentIsInSync`.
+- **The hourly setup for a parent with no scheme at all.** The fix for the
+  two warnings took such a zone off the bootstrap's hourly look, so a
+  parent that later offered UPDATE got the sync but never the setup. The
+  setup arm now also puts the zone on that look, unlogged, and the look
+  queues the setups before the syncs, so the sync finds the key
+  bootstrapped. `TestASetupForAParentWithNoSchemeAtAllAddsNoWarning`
+  checks both.
+
+The three decisions above are still open.
