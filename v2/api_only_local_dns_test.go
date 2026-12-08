@@ -301,3 +301,86 @@ func TestAnAgentWithoutDNSSendsNoAppMessageToAnotherPeerOverDNS(t *testing.T) {
 		})
 	}
 }
+
+// localDNSZoneRecords are a zone's instructions with the agent localDNSAgentID
+// as provider us and p2, both servers, and signers= as given.
+func localDNSZoneRecords(signers string) []string {
+	return []string{
+		`3600 IN HSYNC3 ON us ` + localDNSAgentID + ` .`,
+		`3600 IN HSYNC3 ON p2 agent.p2.example. .`,
+		`3600 IN HSYNCPARAM serial="5" servers="us,p2" signers="` + signers + `"`,
+	}
+}
+
+// A signer withholds a zone at its first load until its agent hands it over,
+// or says that it has no copy (plan S18b). An agent without the DNS mechanism
+// says either over DNS, the only mechanism its signer speaks, and the signer
+// then releases the zone: it signs it, or relays its copy. Before, that agent
+// had no DNS transport and nothing reached its signer, so the zone stayed
+// withheld, and the agent, which takes the zone from that signer, never had a
+// copy to hand over.
+func TestAnAgentWithoutDNSHasItsSignerReleaseAWithheldZone(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		zone     string
+		signers  string // in the signer's copy, and in a hand-over
+		handOver bool   // the agent hands the zone over; otherwise it has no copy
+		signs    bool
+	}{
+		{"no copy, the signer signs", "signs.nocopy.local-dns.example.", "us,p2", false, true},
+		{"no copy, the signer relays", "relays.nocopy.local-dns.example.", "p2", false, false},
+		{"a hand-over", "handed.withheld.local-dns.example.", "us,p2", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			records := localDNSZoneRecords(tc.signers)
+			r := newSignerRig(t, tc.zone, records...)
+			r.conf.SetMpConfig(&MultiProviderConf{Role: "signer", Identity: localDNSSignerID, Agents: []*PeerConf{{Identity: localDNSAgentID}}})
+			r.firstLoad(t, records...)
+			r.roleTurn()
+			if !r.mpzd.Withheld() || len(r.started) != 0 {
+				t.Fatalf("handed nothing, and no word from its agent: withheld %v, started %v; want it withheld", r.mpzd.Withheld(), r.started)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			signer := localDNSSigner(t)
+			signer.Bridge.StartIncomingMessageRouter(ctx)
+			addr := serveDNSOn(t, func(w dns.ResponseWriter, req *dns.Msg) {
+				_ = signer.Bridge.ChunkHandler.RouteViaRouter(ctx, req.Question[0].Name, req, w)
+			})
+			agent := localDNSAgent(t, addr, "api")
+			// the agent's tracker of its signer, as startHandovers makes it
+			ts := newHandoverTracker(AgentId(localDNSAgentID), agent.Bridge.sendActingToSigner)
+			ts.toSigner = true
+			if tc.handOver {
+				ts.handOver(handoverFor(t, tc.zone, records...))
+			} else {
+				ts.noCopy(tc.zone)
+			}
+
+			sig, ok := recvWithin(signer.MsgQs.KeystateSignal, integTestTimeout)
+			if !ok {
+				t.Fatal("the agent's word did not reach its signer over DNS")
+			}
+			if sig.Signal != "acting" || sig.SenderID != localDNSAgentID || sig.Acting == nil || sig.Acting.NoCopy == tc.handOver {
+				t.Fatalf("the signer has %+v, want the agent's KEYSTATE \"acting\" (no copy: %v)", sig, !tc.handOver)
+			}
+			// as the signer's message handler takes it, and its turn of the
+			// zone's role follows
+			r.conf.signerTakeHandover(sig)
+			if _, held := actingHeld.Load().get(tc.zone); held != tc.handOver {
+				t.Errorf("the signer holds a hand-over: %v, want %v", held, tc.handOver)
+			}
+			r.roleTurn()
+			if r.mpzd.Withheld() {
+				t.Fatal("the agent's word reached the signer, and the zone is still withheld")
+			}
+			if signed := len(r.started) == 1; signed != tc.signs || !r.mpzd.Ready {
+				t.Errorf("released: started %v, Ready %v; want it signing %v", r.started, r.mpzd.Ready, tc.signs)
+			}
+			if d := r.mpzd.MP.MPdata; d == nil || d.WeAreSigner != tc.signs {
+				t.Errorf("released, the signer's data is %+v; want it a signer %v", d, tc.signs)
+			}
+		})
+	}
+}
