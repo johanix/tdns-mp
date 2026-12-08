@@ -153,6 +153,8 @@ parent drops its last scheme between the two, the syncher answers "nothing
 sent" with no error. The loop logs that once as "delegation sent", and
 finds the truth at its next look.
 
+Rev. 2026-12-08: no longer left; see "CodeRabbit's round at b9394790" below.
+
 ## tdns
 
 The auditor's syncher is tdns's own. Before the re-pin, the auditor is
@@ -184,3 +186,69 @@ That covers tdns-auth children too. tdns-mp is re-pinned to it on top of
 
 The first and fourth syncher tests fail without the `delegation_sync.go`
 change.
+
+## CodeRabbit's round at b9394790 (rev. 2026-12-08)
+
+After the merge of main (with #379's per-parent queues) into this PR.
+
+Fixed:
+
+- **The SIG(0) key waits for the UPDATE target.** `syncIdentityDelegation`
+  prepared the key, and published its KEY, before its first look at the
+  parent. It now prepares it right before it queues the setup: once the
+  parent advertises the UPDATE target, or when nothing is known of it.
+- **A failed CDS publish is tried again.** Where no DS engine runs (the
+  auditor), `startIdentityParentSync` is the only writer of the identity
+  zone's CDS. A publish that fails there is now owed, and each round of
+  `syncIdentityDelegation` tries it again before anything else. The sync is
+  not held up for it.
+- **The race above.** The agent's EXPLICIT arm marks "nothing sent" as
+  `NothingSent`, as tdns's syncher does. The identity loop logs such an
+  answer at DEBUG, not as "delegation sent".
+- **tdns's own empty plan.** A parent that drops its last scheme between
+  `noUsableScheme`'s look and tdns's plan made tdns return
+  `ErrNoUsableDsync`, which the agent's syncher logged at ERROR and, for a
+  leader, retried. `syncDelegation` now takes that answer
+  (`planOffersNothing`: the sentinel wrapped directly, not inside the
+  walk's error) for `errNoUsableScheme`, puts the zone on the hourly look,
+  and adds no warning to tdns's.
+- **One warning when the setup finds no scheme at all.** A setup for a
+  parent that offers neither UPDATE nor any other usable scheme records the
+  no-scheme notice and ends. It no longer adds the no-UPDATE warning beside
+  the sync's.
+- **The config identity zone's first-load callbacks** are added under the
+  zone's lock, as tdns drains them.
+- **The warning and the guide.** `configIdentityZoneNotSynced` and
+  guide/initial-provider-configuration.md say that the parentsync option is
+  what a config-listed identity zone lacks.
+
+Left for a decision:
+
+- A config identity zone whose first load is over before `SetupAgent` runs
+  never runs the callbacks added there (the transport records, the hello
+  gate and the auditor's sync). This was so before this PR, for the first
+  two.
+- On the auditor, a parent that offers only NOTIFY, with a DS set that
+  differs, makes tdns's NOTIFY sender ask a DS engine the auditor does not
+  run. The candidate fails at once ("the DS engine is not running"), and
+  so does every later attempt.
+- A setup that fails on the agent is not asked for again. tdns's
+  re-bootstrap after a BADKEY covers a parent that never got the key; a key
+  that could not be made, or a failed validation, is not covered.
+
+New tests:
+
+| Test | What it shows |
+|---|---|
+| `TestTheIdentityKeyWaitsForTheParentsUpdateScheme` | No SIG(0) key while the parent offers nothing or only API; the key is there when the setup is queued |
+| `TestAFailedIdentityCDSPublishIsTriedAgain` | A CDS publish that failed on the held zone is made at the sync's next round |
+| `TestSyncIdentityDelegationDoesNotTellNothingSentAsSent` | A `NothingSent` answer is logged at DEBUG, not as sent |
+| `TestAnExplicitSyncThatSendsNothingSaysSo` | The agent's EXPLICIT answer for a parent with no scheme carries `NothingSent` |
+| `TestAParentThatDropsItsLastSchemeAfterTheLookIsAQuietSkip` | tdns's empty plan: no ERROR, no chain, `NothingSent`, the zone on the hourly look, on both paths |
+| `TestOnlyAnEmptyPlanIsTakenForNoUsableScheme` | The sentinel inside a scheme's failure stays a failure |
+| `TestASetupForAParentWithNoSchemeAtAllAddsNoWarning` | A setup and a sync for a parent with no DSYNC give one warning |
+| `TestTheConfigIdentityZonesCallbacksAreAddedUnderTheLock` | No callback is lost to a drain that runs throughout (race-free under `-race`) |
+
+Each fails without its fix (the lock test only under `-race`), except
+`TestOnlyAnEmptyPlanIsTakenForNoUsableScheme`, which guards the other side
+of `planOffersNothing`.
