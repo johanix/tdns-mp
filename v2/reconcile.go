@@ -527,6 +527,16 @@ func noVotingMember(in *Instructions) bool {
 // serial nobody carries a step or confirms one: every agent ends the
 // transition as it takes effect (the project owner, 2026-11-06).
 func (conf *Config) reconcileTurn(zone string, now time.Time) {
+	// A zone that has left the configuration reconciles nothing here. Its
+	// serials outlive it when they could not be dropped, and every beat
+	// still asks its turn; that turn must not bring back what the reload
+	// forgot of it, or the zone added back would warn at once on a stretch
+	// with no leader it never had. A turn that ran across the reload has
+	// what it wrote forgotten here, at the next beat.
+	if !inMPConfig(zone) {
+		conf.InternalMp.reconciles.forget(canonicalName(zone))
+		return
+	}
 	s := conf.InternalMp.Instructions
 	in, ok := s.reconcileInputs(zone)
 	if !ok || !in.enforced || !in.reconciling || conf.MpConfig() == nil {

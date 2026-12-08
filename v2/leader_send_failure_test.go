@@ -350,3 +350,54 @@ func TestAZoneThatLeavesTheConfigForgetsItsStretchEvenIfItsSerialsStay(t *testin
 		t.Error("added back: no warning at the new stretch's leaving time-out")
 	}
 }
+
+// A removed zone whose serials could not be dropped still has its turn at
+// every beat. That turn must not bring back the stretch with no leader the
+// reload forgot: added back after the leaving time-out, the zone starts a new
+// stretch and does not warn at once (CodeRabbit on #361).
+func TestARemovedZonesTurnBringsBackNoStretchWithNoLeader(t *testing.T) {
+	r, _ := thawRigInAGroup(t, "turns.noleader.example.")
+	mp := &MultiProviderConf{Role: "agent", Identity: roleA}
+	mp.Transitions.LeavingTimeout = 600
+	r.conf.SetMpConfig(mp)
+	logged := captureLog(t)
+	warnings := func() int {
+		return strings.Count(logged.String(), "a reconciling zone has had no leader for the leaving time-out")
+	}
+	start := time.Now()
+	turn := func(after time.Duration) { r.conf.reconcileTurn(r.zone, start.Add(after)) }
+
+	r.lead("", time.Now())
+	turn(0)
+	turn(10 * time.Minute)
+	if n := warnings(); n != 1 {
+		t.Fatalf("%d warnings at the leaving time-out, want 1", n)
+	}
+
+	zd, ok := tdns.Zones.Get(r.zone)
+	if !ok {
+		t.Fatal("tdns holds no zone")
+	}
+	r.hdb.DB.Close()                    // the serials cannot be dropped
+	tdns.Zones.Remove(r.zone)           // the reload that removes the zone
+	r.conf.RegisterMPRefreshCallbacks() // and its prune
+	if _, ok := r.store.reconcileInputs(r.zone); !ok {
+		t.Fatal("the serials were dropped; the test needs them to stay")
+	}
+	turn(time.Hour) // a beat's turn while the zone is out of the configuration
+
+	tdns.Zones.Set(r.zone, zd)          // the reload that adds it back
+	r.conf.RegisterMPRefreshCallbacks() // and its prune, which keeps it
+	turn(2 * time.Hour)
+	if n := warnings(); n != 1 {
+		t.Errorf("%d warnings: added back, the zone warned at once on a stretch its turn kept while it was out", n)
+	}
+	turn(2*time.Hour + 9*time.Minute)
+	if n := warnings(); n != 1 {
+		t.Errorf("%d warnings before the new stretch's leaving time-out", n)
+	}
+	turn(2*time.Hour + 10*time.Minute)
+	if n := warnings(); n != 2 {
+		t.Errorf("%d warnings, want the new stretch to warn at its own leaving time-out", n)
+	}
+}
