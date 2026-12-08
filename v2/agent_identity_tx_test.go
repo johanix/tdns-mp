@@ -398,10 +398,12 @@ func TestAFailedIdentityCDSPublishIsTriedAgain(t *testing.T) {
 		}
 		identitySync = savedPace
 	})
+	// startIdentityParentSync without its go statement: the sync runs in
+	// this goroutine, so the cleanup joins it before it puts back the pace
+	// the sync reads and releases the key store.
 	go func() {
 		defer close(done)
-		conf.startIdentityParentSync(syncCtx, zd)
-		<-syncCtx.Done()
+		conf.syncIdentityDelegation(syncCtx, zd, conf.publishIdentityCdsAtStart(syncCtx, zd))
 	}()
 
 	servesCds := func() bool {

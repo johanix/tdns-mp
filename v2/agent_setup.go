@@ -212,16 +212,24 @@ func (conf *Config) startIdentityParentSync(ctx context.Context, zd *tdns.ZoneDa
 	if !zd.Options[tdns.OptParentSync] {
 		return
 	}
+	cdsOwed := conf.publishIdentityCdsAtStart(ctx, zd)
+	go conf.syncIdentityDelegation(ctx, zd, cdsOwed)
+}
+
+// publishIdentityCdsAtStart is startIdentityParentSync's CDS publish, where no
+// DS engine writes the CDS. It reports whether the CDS is still owed: the
+// publish failed, and the delegation sync tries it again.
+func (conf *Config) publishIdentityCdsAtStart(ctx context.Context, zd *tdns.ZoneData) bool {
 	// A role that runs the DS engine made its queue at its start
 	// (ensureDSEngineQueue).
-	cdsOwed := false
-	if zd.KeyDB == nil || zd.KeyDB.DSEngineQ == nil {
-		if err := conf.publishIdentityCds(ctx, zd); err != nil {
-			cdsOwed = true
-			lgAgent.Warn("identity zone: could not publish CDS; the delegation sync tries again", "zone", zd.ZoneName, "err", err)
-		}
+	if zd.KeyDB != nil && zd.KeyDB.DSEngineQ != nil {
+		return false
 	}
-	go conf.syncIdentityDelegation(ctx, zd, cdsOwed)
+	if err := conf.publishIdentityCds(ctx, zd); err != nil {
+		lgAgent.Warn("identity zone: could not publish CDS; the delegation sync tries again", "zone", zd.ZoneName, "err", err)
+		return true
+	}
+	return false
 }
 
 // publishIdentityCds publishes the CDS for the SEP keys of the zone's served
