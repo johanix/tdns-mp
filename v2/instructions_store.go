@@ -530,10 +530,11 @@ func conflictText(conflict []string, dropped int) string {
 
 // Note classifies a copy of the zone's instructions, at its first load and
 // at every refresh (plan S2): its reading, or the error that it has none
-// (readErr), or neither for a copy with neither record.
-func (s *InstructionStore) Note(zone string, in *Instructions, readErr error) {
+// (readErr), or neither for a copy with neither record. ended says that the
+// copy ended the zone's serials (design 7).
+func (s *InstructionStore) Note(zone string, in *Instructions, readErr error) (ended bool) {
 	if s == nil {
-		return
+		return false
 	}
 	// No HSYNCPARAM, with HSYNC3 records or without: the owner expresses no
 	// intent, and there is no serial to keep (the project owner, 2026-11-06).
@@ -543,7 +544,7 @@ func (s *InstructionStore) Note(zone string, in *Instructions, readErr error) {
 		_, kept := s.zones[zone]
 		s.mu.Unlock()
 		if !kept {
-			return
+			return false
 		}
 	}
 	err := s.update(zone, func(z *zoneSerials) error {
@@ -622,9 +623,11 @@ func (s *InstructionStore) Note(zone string, in *Instructions, readErr error) {
 		// The end of multi-provider service (design 7): update dropped the
 		// zone's serials.
 		lg.Info("the zone's HSYNCPARAM is gone with no role given or at most one provider listed; its serials end", "zone", zone)
+		return true
 	case err != nil:
 		lg.Error("the zone's serials could not be kept", "zone", zone, "err", err)
 	}
+	return false
 }
 
 var errEndOfService = errors.New("the zone's instructions are gone")
@@ -1142,7 +1145,14 @@ func (conf *Config) noteInstructions(mpzd *MPZoneData) {
 		return
 	}
 	in, err := ReadInstructions(apex)
-	s.Note(mpzd.ZoneName, in, err)
+	if s.Note(mpzd.ZoneName, in, err) {
+		// The end of the serials is told to the combiner and the signer as
+		// the operator's forget is: the hand-over that follows (the refresh
+		// hands over next, onSetsChanged) is taken whatever serial they
+		// hold, though it has none of its own (#383).
+		conf.InternalMp.Handover.forgot(mpzd.ZoneName)
+		conf.InternalMp.SignerHandover.forgot(mpzd.ZoneName)
+	}
 }
 
 // dsSignersChanged: the zone's data names other DS signers than the last
