@@ -818,7 +818,7 @@ func (conf *Config) delegationSyncRun(ctx context.Context, zone string) (runCtx 
 	// A lead lost while the run was being listed was stopped without it
 	// (stopRunsOfLostLead): the run stops itself.
 	if hold != 0 && conf.holdOf(zone) != hold {
-		cancel()
+		cancelFor(leadLost{})
 	}
 	return runCtx, func() {
 		c.mu.Lock()
@@ -920,7 +920,7 @@ func (conf *Config) retieRunsTo(zone string, hold uint64, other bool) {
 			run.hold = hold
 			c.runs[zone][id] = run
 		case other:
-			run.cancel()
+			run.stop(leadLost{})
 			stopped++
 		}
 	}
@@ -946,7 +946,7 @@ func (conf *Config) stopRunsOfLostLead(hold uint64) {
 	for zone, runs := range c.runs {
 		for _, run := range runs {
 			if run.hold == hold {
-				run.cancel()
+				run.stop(leadLost{})
 				stopped[zone]++
 			}
 		}
@@ -1308,6 +1308,7 @@ func (conf *Config) noteKeyInventory(ctx context.Context, zd *MPZoneData, msg *K
 		Rollover:   msg.Rollover,
 		WaitsOn:    msg.WaitsOn,
 		Hold:       msg.Hold,
+		Signs:      msg.Signs,
 		Received:   time.Now(),
 		seq:        msg.seq,
 	}
@@ -1347,6 +1348,11 @@ func (conf *Config) noteKeyInventory(ctx context.Context, zd *MPZoneData, msg *K
 	conf.InternalMp.SignerHandover.learned(zd.ZoneName, msg.Acting)
 	if conf.InternalMp.Instructions.activeUnknown(zd.ZoneName) {
 		conf.InternalMp.SignerHandover.holdLast(zd.ZoneName)
+	}
+	// its signer withholds the zone and this agent, which takes it from that
+	// signer, has no copy: it can hand it nothing, and says so (plan S18b)
+	if msg.Withheld && !zd.HasPublishedData() {
+		conf.InternalMp.SignerHandover.noCopy(zd.ZoneName)
 	}
 	// the signer's half of the zone's own read: the zone may be caught up
 	conf.InternalMp.CatchUp.ownReadDone(ZoneName(zd.ZoneName))

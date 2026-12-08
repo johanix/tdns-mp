@@ -12,11 +12,14 @@
 # config-file: is the daemon's own config. tdns-mpcli, run as root on the
 # daemon's host, reaches the daemon over the local admin socket that
 # config names (by default /var/run/tdns/<its path>.sock), with no key or
-# certificate. That is the only way in for now: there is no baseurl:, as
-# the tdns-mp commands are served to the socket only. config-file: is
-# also what "... config check" reads, and what "... daemon start, stop
-# and restart" act on (they refuse an entry without it). command: is what
-# "... daemon start" runs.
+# certificate. config-file: is also what "... config check" reads, and
+# what "... daemon start, stop and restart" act on. With no entry, only
+# "... config check" goes on: it reads the daemon's default config
+# (/etc/tdns/tdns-mpsigner.yaml and so on). Every command that talks to
+# the daemon refuses, with the config add that makes the entry: daemon
+# start, stop and restart, and "... client ..." unless --daemon-config
+# names the daemon's config.
+# command: is what "... daemon start" runs.
 #
 # A SECOND (third, ...) instance of a daemon kind gets an entry with a
 # "role:" field. Its "name" becomes both the command word and the lookup
@@ -25,7 +28,11 @@
 # See the commented entry at the end of apiservers below.
 #
 # The config file: --config, else $TDNS_MPCLI_CONFIG, else
-# /etc/tdns/tdns-mpcli.yaml. `tdns-mpcli configure` generates one.
+# /etc/tdns/tdns-mpcli.yaml. "tdns-mpcli config add <daemon-config>"
+# adds an entry (as root, on the daemon's host) and creates the file if
+# need be; "config list", "config check" and "config update" show, check
+# and change the entries. "tdns-mpcli configure" writes the file only
+# when it does not exist yet.
 
 # Pull in shared algorithm enrichment data so that
 # `signer keystore dnssec algorithms` prints the rich table (sizes,
@@ -55,7 +62,8 @@ apiservers:
    # A second agent instance, addressed as "tdns-mpcli p2-agent ...".
    # role: picks the command tree (agent | combiner | signer | auditor);
    # the name must not be one of those four words, nor "version",
-   # "configure", "show-cmds", "help" or "completion".
+   # "configure", "config", "client", "show-cmds", "help" or
+   # "completion".
    # - name:         p2-agent
    #   role:         agent
    #   config-file:  /etc/tdns/p2/tdns-mpagent.yaml

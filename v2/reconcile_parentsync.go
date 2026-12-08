@@ -107,8 +107,8 @@ func parentSyncHandOverSteps(p planView) []plannedStep {
 		},
 		{
 			key: parentSyncTTLKey, what: "parent sync to the owner: step 2 (their TTL)",
-			wait: func(_ *Config, _ string, since time.Time) string {
-				if until := since.Add(ttl); time.Now().Before(until) {
+			wait: func(_ *Config, _ string, step heldStep) string {
+				if until := step.at.Add(ttl); time.Now().Before(until) {
 					return "the TTL of the CDS and CSYNC, until " + until.UTC().Format(time.RFC3339)
 				}
 				return ""
@@ -116,7 +116,7 @@ func parentSyncHandOverSteps(p planView) []plannedStep {
 		},
 		{
 			key: parentSyncKeyKey, what: "parent sync to the owner: step 3 (the agents' key deleted at the parent)",
-			wait: func(conf *Config, zone string, _ time.Time) string { return conf.agentsKeyWait(zone) },
+			wait: func(conf *Config, zone string, _ heldStep) string { return conf.agentsKeyWait(zone) },
 		},
 		{
 			key: parentSyncStopKey, what: "parent sync to the owner: step 4 (every agent stops syncing)",
@@ -125,7 +125,7 @@ func parentSyncHandOverSteps(p planView) []plannedStep {
 				return held
 			},
 			start: func(_ *Config, zone string) { lg.Info("parent sync handed to the owner", "zone", zone) },
-			wait:  func(conf *Config, zone string, _ time.Time) string { return conf.parentWorkUnderWay(zone) },
+			wait:  func(conf *Config, zone string, _ heldStep) string { return conf.parentWorkUnderWay(zone) },
 		},
 	}
 }
@@ -141,7 +141,7 @@ func parentSyncTakeUpSteps(p planView) []plannedStep {
 			return held
 		},
 		start: func(_ *Config, zone string) { lg.Info("parent sync taken up by the agents", "zone", zone) },
-		wait:  func(conf *Config, zone string, _ time.Time) string { return conf.takeUpWait(zone) },
+		wait:  func(conf *Config, zone string, _ heldStep) string { return conf.takeUpWait(zone) },
 	}}
 }
 
