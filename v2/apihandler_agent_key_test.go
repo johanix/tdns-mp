@@ -325,7 +325,7 @@ func TestADeleteAtTheLeaderLeavesThePublishedKEYServed(t *testing.T) {
 	published := there(k.String())
 	_, mpzd := actingCombiner(t, atCombiner, actRecords(`serial="5" servers="alpha,beta" signers="alpha,beta" parentsync="agent"`)...)
 	mpzd.combinerApplyPublishInstruction(&CombinerSyncRequest{SenderID: actOther, Zone: atCombiner,
-		Publish: &core.PublishInstruction{KEYRRs: []string{published}, Locations: []string{"at-apex"}}}, nil)
+		Publish: &core.PublishInstruction{KEYRRs: []string{published}, Locations: []string{"at-apex"}}}, nil, keyOrderNone)
 	if got := servedTypes(t, mpzd, dns.TypeKEY); !slices.Equal(got, []string{published}) {
 		t.Fatalf("the combiner serves %v after the instruction, want the published KEY", got)
 	}
