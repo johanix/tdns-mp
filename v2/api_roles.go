@@ -192,6 +192,7 @@ var mpRouteRoles = map[string]map[string]tdns.ApiRole{
 		"providers":     tdns.RoleReadOnly,
 		"auditors":      tdns.RoleReadOnly,
 		"gossip":        tdns.RoleReadOnly,
+		"confirmations": tdns.RoleReadOnly, // a snapshot of the distributions the auditor saw (#169)
 		"eventlog-list": tdns.RoleReadOnly,
 		"eventlog-show": tdns.RoleReadOnly,
 		"userdb-path":   tdns.RoleReadOnly, // the path, not the file

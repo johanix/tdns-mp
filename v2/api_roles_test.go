@@ -336,12 +336,16 @@ func TestMPRouteRolesMatchTheHandlers(t *testing.T) {
 	ncmds := 0
 	for route, ms := range found {
 		m := ms[0]
+		table, mine := mpRouteRoles[route]
 		for _, o := range ms[1:] {
-			if o.handler != m.handler {
+			// the roles of tdns's own routes are tdns's (not in the table), so
+			// tdns-mp may wrap tdns's handler in one daemon and not in another
+			// (the agent's /zone/parentsync, S17a); a route tdns-mp declares
+			// has one handler for every builder
+			if mine && o.handler != m.handler {
 				t.Errorf("route %s: handler %s in %s, %s in %s; the role table is per route", route, m.handler, m.builder, o.handler, o.builder)
 			}
 		}
-		table, mine := mpRouteRoles[route]
 		if !mine {
 			// tdns's route (TestMPRouteRolesCoverEveryMountedRoute says
 			// when it is not): tdns's own handler is tdns's test's business,
