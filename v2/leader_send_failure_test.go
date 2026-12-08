@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/johanix/tdns-transport/v2/transport"
+	tdns "github.com/johanix/tdns/v2"
 	"github.com/miekg/dns"
 )
 
@@ -274,5 +275,41 @@ func TestAReconcilingZoneWithNoLeaderWarnsOnceAtTheLeavingTimeout(t *testing.T) 
 	turn(2*time.Hour + 10*time.Minute)
 	if n := warnings(); n != 2 {
 		t.Errorf("%d warnings, want a new stretch to warn again", n)
+	}
+}
+
+// A zone that leaves the configuration takes its stretch with no leader with
+// it: added back, it starts a new one, and warns at that one's leaving
+// time-out. A zone that stays keeps its stretch (CodeRabbit on #361).
+func TestAZoneThatLeavesTheConfigForgetsItsStretchWithNoLeader(t *testing.T) {
+	_, hdb := storeDB(t)
+	s := loadStore(t, hdb)
+	kept := instrTestZone(t, "kept.noleader.example.", instrBase...).ZoneName
+	const gone = "gone.noleader.example."
+	noteKnown(t, s, kept, at(t, 7, "alpha,beta"))
+	noteKnown(t, s, gone, at(t, 7, "alpha,beta"))
+
+	conf := &Config{Config: &tdns.Config{}}
+	conf.InternalMp.Instructions = s
+	rb := &conf.InternalMp.reconciles
+	const after = 10 * time.Minute
+	start := time.Now()
+	for _, zone := range []string{kept, gone} {
+		rb.noLeader(canonicalName(zone), true, start, after)
+		if _, due := rb.noLeader(canonicalName(zone), true, start.Add(after), after); !due {
+			t.Fatalf("%s: no warning at the leaving time-out", zone)
+		}
+	}
+	conf.RegisterMPRefreshCallbacks() // the reload that removes gone
+
+	later := start.Add(time.Hour)
+	if since, due := rb.noLeader(canonicalName(gone), true, later, after); due || !since.Equal(later) {
+		t.Errorf("added back: stretch since %v, due %t; want a new one", since.Sub(start), due)
+	}
+	if _, due := rb.noLeader(canonicalName(gone), true, later.Add(after), after); !due {
+		t.Error("added back: no warning at the new stretch's leaving time-out")
+	}
+	if since, due := rb.noLeader(canonicalName(kept), true, later, after); due || !since.Equal(start) {
+		t.Errorf("a zone that stays lost its stretch: since %v, due %t", since.Sub(start), due)
 	}
 }

@@ -486,7 +486,8 @@ func (b *reconcileBook) noLeader(zone string, none bool, now time.Time, after ti
 	return zr.noLeaderSince, true
 }
 
-// forget drops what the book keeps of the zone: its transition is done.
+// forget drops what the book keeps of the zone: its transition is done, or
+// it left the configuration.
 func (b *reconcileBook) forget(zone string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

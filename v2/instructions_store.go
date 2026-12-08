@@ -846,10 +846,10 @@ func (s *InstructionStore) forgetLocked(zone string) error {
 }
 
 // Prune drops the serials of every zone that keep says has left the
-// configuration (design rule 3).
-func (s *InstructionStore) Prune(keep func(zone string) bool) {
+// configuration (design rule 3), and returns the zones it dropped.
+func (s *InstructionStore) Prune(keep func(zone string) bool) []string {
 	if s == nil {
-		return
+		return nil
 	}
 	// a frozen zone that leaves ends its freeze: its signer lets the hold go
 	// (onFreeze); and what it kept of other agents' distributions is dropped
@@ -884,6 +884,7 @@ func (s *InstructionStore) Prune(keep func(zone string) bool) {
 		}
 		gone = append(gone, zone)
 	}
+	return gone
 }
 
 // activeReading is the zone's active instructions, or nil when the store
