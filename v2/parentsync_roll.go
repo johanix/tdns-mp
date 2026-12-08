@@ -658,8 +658,13 @@ func (conf *Config) publishRolledKEY(zone ZoneName, newKey *sig0Row) error {
 	}
 	distID := transport.GenerateDistributionID()
 	tm.rollKEYs.expect(zone, distID, expected)
+	var lead uint64
+	if lem := conf.InternalMp.LeaderElectionManager; lem != nil {
+		lead = lem.LeadStart(zone)
+	}
+	locations := publishLocations(zone)
 	// an agent the KEY is not queued for would never answer: the try fails
-	_, _, agentsErr, err := sendZoneKEY(tm, zone, newKey.key, distID)
+	_, _, agentsErr, err := sendZoneKEYAt(tm, zone, newKey.key, distID, locations)
 	if err == nil {
 		err = agentsErr
 	}
@@ -667,7 +672,7 @@ func (conf *Config) publishRolledKEY(zone ZoneName, newKey *sig0Row) error {
 		tm.rollKEYs.forget(zone)
 		return fmt.Errorf("the new KEY could not be sent: %w", err)
 	}
-	conf.noteKeySent(zone, newKey.keyid)
+	conf.noteKeySent(zone, newKey.keyid, lead, locations)
 	// the zone's key is published: an earlier publication that failed, or
 	// was held, no longer holds the zone. No set-up runs during the roll
 	conf.InternalMp.keyPolls.published(zone)
