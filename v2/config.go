@@ -420,7 +420,17 @@ type InternalMpConf struct {
 	// reconciles: what the agent and the auditor keep of their zones'
 	// reconciliations in memory (reconcile.go).
 	reconciles reconcileBook
+	// ownersNSLogged is when each report of the owner's NS RRset was last
+	// logged (nsmgmt.go); the data engine's.
+	ownersNSLogged map[string]time.Time
 	// transfers: the agent's transfer confirmations for a server role's
 	// step (server_role.go).
 	transfers transferBook
+	// signerAdds is what the agent has looked up for a signer's addition, and
+	// signerRoles the signer's side of it (plan S18b).
+	signerAdds  signerAddBook
+	signerRoles signerRoleBook
+	// servedKeys is what the signer has seen the servers of a zone it does not
+	// sign yet serve its DNSKEY RRset with (E5).
+	servedKeys servedKeysBook
 }

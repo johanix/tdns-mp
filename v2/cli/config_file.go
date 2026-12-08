@@ -3,13 +3,14 @@
  *
  * tdns-mpcli's CLI config file, and its instance trees.
  *
- * The instance wiring is tdns's (tdns v2/cli/instances.go): this package
- * registers its four roles and their tree factories with
- * RegisterInstanceRole (roles.go), and WireInstances hands tdns the
- * apiservers entries. tdns then builds a client for each instance it wired,
- * which it does for no other instance.
+ * The CLI config is tdns's, and so are the commands that maintain it
+ * (config add|list|check|update) and the instance wiring (tdns
+ * v2/cli/instances.go): this package registers its four roles, the daemon
+ * behind each and their tree factories (roles.go), and WireInstances hands
+ * tdns the apiservers entries. tdns then builds a client for each instance
+ * it wired, which it does for no other instance.
  *
- * The config shape, identical to tdns-ncli's:
+ * The config shape, the same as tdns-cli's:
  *
  *   apiservers:
  *      - name:         agent          # the role's entry: name = command word
@@ -24,10 +25,7 @@
 package cli
 
 import (
-	"fmt"
 	"os"
-	"slices"
-	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -59,9 +57,10 @@ func DefaultConfigPath() string {
 // default.
 //
 // It is tdns's ConfigPathFromArgs, with tdns-mpcli's default put in
-// tdnscli.DefaultCliConfigFile first. tdns reads that variable wherever it
-// names the CLI config without being told (its instance wiring, the file a
-// refusal names), so it must be tdns-mpcli's file, not tdns-cli's.
+// tdnscli.DefaultCliConfigFile first, as init() does. tdns reads that
+// variable wherever it names the CLI config without being told (config
+// add, its advice, the file a refusal names), so it must be tdns-mpcli's
+// file, not tdns-cli's.
 func ConfigPathFromArgs(args []string) string {
 	tdnscli.DefaultCliConfigFile = DefaultConfigPath()
 	return tdnscli.ConfigPathFromArgs(args)
@@ -69,56 +68,20 @@ func ConfigPathFromArgs(args []string) string {
 
 // WireInstances adds one command tree per instance entry in the CLI config
 // cfgFile, with tdns's WireInstanceTrees, and returns the warnings about the
-// entries it did not use, for the caller to print.
-//
-// Two kinds of entry are held back from tdns, with a warning of this
-// package's: one with an old name (oldEntryNames), whose fix is an edit of
-// the CLI config (tdns's advice runs tdns-ncli, which does not edit
-// tdns-mpcli's entries), and an instance of a role tdns-mpcli has no tree for
-// (tdns knows auth and imr too, which are not tdns-mpcli's).
+// entries it did not use, for the caller to print. tdns decides: an entry
+// with an old name gets the config update --rename that fixes it, and an
+// instance of tdns's auth or imr, which tdns-mpcli does not drive, is
+// passed over (config list shows it as ignored).
 //
 // It must run before Execute: cobra resolves the command path before
 // PersistentPreRun, where the config is loaded. The read is best-effort, as
 // tdns's EarlyApiServers is: commands that need no config (configure,
-// show-cmds) work with none.
+// show-cmds, config add) work with none.
 func WireInstances(root *cobra.Command, cfgFile string) []string {
 	// cobra adds "help" and "completion" during Execute, after this runs.
 	// Forced in first, so that an instance named after one of them is
 	// refused rather than fighting cobra's own command. Both are idempotent.
 	root.InitDefaultHelpCmd()
 	root.InitDefaultCompletionCmd()
-
-	var warnings []string
-	var entries []tdnscli.ApiDetails
-	for _, e := range tdnscli.EarlyApiServers(cfgFile) {
-		switch {
-		case oldEntryNames[e.Name] != "":
-			warnings = append(warnings, oldNameWarning(e.Name, cfgFile))
-		case e.Role != "" && instanceRoles[e.Role] == nil && tdnscli.GetClientKeyFromParent(e.Role) != e.Name:
-			warnings = append(warnings, fmt.Sprintf(
-				"apiservers entry %q: role %q has no command tree (known: %s) -- entry ignored",
-				e.Name, e.Role, strings.Join(instanceRoleList(), ", ")))
-		default:
-			entries = append(entries, e)
-		}
-	}
-	return append(warnings, tdnscli.WireInstanceTrees(root, entries)...)
-}
-
-// oldNameWarning says that the entry called old in cfgFile has an old name,
-// and how to rename it.
-func oldNameWarning(old, cfgFile string) string {
-	return fmt.Sprintf("apiservers entry %q is the old name of the\n"+
-		"%s entry, and is ignored: an entry's name is now its\n"+
-		"command word. Fix: rename it (name: %s) in\n   %s",
-		old, oldEntryNames[old], oldEntryNames[old], cfgFile)
-}
-
-func instanceRoleList() []string {
-	out := make([]string, 0, len(instanceRoles))
-	for r := range instanceRoles {
-		out = append(out, r)
-	}
-	slices.Sort(out)
-	return out
+	return tdnscli.WireInstanceTrees(root, tdnscli.EarlyApiServers(cfgFile))
 }

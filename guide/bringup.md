@@ -53,7 +53,8 @@ re-runs the existing values become defaults.
 
 The command writes `/etc/tdns/{tdns-mpcombiner,
 tdns-mpsigner, tdns-mpagent, tdns-mpcli}.yaml` (plus
-`tdns-mpauditor.yaml` if you asked for an auditor) and
+`tdns-mpauditor.yaml` if you asked for an auditor;
+`tdns-mpcli.yaml` only if it is not there yet) and
 the example zone file
 `/etc/tdns/zones/mptest.example.zone`, generates JOSE
 keypairs and TLS certs that are missing, and assigns API

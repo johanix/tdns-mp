@@ -7,9 +7,10 @@
  * none) knows no active serial: it is placed in its group by its newest
  * serial and talks from it, but it is frozen, keeps what it receives (S8)
  * and hands its parts nothing new until the active serial is known. A
- * member, and the auditor, take the leader's first-hand word; the leader
- * takes what every voting member with a record tells, or, with no record
- * anywhere, the newest serial every voting member tells.
+ * member, and the auditor, take the leader's first-hand word, or what every
+ * other voting member under a serial tells of it; the leader takes what every
+ * voting member with a record tells, or, with no record anywhere, the newest
+ * serial every voting member tells.
  */
 package tdnsmp
 
@@ -144,6 +145,9 @@ func (conf *Config) restartView(zone string, now time.Time) (restartView, bool) 
 	}
 	if !v.leads {
 		conf.leadersWord(&v, newest, told)
+		if v.take == nil {
+			conf.votersWord(&v, told, now)
+		}
 		return v, true
 	}
 
@@ -207,15 +211,18 @@ func (conf *Config) restartView(zone string, now time.Time) (restartView, bool) 
 }
 
 // noVoterWord is the restart rule for a newest serial with no voting member
-// (the project owner, 2026-11-06): nobody leads it. Only stamps heard within
-// the leaving timeout count, so a member gone silent holds nothing. The
-// leader's word of a serial it leads under is taken as ever, and a serial a
-// member tells that this agent does not hold is fetched from that member
-// (leadersWord); a member that does not lead the serial it tells vetoes
-// nothing. Otherwise the newest is taken: when a member tells it active;
-// when no serial held gives a role, so there was no fleet with roles to hear;
-// or once the leaving timeout has passed since the rule first waited for
-// that fleet's word.
+// (the project owner, 2026-11-06): nobody leads it. The leader's word of a
+// serial it leads under is taken as ever, from stamps heard within the
+// leaving timeout, and a serial a member tells that this agent does not hold
+// is fetched from that member (leadersWord). Then the other voting members'
+// word counts like the leader's (votersWord, the project owner, 2026-12-08):
+// a serial held that every other voting member under it tells is taken, by
+// the stamps as heard, so a telling not heard lately still stops an older
+// serial. A member that neither leads nor votes under the serial it tells
+// vetoes nothing. Otherwise the newest is taken: when a member heard within
+// the leaving timeout tells it active; when no serial held gives a role, so
+// there was no fleet with roles to hear; or once the leaving timeout has
+// passed since the rule first waited for that fleet's word.
 func (conf *Config) noVoterWord(v *restartView, newest *heldSerial, told map[string]toldStamp, now time.Time) {
 	timeout := leavingTimeoutFor(conf.MpConfig())
 	fresh := map[string]toldStamp{}
@@ -226,6 +233,10 @@ func (conf *Config) noVoterWord(v *restartView, newest *heldSerial, told map[str
 	}
 	conf.leadersWord(v, newest, fresh)
 	if v.take != nil || len(v.fetch) > 0 {
+		return
+	}
+	conf.votersWord(v, told, now)
+	if v.take != nil {
 		return
 	}
 	take := !conf.InternalMp.Instructions.rolesHeld(v.zone)
@@ -287,12 +298,12 @@ func (b *thawBook) restartWaitDone(zone string) {
 }
 
 // leadersWord is the rule of a member with no record, and of the auditor:
-// the leader's word only, first hand: a stamp that tells a known active
-// serial from the agent that leads the zone's group under that serial, by
-// the election records heard first hand (plan 7.2). A serial told that this
-// agent does not hold is fetched from the zone's leader or a voting member
-// under its newest serial; or, with no voting member under the newest, from
-// the member that tells it.
+// the leader's word, first hand: a stamp that tells a known active serial
+// from the agent that leads the zone's group under that serial, by the
+// election records heard first hand (plan 7.2). A serial told that this agent
+// does not hold is fetched from the zone's leader or a voting member under
+// its newest serial; or, with no voting member under the newest, from the
+// member that tells it.
 func (conf *Config) leadersWord(v *restartView, newest *heldSerial, told map[string]toldStamp) {
 	s := conf.InternalMp.Instructions
 	var leader string
@@ -326,6 +337,96 @@ func (conf *Config) leadersWord(v *restartView, newest *heldSerial, told map[str
 		v.fetch = nil
 		return
 	}
+}
+
+// votersWord is the other way a member with no record, or the auditor, knows
+// the active serial (design 3.4, amended 2026-11-02; tdns-mp #353), with no
+// serial told left to fetch. It is placed by its newest serial, and when that
+// has another make-up it holds no group of the serial active: no election
+// record can name that group's leader, so leadersWord cannot take the word. It
+// takes a serial it holds when every other voting member under it is heard
+// first hand and fresh and tells it active, or tells none: at least one tells
+// it, and a member with no record is no objection, as for a leader with no
+// record. A voting member that tells another serial it votes under differs
+// too, whoever votes under the first, so with two such serials it takes
+// neither: the older may be one a leaving member has not moved on from. A
+// telling not heard lately stops only an older serial: a serial told stays told
+// (design 3.7), and a member gone on an older one says nothing against this
+// one. A serial told that this agent does not hold, by one that neither leads
+// the zone nor votes under its newest serial, stops nothing: it is not asked
+// of such a member, and its vote cannot be checked.
+func (conf *Config) votersWord(v *restartView, told map[string]toldStamp, now time.Time) {
+	s := conf.InternalMp.Instructions
+	mp := conf.MpConfig()
+	local, timeout := dns.Fqdn(mp.Identity), leavingTimeoutFor(mp)
+	var silent []uint32 // the serials told by those not heard lately
+	for _, f := range v.fetch {
+		if now.Sub(told[canonicalName(f.member)].heard) <= timeout {
+			return
+		}
+		silent = append(silent, f.sd.Serial)
+	}
+	readings := map[SerialDigest]*Instructions{}
+	for _, key := range slices.Sorted(maps.Keys(told)) {
+		st := told[key]
+		if !st.Known || st.ActiveDigest == "" {
+			continue
+		}
+		sd := SerialDigest{Serial: st.Active, Digest: st.ActiveDigest}
+		reading := s.readingAt(v.zone, sd)
+		if reading == nil {
+			continue
+		}
+		if _, voters, _ := participantsOf(reading); !isAmong(voters, AgentId(st.identity)) {
+			continue
+		}
+		if now.Sub(st.heard) > timeout {
+			silent = append(silent, sd.Serial)
+			continue
+		}
+		readings[sd] = reading
+	}
+	if len(readings) != 1 {
+		return
+	}
+	for sd, reading := range readings {
+		if slices.ContainsFunc(silent, func(n uint32) bool { return CompareSerial(n, sd.Serial) > 0 }) {
+			return
+		}
+		if w, ok := everyVoterTells(reading, sd, local, timeout, told, now); ok {
+			v.take, v.by, v.from, v.reconciling, v.thaw = w.take, w.by, knownFromRecords, w.reconciling, w.thaw
+			v.fetch = nil
+		}
+	}
+}
+
+// everyVoterTells is votersWord's test of one serial: the view that takes it
+// when every voting member under reading but local passes.
+func everyVoterTells(reading *Instructions, sd SerialDigest, local string, timeout time.Duration, told map[string]toldStamp, now time.Time) (restartView, bool) {
+	w := restartView{take: &sd}
+	_, voters, _ := participantsOf(reading)
+	for _, id := range voters {
+		if core.EqualNames(id, local) {
+			continue
+		}
+		st, ok := told[canonicalName(id)]
+		switch {
+		case !ok || now.Sub(st.heard) > timeout:
+			return restartView{}, false
+		case !st.Known || st.ActiveDigest == "":
+			continue // no record: no objection
+		case st.Active != sd.Serial || st.ActiveDigest != sd.Digest:
+			return restartView{}, false
+		}
+		if w.by == "" {
+			w.by = id
+		}
+		w.reconciling = w.reconciling || st.Reconciling
+		if w.thaw == nil && st.Thaw != nil && st.Thaw.To == sd {
+			w.thaw = st.Thaw
+		}
+	}
+	return w, w.by != ""
 }
 
 // leadsUnder: id leads the zone's group under the instructions in, by the
