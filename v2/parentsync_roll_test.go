@@ -953,6 +953,46 @@ func TestARollIsHeldWhileTheZoneIsAgreeing(t *testing.T) {
 	}
 }
 
+// A freeze that begins while a pass waits for the key-setup lock holds the
+// step: the made phase adds nothing at the parent, and a step of the
+// reconciliation still runs it. So does a lead lost in that wait: the next
+// pass ends the roll here (CodeRabbit at 604aecc0, parentsync_roll.go:551).
+func TestARollStepIsHeldByWhatChangedWhileItWaited(t *testing.T) {
+	for _, what := range []string{"freeze", "lead"} {
+		t.Run(what, func(t *testing.T) {
+			r := newRollRig(t, "roll.waited."+what+".example.")
+			r.parent.refuse["add"] = dns.RcodeRefused
+			r.start(t)
+			r.due(t)
+			var once sync.Once
+			saved := rollBeforeKeySetup
+			rollBeforeKeySetup = func(ZoneName) {
+				once.Do(func() {
+					if what == "freeze" {
+						freezeServed(t, r.conf, r.mpzd)
+					} else {
+						r.leader(r.them)
+					}
+				})
+			}
+			t.Cleanup(func() { rollBeforeKeySetup = saved })
+			r.pass(t, syncOther)
+			if u := r.parent.updates(); len(u) != 1 {
+				t.Fatalf("the parent got %+v, want the first add alone", u)
+			}
+			if ro := r.roll(t); ro == nil || ro.phase != rollMade {
+				t.Fatalf("the roll after the pass: %+v, want %s", ro, rollMade)
+			}
+			if what == "freeze" {
+				r.pass(t, syncStep)
+				if ro := r.roll(t); ro == nil || ro.phase != rollPublished {
+					t.Errorf("the roll as a step: %+v", ro)
+				}
+			}
+		})
+	}
+}
+
 // `agent zone dsync roll-sig0-key` (roll-key at /zone/parentsync) starts
 // this roll for a multi-provider zone, refuses a phase of tdns's roll, and
 // leaves any other zone to tdns.

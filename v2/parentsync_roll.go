@@ -546,8 +546,19 @@ func (conf *Config) rollPass(ctx context.Context, zone ZoneName, cause syncCause
 		if time.Now().Before(r.nextTry) {
 			return
 		}
+		rollBeforeKeySetup(zone)
 		var next string
 		_ = conf.keySetupLocked(zone, func() error {
+			// a freeze or a lead move while the pass waited for the lock
+			// holds the step too; the next pass takes it up. That narrows
+			// the window, and does not close it: a freeze is not taken
+			// under this lock
+			if lem := conf.InternalMp.LeaderElectionManager; lem == nil || !lem.IsLeader(zone) {
+				return nil
+			}
+			if cause != syncStep && len(conf.zoneFrozen(string(zone))) > 0 {
+				return nil
+			}
 			next, err = conf.rollStep(ctx, kdb, r)
 			return nil
 		})
@@ -580,6 +591,11 @@ func (conf *Config) rollPass(ctx context.Context, zone ZoneName, cause syncCause
 		lgAgent.Info("rolling the zone's SIG(0) key", "zone", zone, "phase", next, "old", r.oldKeyid, "new", r.newKeyid)
 	}
 }
+
+// rollBeforeKeySetup runs in a pass after its checks and before it waits for
+// the key-setup lock: the window a freeze or a lead move can land in. A test
+// puts one there.
+var rollBeforeKeySetup = func(zone ZoneName) {}
 
 // rollStep does the roll's next phase, under the zone's key-setup lock. It
 // returns the phase reached, "" while it waits, or an error for a retry.
