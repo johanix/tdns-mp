@@ -232,6 +232,17 @@ func (conf *Config) noVoterWord(v *restartView, newest *heldSerial, told map[str
 	if v.take != nil || len(v.fetch) > 0 {
 		return
 	}
+	// #360's rule first (design 3.4): a serial held that every other voting
+	// member under it tells active, all heard first hand and fresh, is taken as
+	// ever, whatever the newest serial's lack of a voting member says. The told
+	// stamps, not the fresh ones: votersWord applies the time-out itself.
+	// (211-demo integration, goals' proposal of 12-08 for Johan's ruling: without
+	// this, #381's early return for a newest with no voter left #360's rule
+	// unreached.)
+	conf.votersWord(v, told, now)
+	if v.take != nil {
+		return
+	}
 	take := !conf.InternalMp.Instructions.rolesHeld(v.zone)
 	for _, st := range fresh {
 		if st.Known && (SerialDigest{Serial: st.Active, Digest: st.ActiveDigest}) == newest.SerialDigest {
