@@ -251,7 +251,10 @@ func (conf *Config) recheckParentOffers(ctx context.Context, hdb *HsyncDB, q cha
 }
 
 // recheckParentOffersOnce is one round of recheckParentOffers. It reports
-// false when ctx ended.
+// false when ctx ended. The setups are queued before the syncs: a zone on
+// both lists whose parent now offers UPDATE has its SIG(0) key bootstrapped
+// before its sync goes out with it (the syncher runs a zone's requests in
+// order).
 func (conf *Config) recheckParentOffersOnce(ctx context.Context, hdb *HsyncDB, q chan tdns.DelegationSyncRequest) bool {
 	n := &conf.InternalMp.parentNotices
 	var kdb *tdns.KeyDB
@@ -263,8 +266,8 @@ func (conf *Config) recheckParentOffersOnce(ctx context.Context, hdb *HsyncDB, q
 		command string
 		offered func(zone string, off parentOffer) bool
 	}{
-		{&n.noScheme, "EXPLICIT-SYNC-DELEGATION", func(zone string, off parentOffer) bool { return conf.noteParentOffer(zone, off, true) }},
 		{&n.noUpdate, "DELEGATION-SYNC-SETUP", func(zone string, off parentOffer) bool { return conf.noteUpdateOffer(zone, off, true) }},
+		{&n.noScheme, "EXPLICIT-SYNC-DELEGATION", func(zone string, off parentOffer) bool { return conf.noteParentOffer(zone, off, true) }},
 	} {
 		for _, zone := range n.rechecked(set.m) {
 			mpzd, ok := Zones.Get(zone)

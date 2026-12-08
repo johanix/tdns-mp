@@ -371,7 +371,9 @@ func TestOnlyAnEmptyPlanIsTakenForNoUsableScheme(t *testing.T) {
 // all: the identity loop queues both when its own look at the parent fails.
 // The parent gets the one warning a parent with no usable scheme gets, from
 // whichever looks first, and no second one for the UPDATE scheme: there is
-// no other scheme to go on through.
+// no other scheme to go on through. The zone is on both hourly looks all
+// the same, the bootstrap's unlogged: once the parent offers UPDATE, the
+// look asks for the setup again, ahead of the sync that uses the key.
 func TestASetupForAParentWithNoSchemeAtAllAddsNoWarning(t *testing.T) {
 	logs := zonesLog(t)
 	r := noSchemeSingleRig(t, "noscheme.single.example.", nil)
@@ -390,6 +392,34 @@ func TestASetupForAParentWithNoSchemeAtAllAddsNoWarning(t *testing.T) {
 	}
 	if n := r.parent.updatesSeen(); n != 0 {
 		t.Errorf("the parent got %d UPDATEs (a bootstrap), want none", n)
+	}
+
+	n := &r.conf.InternalMp.parentNotices
+	for _, look := range []struct {
+		name string
+		m    *map[string]*parentNotice
+	}{{"the sync's", &n.noScheme}, {"the bootstrap's", &n.noUpdate}} {
+		if got := n.rechecked(look.m); len(got) != 1 || !sameName(got[0], r.mpzd.ZoneName) {
+			t.Errorf("zones on %s hourly look: %v, want %s", look.name, got, r.mpzd.ZoneName)
+		}
+	}
+	// The parent publishes an UPDATE target: the next look asks for the
+	// setup, then for the sync.
+	target := fmt.Sprintf("%d dsync.%s", r.parent.port, r.mpzd.GetParent())
+	cacheDsync(t, r, perChildDsyncName(r), "ANY UPDATE "+target)
+	q := make(chan tdns.DelegationSyncRequest, 4)
+	if !r.conf.recheckParentOffersOnce(r.ctx, &HsyncDB{KeyDB: r.mpzd.KeyDB}, q) {
+		t.Fatal("the look ended early")
+	}
+	var asked []string
+	for len(q) > 0 {
+		asked = append(asked, (<-q).Command)
+	}
+	if want := []string{"DELEGATION-SYNC-SETUP", "EXPLICIT-SYNC-DELEGATION"}; strings.Join(asked, " ") != strings.Join(want, " ") {
+		t.Errorf("the look once the parent offers UPDATE asked for %v, want %v", asked, want)
+	}
+	if n := logLines(t, logs, "WARN", ""); n != 1 {
+		t.Errorf("%d warnings in all, want 1\n%s", n, logs)
 	}
 }
 
