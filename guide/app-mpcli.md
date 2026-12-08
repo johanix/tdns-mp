@@ -40,15 +40,49 @@ make.
 mpcli reaches each daemon, as root on the daemon's host,
 over the local admin socket the entry's `config-file:`
 names (by default `/var/run/tdns/<config path>.sock`),
-with no API key and no certificate. That is the only way
-in for now: the multi-provider commands are served to the
-socket only, so an entry has no `baseurl:`.
-`config-file:` is also what `config check` reads and what
-`daemon start`, `stop` and `restart` act on; they refuse
-an entry without one.
+with no API key and no certificate. `config-file:` is
+also what `<daemon> config check` reads and what `daemon
+start`, `stop` and `restart` act on. With no entry for a
+role, only `<daemon> config check` goes on: it reads the
+daemon's default config (`/etc/tdns/tdns-mpsigner.yaml`
+and so on), never a tdns daemon's. Every command that
+talks to that daemon is refused, with the `config add`
+that makes the entry, before it asks the daemon
+anything: `daemon start`, `stop` and `restart` and the
+`client` commands too. The `client` commands and
+`config reload` also take `--daemon-config <file>`,
+which names the daemon outright.
 
-`tdns-mpcli configure` generates this automatically; see
-[Quickstart](quickstart.md).
+The file is maintained with tdns's commands, the same as
+tdns-cli's:
+
+```
+tdns-mpcli config add /etc/tdns/tdns-mpsigner.yaml   # adds "signer"
+tdns-mpcli config list [--check]
+tdns-mpcli config check
+tdns-mpcli config update <entry> --cert|--repin|--rename <name>
+```
+
+`config add` reads the daemon config, tells the daemon
+type from its `service.name` (`TDNS-MPSIGNER` and so on)
+or its file name, and adds the entry: the first daemon of
+a type is named after its role (`signer`), a further one
+after its file (`tdns-mpsigner2.yaml` becomes
+`mpsigner2`). It refuses the config of a tdns daemon
+(tdns-auth, tdns-agent, tdns-imr), which tdns-mpcli does
+not drive. For a running daemon with a TCP address it
+also enrols your client certificate (`client init` makes
+one) in the daemon's access file and writes the address
+and the daemon's certificate pins. `<daemon> client
+add|disable|enable|set-role|list` manages that access
+file on the daemon's host. Over TCP (`--tcp`, or a
+non-root user) a daemon answers the multi-provider
+commands only for the routes it gives a role.
+
+`tdns-mpcli configure` generates the whole set of configs;
+see [Quickstart](quickstart.md). It writes
+`tdns-mpcli.yaml` only when that file does not exist yet:
+after that, `config add` and `config update` maintain it.
 
 The file is found via `--config`, else the environment
 variable `TDNS_MPCLI_CONFIG`, else
@@ -86,19 +120,23 @@ tdns-mpcli p2-signer keystore dnssec list -z example.com.
 
 Rules: `role:` is one of `agent`, `combiner`, `signer`,
 `auditor`; the name must not be one of those four, nor
-`version`, `configure`, `show-cmds`, `help` or `completion`, nor an
-earlier entry's name — a collision is reported on stderr
-and that entry is ignored, nothing else changes.
+`version`, `configure`, `config`, `client`, `show-cmds`,
+`help` or `completion`, nor an earlier entry's name — a
+collision is reported on stderr and that entry is ignored,
+nothing else changes. An instance of tdns's `auth` or
+`imr` is ignored too; `config list` says so.
 
 Every command under an instance word targets that
 instance: the target is read off the command tree, never
 from a fixed name, so `p2-agent zone edits list` cannot
 quietly drive the built-in agent. The instance tree is
 built by the same code as the built-in tree, so the two
-cannot offer different commands. Four commands exist on
+cannot offer different commands. Three commands exist on
 the built-in `signer` word only, because they are not
-API clients of an mp daemon: `signer auth`, `signer
-report`, `signer keys`, `signer jwt`.
+API clients of an mp daemon: `signer report`, `signer
+keys`, `signer jwt`. There is no `signer auth`: what the
+mp signer serves of tdns-auth's commands is `signer
+ping`, `daemon` and `zone`.
 
 ## Command Tree
 
@@ -108,6 +146,8 @@ small set of role-agnostic commands.
 ```
 tdns-mpcli
 ├── configure               -- interactive bootstrap (see Quickstart)
+├── config                  -- add, list, check, update the CLI config
+├── client init             -- your client certificate and its pin
 ├── show-cmds               -- list every command below, one per line
 ├── version
 ├── agent     {...}         -- agent-targeted commands
@@ -130,6 +170,10 @@ The four role sub-trees share several common shapes:
 
 - **`{role} ping`** — health/liveness against this
   daemon's API.
+- **`{role} client add / disable / enable / set-role /
+  list`** — the daemon's access file: who may use its
+  API over TCP, by certificate pin. As root on the
+  daemon's host.
 - **`{role} peer ping / apiping / reset`** — exercise
   per-peer transports. `reset` is only meaningful on
   agent/auditor.
@@ -163,9 +207,8 @@ Role-specific commands include:
   tdns-auth's KSK-rollover automation; the mp signer does
   not serve those endpoints, so tdns-mpcli does not offer
   them.)
-- **`signer zone bump`** / **`combiner zone bump`** /
-  **`auth zone bump`** — force a SOA bump and
-  re-NOTIFY at each layer.
+- **`signer zone bump`** / **`combiner zone bump`** —
+  force a SOA bump and re-NOTIFY at each layer.
 - **`auditor zones / eventlog / observations`** —
   auditor-specific introspection.
 

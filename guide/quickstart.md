@@ -93,7 +93,10 @@ and, once you confirm:
 4. Writes YAML configs under `/etc/tdns/`:
    `tdns-mpagent.yaml`, `tdns-mpcombiner.yaml`,
    `tdns-mpsigner.yaml`, `tdns-mpcli.yaml` and, with an
-   auditor, `tdns-mpauditor.yaml`.
+   auditor, `tdns-mpauditor.yaml`. `tdns-mpcli.yaml` is
+   written only when it does not exist yet; after that,
+   `tdns-mpcli config add` and `config update` maintain
+   it.
 5. Writes the example zone file
    `/etc/tdns/zones/mptest.example.zone` if it does not
    exist. Its HSYNC3 records name your agent (and

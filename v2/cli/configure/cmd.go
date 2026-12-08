@@ -38,13 +38,20 @@ Safe to re-run: existing values become the prompt defaults,
 and existing keys, certificates and the example zone file
 are left alone. Live servers (those that answer a ping on
 their local admin socket) must be explicitly confirmed before
-their config is replaced.`,
+their config is replaced.
+
+tdns-mpcli.yaml is written only when it does not exist yet.
+Once it does, "tdns-mpcli config add" and "config update"
+maintain it, and configure leaves it alone.`,
 	RunE: runConfigureCmd,
 }
 
 func runConfigureCmd(cmd *cobra.Command, args []string) error {
 	return Run(Spec{
 		Paths: allConfigPaths(),
+		// config add and config update maintain it once it exists:
+		// replacing it would undo what they wrote.
+		CreateOnly: []string{pathMpcli},
 
 		ReadExisting: func() (any, error) {
 			return readExistingCoordinated()
