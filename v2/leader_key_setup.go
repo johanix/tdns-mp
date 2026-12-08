@@ -209,18 +209,7 @@ func sendZoneKEY(tm *MPTransportBridge, zone ZoneName, keyRR *dns.KEY, distID st
 // KEY could not be queued for, which is logged. A send of the zone's key in
 // a lead is followed by noteKeySent, with the same locations.
 func sendZoneKEYAt(tm *MPTransportBridge, zone ZoneName, keyRR *dns.KEY, distID string, locations []string) (_ string, _ []AgentId, agentsErr, err error) {
-	zu := &ZoneUpdate{
-		Zone: zone,
-		Operations: []core.RROperation{{
-			Operation: "replace",
-			RRtype:    "KEY",
-			Records:   []string{keyRR.String()},
-		}},
-		Publish: &core.PublishInstruction{
-			KEYRRs:    []string{keyRR.String()},
-			Locations: locations,
-		},
-	}
+	zu := zoneKEYUpdate(zone, keyRR, locations)
 	distID, err = tm.EnqueueForCombiner(zone, zu, distID)
 	if err != nil {
 		lgAgent.Error("failed to publish KEY to combiner", "zone", zone, "err", err)
@@ -240,6 +229,23 @@ func sendZoneKEYAt(tm *MPTransportBridge, zone ZoneName, keyRR *dns.KEY, distID 
 		lgAgent.Error("failed to enqueue KEY for remote agents", "zone", zone, "err", agentsErr)
 	}
 	return distID, agents, agentsErr, nil
+}
+
+// zoneKEYUpdate is the leader's KEY as sendZoneKEYAt sends it: its replace,
+// with the publish instruction for locations.
+func zoneKEYUpdate(zone ZoneName, keyRR *dns.KEY, locations []string) *ZoneUpdate {
+	return &ZoneUpdate{
+		Zone: zone,
+		Operations: []core.RROperation{{
+			Operation: "replace",
+			RRtype:    "KEY",
+			Records:   []string{keyRR.String()},
+		}},
+		Publish: &core.PublishInstruction{
+			KEYRRs:    []string{keyRR.String()},
+			Locations: locations,
+		},
+	}
 }
 
 // noteKeySent notes, after sendZoneKEYAt, where the zone's KEY keyid went,

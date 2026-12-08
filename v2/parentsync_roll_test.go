@@ -390,6 +390,85 @@ func TestAWordNotFinalDoesNotEndTheRoll(t *testing.T) {
 	}
 }
 
+// A member that answers the roll's new KEY "not yet" is sent the KEY itself
+// again once in step, under the roll's distribution ID, also while the
+// leader's own copy still serves the old KEY. The complete replace sent
+// again names no KEY then, and the member's SUCCESS to it counted as its
+// word on the new KEY: the old key could be deleted at the parent before
+// the member had the new one (CodeRabbit at 604aecc0, hsync_transport.go:502).
+func TestANotYetOnTheRollsKEYSendsTheKEYAgain(t *testing.T) {
+	r := newRollRig(t, "roll.notyet.example.")
+	toPeer := make(chan *transport.OutgoingMessage, 8)
+	self := r.notifyRig.us
+	if _, known := self.Registry.S.Get(r.them); !known {
+		self.Registry.S.Set(r.them, NewAgent(r.them))
+	}
+	self.Bridge.PeerRegistry.GetOrCreate(string(r.them)).SetMechanismState("DNS", transport.PeerStateOperational, "test")
+	self.Bridge.TransportManager.StartReliableQueue(r.ctx, func(_ context.Context, m *transport.OutgoingMessage) error {
+		if m.RecipientID == string(r.them) {
+			toPeer <- m
+		}
+		return nil
+	})
+	k2 := r.start(t) // the copy still serves the old KEY
+	tm := r.conf.InternalMp.MPTransport
+	st, ok := tm.rollKEYs.state(r.zone)
+	if !ok || !slices.Contains(st.expected, canonicalName(string(r.them))) {
+		t.Fatalf("the new KEY's recipients: %+v", st)
+	}
+	keyOps := func(m *transport.OutgoingMessage) []string {
+		u, _ := m.Payload.(*ZoneUpdate)
+		if u == nil {
+			return nil
+		}
+		for _, op := range u.Operations {
+			if op.RRtype == "KEY" && op.Operation == "replace" {
+				return op.Records
+			}
+		}
+		return nil
+	}
+	first, ok := recvWithin(toPeer, 5*time.Second)
+	if !ok || first.DistributionID != st.distID || !slices.Equal(keyOps(first), []string{asKEY(r.row(t, tdns.Sig0StatePublished, k2).key).String()}) {
+		t.Fatalf("the roll's KEY to the member: %+v", first)
+	}
+	// the member is at newer instructions: its refusal is no final word
+	refusal := confirmIn(st.distID, string(r.them), transport.ConfirmRejected, string(r.zone), nil, nil, nil, nil, false, "")
+	refusal.Message = staleInstructions + ": made under older instructions"
+	tm.ChunkHandler.OnConfirmationReceived(refusal)
+	if heard, _ := tm.rollKEYs.state(r.zone); len(heard.heard) != 0 {
+		t.Fatalf("a word not final was heard: %+v", heard.heard)
+	}
+	keepServed(t, r.conf, r.mpzd) // this agent's activation: now in step
+	zdr, _ := NewZoneDataRepo()
+	zdr.markOwnState(r.zone, true, "") // a complete answer can be made
+	r.mpzd.Lock()
+	if r.mpzd.MP.MPdata == nil {
+		r.mpzd.MP.MPdata = &MPdata{}
+	}
+	r.mpzd.MP.MPdata.WeAreProvider = true
+	r.mpzd.Unlock()
+	if why := r.conf.catchUpIncomplete(zdr, r.zone, r.conf.localAgentID()); why != "" {
+		t.Fatalf("the rig's complete answer: %s", why)
+	}
+	r.conf.resendInStep(zdr, r.zone)
+	again, ok := recvWithin(toPeer, 5*time.Second)
+	if !ok {
+		t.Fatalf("nothing went to the member again\n%s", r.log)
+	}
+	u, _ := again.Payload.(*ZoneUpdate)
+	if again.DistributionID != st.distID || !slices.Equal(keyOps(again), keyOps(first)) || u == nil || u.Publish == nil ||
+		!slices.Equal(u.Publish.KEYRRs, keyOps(first)) {
+		t.Fatalf("sent to the member again: distrib %s (the roll's %s), payload %+v", again.DistributionID, st.distID, again.Payload)
+	}
+	// its word on that is its word on the new KEY
+	r.confirmAll(t)
+	r.pass(t, syncOther)
+	if got := r.active(t); !slices.Equal(got, []uint16{k2}) {
+		t.Errorf("active keys once the member took the KEY: %v, want %d alone", got, k2)
+	}
+}
+
 // A recipient that keeps the new KEY and applies it not by its role
 // (IGNORED) has taken it; a refusal fails the try, and the KEY goes again.
 func TestARefusedKEYIsSentAgainAndAnIgnoredOneIsTaken(t *testing.T) {

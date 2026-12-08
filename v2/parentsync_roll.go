@@ -728,6 +728,39 @@ func (conf *Config) publishRolledKEY(zone ZoneName, newKey *sig0Row) error {
 	return nil
 }
 
+// rollKEYAgain sends the roll's new KEY again to a peer that answered its
+// distribution "not yet" and is in step now (resendInStep), and reports
+// whether n was the roll's. It goes as the roll sent it (publishRolledKEY),
+// the KEY with its publish instruction, under the distribution's own ID, so
+// that the peer's word on it is its word on the new KEY (rollKEYs). The
+// complete replace sent again in its place names the zone's KEY only while
+// the leader's own copy serves it alone, and a SUCCESS to one without it
+// counted as the peer having taken the new KEY: the old key could be
+// deleted at the parent before the peer had the new one. A roll whose new
+// key is no longer the rolling one sends nothing.
+func (conf *Config) rollKEYAgain(zone ZoneName, n *notYet) bool {
+	tm := conf.InternalMp.MPTransport
+	if st, ok := tm.rollKEYs.state(zone); !ok || st.distID != n.distID {
+		return false
+	}
+	tm.notYets.drop(zone, n.peer, n.distID)
+	var key *sig0Row
+	if kdb := conf.zoneKeyDB(zone); kdb != nil {
+		key, _, _ = rollingKey(kdb, zone)
+	}
+	if key == nil || key.key == nil {
+		lgEngine.Info("the roll's new KEY a peer answered \"not yet\" is no longer the rolling key: not sent again", "zone", zone, "peer", n.peer, "distrib", n.distID)
+		return true
+	}
+	if err := tm.EnqueueForSpecificAgent(zone, n.peer, zoneKEYUpdate(zone, key.key, publishLocations(zone)), n.distID); err != nil {
+		tm.notYets.add(n)
+		lgEngine.Warn("sending the roll's new KEY again to a peer now in step failed; the engine's tick tries again", "zone", zone, "peer", n.peer, "distrib", n.distID, "err", err)
+		return true
+	}
+	lgEngine.Info("sent the roll's new KEY again to a peer now in step", "zone", zone, "peer", n.peer, "distrib", n.distID, "keyid", key.keyid)
+	return true
+}
+
 // rollMembers is step 4: once every recipient has confirmed the new KEY
 // (members with no role after the time-out), the new key is made active and
 // the old one retired at the leader, in one transaction. A recipient that
