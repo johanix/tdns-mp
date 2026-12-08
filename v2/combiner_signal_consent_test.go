@@ -708,3 +708,169 @@ func TestAProviderZoneWithoutTheMultiProviderOptionIsNamed(t *testing.T) {
 		t.Errorf("provider zones without the option: %v, want plain.provider.example. and not mp.provider.example.", got)
 	}
 }
+
+// purge is the agent's drop of its own KEY (keyPurge), through the
+// combiner's entry point; the caller reads the answer.
+func (c *consentCombiner) purge(zone string) *CombinerSyncResponse {
+	c.t.Helper()
+	c.dist++
+	zu := keyPurge(ZoneName(zone), consentAgent)
+	return CombinerProcessUpdate(&CombinerSyncRequest{
+		SenderID:       consentAgent,
+		DeliveredBy:    consentAgent,
+		Zone:           zone,
+		DistributionID: fmt.Sprintf("consent-%04d", c.dist),
+		Timestamp:      time.Now(),
+		Operations:     zu.Operations,
+		Publish:        zu.Publish,
+		Removal:        zu.Withdraw != nil,
+	}, nil, map[string]bool{consentAgent: true}, c.hdb, nil)
+}
+
+// A drop of the agent's KEY whose at-ns retraction fails is not told as
+// done (CodeRabbit at 604aecc0). The KEY is published under two signal
+// names, and the provider zone's database takes the first retraction's
+// save and refuses the second's. The drop answers FAILED and the stored
+// instruction keeps the name still owed, without the KEY: the name already
+// retracted is not put back, by the resync that follows the drop or by a
+// re-apply. Deleted, the instruction left the retry no name, and the KEY
+// stayed served. Once the database is back the retry, which finds the KEY
+// out of memory already, saves and publishes the zone without it, and
+// answers ok.
+func TestAPurgeWhoseSignalKeyStaysIsNotTakenAsDone(t *testing.T) {
+	for _, between := range []string{"nothing", "a re-apply"} {
+		t.Run(between, func(t *testing.T) {
+			const zone = "purge.customer.example."
+			c := newConsentCombiner(t)
+			c.start(consentProviderZone, zone)
+			prov := c.load(consentProviderZone, consentProviderText())
+			c.load(zone, consentCustomerText(zone, true))
+			c.sendKey(zone)
+			c.addNS(zone, consentNS2)
+			both := []string{consentNS1, consentNS2}
+			c.wantSignalKey("before the drop", zone, both...)
+			c.wantStored("before the drop", zone, []string{"at-apex", "at-ns"}, both)
+
+			prov.Lock()
+			save := prov.MP.PersistContributions
+			saves := 0
+			prov.MP.PersistContributions = func(z, s string, contribs map[string]map[uint16]core.RRset) error {
+				if saves++; saves > 1 {
+					return errors.New("the database is away")
+				}
+				return save(z, s, contribs)
+			}
+			prov.Unlock()
+			resp := c.purge(zone)
+			prov.Lock()
+			prov.MP.PersistContributions = save
+			prov.Unlock()
+			if resp.Status != "error" {
+				t.Errorf("a drop whose at-ns retraction failed: %s: %s", resp.Status, resp.Message)
+			}
+			if _, held, persisted := c.signalKey(zone, consentNS2); held || !persisted {
+				t.Fatalf("the save did not fail as the test needs: held=%v persisted=%v, want held=false persisted=true", held, persisted)
+			}
+			c.wantNoSignalKey("the drop failed", zone, consentNS1)
+			stored, err := GetPublishInstruction(c.hdb, zone, consentAgent)
+			if err != nil || stored == nil {
+				t.Fatalf("the drop failed: the stored instruction is %v, err=%v; want it kept", stored, err)
+			}
+			if !containsString(stored.Locations, "at-ns") || !containsString(stored.PublishedNS, consentNS2) || len(stored.KEYRRs) != 0 {
+				t.Errorf("the drop failed: stored %+v, want at-ns, %s owed, and no KEY", stored, consentNS2)
+			}
+
+			if between == "a re-apply" {
+				if _, err := CombinerReapplyContributions(consentProviderZone, c.hdb); err != nil {
+					t.Fatalf("CombinerReapplyContributions: %v", err)
+				}
+				c.wantNoSignalKey("a re-apply after the failed drop", zone, consentNS1)
+			}
+
+			if resp := c.purge(zone); resp.Status != "ok" {
+				t.Fatalf("the drop asked again: %s: %s", resp.Status, resp.Message)
+			}
+			c.wantNoSignalKey("the drop asked again", zone, both...)
+			if stored, err := GetPublishInstruction(c.hdb, zone, consentAgent); err != nil || stored != nil {
+				t.Errorf("the drop asked again: the stored instruction is %+v, err=%v; want none", stored, err)
+			}
+		})
+	}
+}
+
+// apexKey says where a customer zone's KEY is at its apex: served, held
+// as the agent's contribution, and in the persisted contributions a
+// restart loads.
+func (c *consentCombiner) apexKey(zone string) (served, held, persisted bool) {
+	c.t.Helper()
+	mpzd, ok := Zones.Get(zone)
+	if !ok {
+		c.t.Fatalf("zone %s is not configured", zone)
+	}
+	served = len(servedNames(c.t, mpzd.ZoneData, zone, dns.TypeKEY)) > 0
+	mpzd.Lock()
+	if mpzd.MP != nil {
+		held = len(mpzd.MP.AgentContributions[consentAgent][zone][dns.TypeKEY].RRs) > 0
+	}
+	mpzd.Unlock()
+	all, err := LoadAllContributions(c.hdb)
+	if err != nil {
+		c.t.Fatalf("LoadAllContributions: %v", err)
+	}
+	persisted = len(all[zone][consentAgent][zone][dns.TypeKEY].RRs) > 0
+	return
+}
+
+// A drop of the agent's KEY whose at-apex removal is not saved is not told
+// as done until a retry has saved it. The first drop takes the KEY out of
+// memory, the save fails, and the drop answers FAILED. The retry finds
+// nothing left to change in memory: it saves the contributions all the
+// same and publishes the zone without the KEY, and only then answers ok.
+// Answered ok without that save, the KEY stayed in the saved
+// contributions, and a start put it back at the apex.
+func TestAPurgeWhoseApexKeyIsNotSavedIsNotTakenAsDone(t *testing.T) {
+	const zone = "apex.customer.example."
+	c := newConsentCombiner(t)
+	c.start(consentProviderZone, zone)
+	c.load(consentProviderZone, consentProviderText())
+	cust := c.load(zone, consentCustomerText(zone, true))
+	c.sendKey(zone)
+	if served, held, persisted := c.apexKey(zone); !served || !held || !persisted {
+		t.Fatalf("before the drop: the at-apex KEY: served=%v held=%v persisted=%v, want it published", served, held, persisted)
+	}
+
+	cust.Lock()
+	save := cust.MP.PersistContributions
+	cust.MP.PersistContributions = func(z, s string, contribs map[string]map[uint16]core.RRset) error {
+		return errors.New("the database is away")
+	}
+	cust.Unlock()
+	resp := c.purge(zone)
+	cust.Lock()
+	cust.MP.PersistContributions = save
+	cust.Unlock()
+	if resp.Status != "error" {
+		t.Errorf("a drop whose at-apex removal was not saved: %s: %s", resp.Status, resp.Message)
+	}
+	if _, held, persisted := c.apexKey(zone); held || !persisted {
+		t.Fatalf("the save did not fail as the test needs: held=%v persisted=%v, want held=false persisted=true", held, persisted)
+	}
+
+	if resp := c.purge(zone); resp.Status != "ok" {
+		t.Fatalf("the drop asked again: %s: %s", resp.Status, resp.Message)
+	}
+	if served, held, persisted := c.apexKey(zone); served || held || persisted {
+		t.Errorf("the drop asked again: the at-apex KEY: served=%v held=%v persisted=%v, want it nowhere", served, held, persisted)
+	}
+	if stored, err := GetPublishInstruction(c.hdb, zone, consentAgent); err != nil || stored != nil {
+		t.Errorf("the drop asked again: the stored instruction is %+v, err=%v; want none", stored, err)
+	}
+
+	// A start loads the saved contributions: the KEY does not come back.
+	c.start(consentProviderZone, zone)
+	c.load(consentProviderZone, consentProviderText())
+	c.load(zone, consentCustomerText(zone, true))
+	if served, held, persisted := c.apexKey(zone); served || held || persisted {
+		t.Errorf("a start after the drop: the at-apex KEY: served=%v held=%v persisted=%v, want it nowhere", served, held, persisted)
+	}
+}

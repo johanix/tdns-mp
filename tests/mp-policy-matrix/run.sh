@@ -119,7 +119,7 @@ stop() {
 	# with its DNS listeners only) would cost the CLI's timeout each: ask
 	# only the ones that answer, kill the rest
 	all_daemons | tail -n +2 | while read -r label bin cfg dnsport apiport; do
-		listening "$apiport" && { mp "$label" stop >/dev/null 2>&1 || true; }
+		listening "$apiport" && { mp "$label" daemon stop >/dev/null 2>&1 || true; }
 	done
 	sleep 2
 	pids=$(rig_pids)

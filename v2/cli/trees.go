@@ -57,8 +57,7 @@ func NewAgentTree(use, role string) *cobra.Command {
 
 	c.AddCommand(
 		tdnscli.NewPingCmd(role),
-		tdnscli.NewStopCmd(role),
-		newDaemonCmd(role),
+		tdnscli.NewDaemonCmd(role),
 		tdnscli.NewDebugCmd(role, debugAgentLeaves(kind)...),
 		tdnscli.NewConfigCmdFor(role, kind),
 		NewKeysCmd(kind),
@@ -78,6 +77,7 @@ func NewAgentTree(use, role string) *cobra.Command {
 		tdnscli.NewKeystoreCmd(role),
 		tdnscli.NewTruststoreCmd(role),
 	)
+	c.AddCommand(tdnscli.NewClientCmd(role))
 	return c
 }
 
@@ -90,8 +90,7 @@ func NewCombinerTree(use, role string) *cobra.Command {
 
 	c.AddCommand(
 		tdnscli.NewPingCmd(role),
-		tdnscli.NewStopCmd(role),
-		newDaemonCmd(role),
+		tdnscli.NewDaemonCmd(role),
 		tdnscli.NewDebugCmd(role),
 		combinerConfigCmd(role, kind),
 		NewKeysCmd(kind),
@@ -106,6 +105,7 @@ func NewCombinerTree(use, role string) *cobra.Command {
 		newRouterCmd(kind),
 		NewGossipCmd(kind),
 	)
+	c.AddCommand(tdnscli.NewClientCmd(role))
 	return c
 }
 
@@ -129,11 +129,14 @@ func combinerConfigCmd(role, kind string) *cobra.Command {
 
 // NewSignerTree builds a tdns-mpsigner command tree targeting one instance.
 //
-// The canonical signer tree additionally carries tdns's static AuthCmd and
-// ReportCmd and this package's RootKeysCmd and JwtCmd (see
-// cmd/mpcli/shared_cmds.go). They are package-level vars, so they can hang
-// off one tree only, and they are offline tools or (auth) target a
-// tdns-auth this CLI has no client for; an instance tree does without them.
+// The canonical signer tree additionally carries tdns's static ReportCmd and
+// this package's RootKeysCmd and JwtCmd (see cmd/mpcli/shared_cmds.go). They
+// are package-level vars, so they can hang off one tree only, and none of
+// them is an API client of a daemon; an instance tree does without them.
+//
+// No signer tree has an auth subtree. tdns's AuthCmd aims at a tdns-auth,
+// which tdns-mpcli does not drive, and what the mp signer serves of it
+// (ping, daemon, zone) is in the tree already.
 func NewSignerTree(use, role string) *cobra.Command {
 	const kind = "signer"
 	c := treeRoot(use, role, kind, "tdns-mpsigner")
@@ -141,8 +144,7 @@ func NewSignerTree(use, role string) *cobra.Command {
 
 	c.AddCommand(
 		tdnscli.NewPingCmd(role),
-		tdnscli.NewStopCmd(role),
-		newDaemonCmd(role),
+		tdnscli.NewDaemonCmd(role),
 		tdnscli.NewDebugCmd(role),
 		tdnscli.NewConfigCmdFor(role, kind),
 		tdnscli.NewZoneCmd(role, newSignerZoneMPListCmd(kind)),
@@ -155,6 +157,7 @@ func NewSignerTree(use, role string) *cobra.Command {
 		tdnscli.NewTruststoreCmd(role),
 		newSignerKeyCmd(),
 	)
+	c.AddCommand(tdnscli.NewClientCmd(role))
 	return c
 }
 
@@ -194,8 +197,7 @@ func NewAuditorTree(use, role string) *cobra.Command {
 
 	c.AddCommand(
 		tdnscli.NewPingCmd(role),
-		tdnscli.NewStopCmd(role),
-		newDaemonCmd(role),
+		tdnscli.NewDaemonCmd(role),
 		tdnscli.NewDebugCmd(role),
 		tdnscli.NewConfigCmdFor(role, kind),
 		NewGossipCmd(kind),
@@ -212,15 +214,7 @@ func NewAuditorTree(use, role string) *cobra.Command {
 		tdnscli.NewKeystoreCmd(role),
 		tdnscli.NewTruststoreCmd(role),
 	)
-	return c
-}
-
-// newDaemonCmd is tdns's daemon subtree, its start, stop and restart guarded
-// (GuardDaemonLifecycle): they act only on the daemon of an entry with
-// config-file:.
-func newDaemonCmd(role string) *cobra.Command {
-	c := tdnscli.NewDaemonCmd(role)
-	GuardDaemonLifecycle(c)
+	c.AddCommand(tdnscli.NewClientCmd(role))
 	return c
 }
 
