@@ -377,6 +377,9 @@ func TestAFailedIdentityCDSPublishIsTriedAgain(t *testing.T) {
 		return parentOffer{parent: "example.", found: "will try NOTIFY", usable: true, schemes: "NOTIFY"}, nil
 	}
 	savedPace := identitySync
+	// Put back last, also when the setup below ends the test before the
+	// sync starts; the sync's own cleanup, registered later, joins it first.
+	t.Cleanup(func() { identitySync = savedPace })
 	identitySync = identitySyncPace{fast: savedPace.fast, interval: time.Millisecond, max: 8 * time.Millisecond, remind: time.Hour}
 	logs := captureAgentLog(t)
 
@@ -396,11 +399,10 @@ func TestAFailedIdentityCDSPublishIsTriedAgain(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Error("the identity sync did not stop")
 		}
-		identitySync = savedPace
 	})
 	// startIdentityParentSync without its go statement: the sync runs in
-	// this goroutine, so the cleanup joins it before it puts back the pace
-	// the sync reads and releases the key store.
+	// this goroutine, so the cleanup above joins it before the pace the
+	// sync reads is put back and the key store released.
 	go func() {
 		defer close(done)
 		conf.syncIdentityDelegation(syncCtx, zd, conf.publishIdentityCdsAtStart(syncCtx, zd))

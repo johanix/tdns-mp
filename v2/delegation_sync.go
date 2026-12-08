@@ -507,7 +507,7 @@ func (hdb *HsyncDB) syncDelegation(ctx context.Context, conf *Config, notifyq ch
 	// the parent is still sent nothing.
 	if err := conf.noUsableScheme(runCtx, hdb, ds); err != nil {
 		if csyncErr != nil && runCtx.Err() == nil && !ownerSyncsDelegation(ds.ZoneData) {
-			conf.delegationSyncFailed(ctx, ds.ZoneName, csyncErr)
+			conf.delegationSyncRunFailed(ctx, runCtx, ds.ZoneName, csyncErr)
 		}
 		return "", 0, tdns.UpdateResult{}, false, err
 	}
@@ -536,7 +536,7 @@ func (hdb *HsyncDB) syncDelegation(ctx context.Context, conf *Config, notifyq ch
 		err = conf.planOffersNothing(ds, err)
 		var none errNoUsableScheme
 		if errors.As(err, &none) && csyncErr != nil && runCtx.Err() == nil && !ownerSyncsDelegation(ds.ZoneData) {
-			conf.delegationSyncFailed(ctx, ds.ZoneName, csyncErr)
+			conf.delegationSyncRunFailed(ctx, runCtx, ds.ZoneName, csyncErr)
 		}
 		return msg, rcode, ur, false, err
 	}
@@ -561,7 +561,7 @@ func (hdb *HsyncDB) syncDelegation(ctx context.Context, conf *Config, notifyq ch
 		// The NOTIFY is not sent on. Asked again here, and the caller is
 		// told so (syncAskedAgain): a second ask after the failure that
 		// gives the zone up would start a new chain.
-		conf.delegationSyncFailed(ctx, ds.ZoneName, failed)
+		conf.delegationSyncRunFailed(ctx, runCtx, ds.ZoneName, failed)
 		return msg, rcode, ur, false, syncAskedAgain{failed}
 	}
 	if held {

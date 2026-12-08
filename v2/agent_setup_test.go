@@ -516,6 +516,28 @@ func TestSyncIdentityDelegationDoesNotTellNothingSentAsSent(t *testing.T) {
 	}
 }
 
+// An answer in sync that did not read all it asked for (a DS query to the
+// parent that failed: "DS" in Unread) is not the parent in sync: the sync
+// asks again, as after a failure, and does not tell it as sent. The answer
+// that read it all ends the sync.
+func TestSyncIdentityDelegationAsksAgainAfterAnIncompleteInSync(t *testing.T) {
+	pace := identitySyncPace{fast: identitySync.fast, interval: time.Millisecond, max: 8 * time.Millisecond, remind: time.Hour}
+	r := newIdentitySyncRig(t, "agent.incomplete.example.", pace)
+	r.next(t).Response <- tdns.DelegationSyncStatus{InSync: true, Unread: []string{"DS"}}
+	r.next(t).Response <- tdns.DelegationSyncStatus{InSync: true}
+	r.ended(t, "after the parent was in sync")
+	lines := r.logged(t)
+	if len(lines) != 2 {
+		t.Fatalf("%d attempts in the log, want 2:\n%s", len(lines), r.log.String())
+	}
+	if l := lines[0]; l.Level != "WARN" || l.Attempt != 1 || !l.says("delegation sync not accepted yet") || !strings.Contains(l.line, "not all read") {
+		t.Errorf("the incomplete answer is logged as %s, want \"not accepted yet\" at warn level, naming the unread", l.line)
+	}
+	if l := lines[1]; l.Level != "INFO" || l.Attempt != 2 || !l.says("delegation in sync with the parent") {
+		t.Errorf("the second attempt is logged as %s, want the parent in sync at info level", l.line)
+	}
+}
+
 // A CDS the start could not publish, and that is still not published when
 // the parent says it is in sync, is not left behind: nothing more is asked
 // of the parent, and the publish is tried again alone until the zone serves
