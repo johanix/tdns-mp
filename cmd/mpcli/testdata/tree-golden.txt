@@ -3591,6 +3591,7 @@ inherited: |
   -d, --debug           debug output
   -H, --headers         show headers
   -Z, --pzone string    parent zone name
+      --tcp             reach daemons over TCP even where their local admin socket can be used
   -v, --verbose         verbose output
 
 === tdns-mpcli auditor daemon
