@@ -629,15 +629,16 @@ func (conf *Config) rolloverInZone(zone string) bool {
 // leave the rollover and the thaw waiting for each other (design 3.1, 6;
 // plan S14). Nor as a step of the reconciliation (design 6): a step's own sync
 // waits for the key too (holdForZoneKey comes before the freeze), so a leader
-// that holds a key not published during a joiner's DS step would wait for the
-// step, and the step for it.
+// elected during a removal, or one that holds a key not published during a
+// joiner's DS step, would wait for the step, and the step for it.
 func (conf *Config) offerHeld(ctx context.Context, zone ZoneName) (held bool, why string) {
 	if len(conf.zoneFrozen(string(zone))) > 0 {
 		if conf.rolloverInZone(string(zone)) && conf.keyPending(ctx, zone) {
 			lgAgent.Info("the zone's SIG(0) key is offered during the transition: a rollover under way waits for the parent to trust it", "zone", zone)
 			return false, ""
 		}
-		if conf.joinersDSAsked(string(zone)) {
+		// a removal's NS or DS step (S17b), or a joiner's DS step (S18b)
+		if conf.InternalMp.reconciles.asksSync(canonicalName(string(zone))) || conf.joinersDSAsked(string(zone)) {
 			lgAgent.Info("the zone's SIG(0) key is published and offered during the transition: a step's own sync waits for it", "zone", zone)
 			return false, ""
 		}

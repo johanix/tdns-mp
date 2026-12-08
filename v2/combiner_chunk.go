@@ -352,10 +352,11 @@ func (mpzd *MPZoneData) checkMPauthorization() error {
 // that stops voting stays (decision 37). One exception: while its provider
 // is out of signers= and the step's sets keep it signing (plan S13), the
 // combiner takes its own agent's operations (local, one of its configured
-// agents), so that what it serves does not go stale. Nil when the origin
-// may contribute.
-func originVoteRefusal(zone, origin string, local bool, ops []core.RROperation, records map[string][]string) *CombinerSyncResponse {
-	if votesInZone(ZoneName(zone), AgentId(origin)) {
+// agents), so that what it serves does not go stale. A removal this combiner
+// takes in any origin's name (combinerTakesRemoval, S16) is no refusal, and
+// logs none. Nil when the origin may contribute.
+func originVoteRefusal(zone, origin string, local, removal bool, ops []core.RROperation, records map[string][]string) *CombinerSyncResponse {
+	if removal || votesInZone(ZoneName(zone), AgentId(origin)) {
 		return nil
 	}
 	if mpzd, ok := Zones.Get(zone); local && ok && mpzd.leavingSigner() {
@@ -450,12 +451,11 @@ func CombinerProcessUpdate(req *CombinerSyncRequest, protectedNamespaces []strin
 		}
 	}
 
-	// a removal is judged first: originVoteRefusal warns of what it refuses
-	if !req.Removal {
-		if refusal := originVoteRefusal(zonename, req.SenderID, localAgents[req.SenderID], req.Operations, req.Records); refusal != nil {
-			refusal.DistributionID, refusal.Timestamp = resp.DistributionID, resp.Timestamp
-			return refusal
-		}
+	// a removal is judged first, inside: originVoteRefusal warns of what
+	// it refuses, and a removal it takes is no refusal
+	if refusal := originVoteRefusal(zonename, req.SenderID, localAgents[req.SenderID], req.Removal, req.Operations, req.Records); refusal != nil {
+		refusal.DistributionID, refusal.Timestamp = resp.DistributionID, resp.Timestamp
+		return refusal
 	}
 
 	policy := mpzd.getEditPolicy()
@@ -622,7 +622,7 @@ func (mpzd *MPZoneData) combinerApplyPublishInstruction(req *CombinerSyncRequest
 
 	// An instruction older than the sender's last KEY is not applied, as the
 	// replace that came with it was not: it would put an older KEY back, or
-	// take the newer one away, and be kept in the newer one's place
+	// take the newer one away, and be kept in the newer one's place.
 	// An instruction whose place in that order cannot be saved is not
 	// applied either, as such a REPLACE is not (S16). With a KEY replace
 	// the instruction takes the replace's decision; alone it is judged

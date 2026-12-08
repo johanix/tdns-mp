@@ -271,6 +271,25 @@ func TestADistributionWaitsForTheAuditor(t *testing.T) {
 	}
 }
 
+// An auditor is waited for up to no-role-timeout too (design 4, amended
+// 2026-11-02): for the zone's CSYNC and for the new KEY of a roll
+// (nonVotingOnly).
+func TestAnAuditorIsWaitedForWithTheTimeOut(t *testing.T) {
+	withStore(t, nil)
+	mpzd := instrTestZone(t, "auditor.timeout.s15.example.", s15Records(7)...)
+	zone := ZoneName(mpzd.ZoneName)
+	if !nonVotingMember(zone, acGamma) || !nonVotingMember(zone, s15Delta) || nonVotingMember(zone, acBeta) {
+		t.Fatal("those with a time-out: want gamma, the auditor, and delta, with no role")
+	}
+	now, timeout := time.Now(), 10*time.Minute
+	if only, wait := nonVotingOnly(zone, []string{acGamma}, now.Add(-4*time.Minute), now, timeout); !only || wait != 6*time.Minute {
+		t.Errorf("the auditor alone awaited: only %v, wait %s; want true and 6m0s", only, wait)
+	}
+	if only, _ := nonVotingOnly(zone, []string{acGamma, acBeta}, now, now, timeout); only {
+		t.Error("a voting member awaited beside the auditor: the wait has a time-out")
+	}
+}
+
 // A member with no role is waited for up to no-role-timeout, S12's time-out:
 // with no voting member left to confirm, the wait for the CSYNC ends when
 // it has run.
