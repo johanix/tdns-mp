@@ -506,11 +506,13 @@ func (e syncAskedAgain) Unwrap() error { return e.err }
 
 // leaderSyncFailed asks again for a leader's sync that failed in the
 // syncher's arm: a multi-provider zone that this agent still takes part in
-// and still leads, unless syncDelegation has asked again already.
+// and still leads, unless syncDelegation has asked again already, or held
+// the sync owed for the zone's key (syncOwedForKey).
 func (conf *Config) leaderSyncFailed(ctx context.Context, ds tdns.DelegationSyncRequest, err error) {
 	var asked syncAskedAgain
 	var cancelled parentWorkCancelled
-	if errors.As(err, &asked) || errors.As(err, &cancelled) {
+	var owed syncOwedForKey
+	if errors.As(err, &asked) || errors.As(err, &cancelled) || errors.As(err, &owed) {
 		return
 	}
 	if mpLeaderSync(conf, ds) && conf.stillParticipates(ds.ZoneName) && conf.stillLeads(ds.ZoneName) {

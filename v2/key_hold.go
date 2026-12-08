@@ -371,7 +371,11 @@ func (conf *Config) severalKEYsHold(ctx context.Context, kdb *tdns.KeyDB, zone Z
 		return several
 	}
 	keyid := zk.active[0].keyid
-	if !conf.trustHeardInLead(zone, keyid) && (!conf.trustAskDue(zone) || !conf.askParentTrust(ctx, kdb, zone, keyid)) {
+	heard := conf.trustHeardInLead(zone, keyid)
+	if !heard && conf.trustAskDue(zone) {
+		heard, _ = conf.askParentTrust(ctx, kdb, zone, keyid) // an inquiry that fails hears nothing
+	}
+	if !heard {
 		return fmt.Sprintf("%s, and the parent's word that it trusts key %d is not heard in this lead", several, keyid)
 	}
 	if conf.InternalMp.keyLogs.due("several signs " + string(zone)) {
@@ -429,8 +433,9 @@ func (conf *Config) trustHeardInLead(zone ZoneName, keyid uint16) bool {
 
 // askParentTrust asks the parent's KeyState for keyid now (no bootstrap),
 // records the answer as tdns's poll does (parent_state), and reports whether
-// the parent trusts the key.
-func (conf *Config) askParentTrust(ctx context.Context, kdb *tdns.KeyDB, zone ZoneName, keyid uint16) bool {
+// the parent trusts the key; err when it could not be asked, which records
+// nothing.
+func (conf *Config) askParentTrust(ctx context.Context, kdb *tdns.KeyDB, zone ZoneName, keyid uint16) (bool, error) {
 	var lead uint64
 	if lem := conf.InternalMp.LeaderElectionManager; lem != nil {
 		lead = lem.LeadStart(zone)
@@ -438,26 +443,29 @@ func (conf *Config) askParentTrust(ctx context.Context, kdb *tdns.KeyDB, zone Zo
 	state, err := conf.rollParentOf().keyState(ctx, zone, keyid)
 	if err != nil {
 		lgAgent.Warn("the parent's KeyState for the zone's SIG(0) key could not be asked", "zone", zone, "keyid", keyid, "err", err)
-		return false
+		return false, err
 	}
 	tdns.UpdateParentState(kdb, string(zone), keyid, state)
 	if state != edns0.KeyStateTrusted {
-		// the word of this lead that it trusts the key is ended by this one
-		conf.forgetTrustHeard(zone, keyid)
-		return false
+		// the word of this lead that it trusts the key is ended by this one;
+		// a later lead's, heard while this inquiry waited, is not
+		conf.forgetTrustHeard(zone, keyid, lead)
+		return false, nil
 	}
 	conf.noteTrustHeard(zone, keyid, lead)
-	return true
+	return true, nil
 }
 
-// forgetTrustHeard forgets the parent's word that it trusts keyid: the parent
-// has since said otherwise.
-func (conf *Config) forgetTrustHeard(zone ZoneName, keyid uint16) {
+// forgetTrustHeard forgets the parent's word that it trusts keyid, heard in
+// the lead lead: the parent has since said otherwise to an inquiry of that
+// lead. A word of another lead stays: it counts in its own lead alone
+// (trustHeardInLead), and the inquiry did not answer for it.
+func (conf *Config) forgetTrustHeard(zone ZoneName, keyid uint16, lead uint64) {
 	b := &conf.InternalMp.keyPolls
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
-	if w, ok := b.trustHeard[canonZone(zone)]; ok && w.keyid == keyid {
+	if w, ok := b.trustHeard[canonZone(zone)]; ok && w.keyid == keyid && w.lead == lead {
 		delete(b.trustHeard, canonZone(zone))
 	}
 }
@@ -469,6 +477,13 @@ func (conf *Config) forgetTrustHeard(zone ZoneName, keyid uint16) {
 // the apex, which may still show a key the parent has deleted (the project
 // owner's ruling, 2026-11-05). What is left is the time between the inquiry
 // and the send.
+//
+// A sync refused here is held for the key, as keyHold holds one: owed, and
+// asked for when the hold ends (retestKeyHolds), not a failed sync, whose
+// bounded retries give the zone up with nothing owed (syncOwedForKey). An
+// inquiry that fails leaves the word heard in this lead, so the tick's
+// retest asks for the sync again, and this inquiry is made again; a
+// refusal ends the word, and the hold asks the parent itself.
 func (conf *Config) trustBeforeSigning(ctx context.Context, ds tdns.DelegationSyncRequest) error {
 	if !mpLeaderSync(conf, ds) {
 		return nil
@@ -482,11 +497,26 @@ func (conf *Config) trustBeforeSigning(ctx context.Context, ds tdns.DelegationSy
 	if err != nil || !zk.several() || len(zk.active) != 1 {
 		return nil
 	}
-	if keyid := zk.active[0].keyid; !conf.askParentTrust(ctx, kdb, zone, keyid) {
-		return fmt.Errorf("the zone publishes several KEYs and the parent does not trust key %d now: nothing is sent, so no bootstrap of it starts", keyid)
+	keyid := zk.active[0].keyid
+	trusted, err := conf.askParentTrust(ctx, kdb, zone, keyid)
+	switch {
+	case err != nil:
+		conf.oweSyncForKey(zone)
+		return syncOwedForKey{fmt.Errorf("the zone publishes several KEYs and the parent's KeyState for key %d could not be asked: nothing is sent, and the sync is owed (%w)", keyid, err)}
+	case !trusted:
+		conf.oweSyncForKey(zone)
+		return syncOwedForKey{fmt.Errorf("the zone publishes several KEYs and the parent does not trust key %d now: nothing is sent, so no bootstrap of it starts, and the sync is owed", keyid)}
 	}
 	return nil
 }
+
+// syncOwedForKey is an error of syncDelegation's for a sync held for the
+// zone's key and marked owed (trustBeforeSigning): the caller does not count
+// it as a failed sync, and asks nothing again.
+type syncOwedForKey struct{ err error }
+
+func (e syncOwedForKey) Error() string { return e.err.Error() }
+func (e syncOwedForKey) Unwrap() error { return e.err }
 
 // parentTrustsActive: keyid is an active key of the zone's whose recorded
 // parent_state is Trusted. It reads the keystore only.
@@ -683,15 +713,7 @@ func (conf *Config) holdForZoneKey(ctx context.Context, ds tdns.DelegationSyncRe
 	if why == "" {
 		return false, ""
 	}
-	if t := conf.InternalMp.CatchUp; t != nil {
-		t.oweForKey(zone)
-	} else {
-		b := &conf.InternalMp.keyPolls
-		b.mu.Lock()
-		b.init()
-		b.owed[canonZone(zone)] = true
-		b.mu.Unlock()
-	}
+	conf.oweSyncForKey(zone)
 	b := &conf.InternalMp.keyPolls
 	b.mu.Lock()
 	b.init()
@@ -706,6 +728,21 @@ func (conf *Config) holdForZoneKey(ctx context.Context, ds tdns.DelegationSyncRe
 		lgAgent.Info("the sync with the parent waits for the zone's SIG(0) key", "zone", zone, "reason", why)
 	}
 	return true, why
+}
+
+// oweSyncForKey marks the zone's sync owed, held for the zone's SIG(0) key:
+// on the catch-up tracker, or here when there is none. releaseKeyHold asks
+// for it when the hold ends.
+func (conf *Config) oweSyncForKey(zone ZoneName) {
+	if t := conf.InternalMp.CatchUp; t != nil {
+		t.oweForKey(zone)
+		return
+	}
+	b := &conf.InternalMp.keyPolls
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.init()
+	b.owed[canonZone(zone)] = true
 }
 
 // signingKeyCached: the key tdns signs the zone's UPDATE with, read through
