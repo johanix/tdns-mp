@@ -267,8 +267,11 @@ of `planOffersNothing`.
   two warnings took such a zone off the bootstrap's hourly look, so a
   parent that later offered UPDATE got the sync but never the setup. The
   setup arm now also puts the zone on that look, unlogged, and the look
-  queues the setups before the syncs, so the sync finds the key
-  bootstrapped. `TestASetupForAParentWithNoSchemeAtAllAddsNoWarning`
-  checks both.
+  queues the setups before the syncs, so the sync the hourly look queues
+  itself finds the key bootstrapped. The agent identity zone's own loop
+  runs on its own timer and can send before the look queues the setup;
+  the setup from the next look, or tdns's re-bootstrap on BADKEY, then
+  recovers it, with one extra "not accepted yet" WARN.
+  `TestASetupForAParentWithNoSchemeAtAllAddsNoWarning` checks both.
 
 The three decisions above are still open.

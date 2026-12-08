@@ -983,11 +983,11 @@ func (conf *Config) syncIdentityDelegation(ctx context.Context, zd *tdns.ZoneDat
 // is in sync while its CDS is still owed. Nothing else publishes that CDS
 // where no DS engine runs (startIdentityParentSync), so it is tried again,
 // alone, in the sync's own goroutine: first after wait, then at an interval
-// that doubles up to max, until the zone serves it or ctx ends. Nothing more
-// is asked of the parent: it holds the DS already.
-func (conf *Config) publishOwedIdentityCds(ctx context.Context, zd *tdns.ZoneData, wait, max time.Duration) {
-	if wait <= 0 || wait > max {
-		wait = max
+// that doubles up to maxWait, until the zone serves it or ctx ends. Nothing
+// more is asked of the parent: it holds the DS already.
+func (conf *Config) publishOwedIdentityCds(ctx context.Context, zd *tdns.ZoneData, wait, maxWait time.Duration) {
+	if wait <= 0 || wait > maxWait {
+		wait = maxWait
 	}
 	lgAgent.Info("identity zone: the CDS is still not published; it is tried again until it is", "zone", zd.ZoneName, "next", wait)
 	for {
@@ -1001,8 +1001,8 @@ func (conf *Config) publishOwedIdentityCds(ctx context.Context, zd *tdns.ZoneDat
 			lgAgent.Info("identity zone: CDS published", "zone", zd.ZoneName)
 			return
 		}
-		if wait *= 2; wait > max {
-			wait = max
+		if wait *= 2; wait > maxWait {
+			wait = maxWait
 		}
 		lgAgent.Debug("identity zone: the CDS is still not published; tried again later", "zone", zd.ZoneName, "next", wait, "err", err)
 	}

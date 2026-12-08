@@ -253,8 +253,12 @@ func (conf *Config) recheckParentOffers(ctx context.Context, hdb *HsyncDB, q cha
 // recheckParentOffersOnce is one round of recheckParentOffers. It reports
 // false when ctx ended. The setups are queued before the syncs: a zone on
 // both lists whose parent now offers UPDATE has its SIG(0) key bootstrapped
-// before its sync goes out with it (the syncher runs a zone's requests in
-// order).
+// before the sync this round queues goes out with it (the syncher runs a
+// zone's requests in order). That holds for this round's own sync only. The
+// agent identity zone's own loop (syncIdentityDelegation) runs on its own
+// timer and can send before this round queues the setup; the setup the next
+// round queues, or tdns's re-bootstrap on BADKEY, then recovers it, with one
+// extra "not accepted yet" WARN.
 func (conf *Config) recheckParentOffersOnce(ctx context.Context, hdb *HsyncDB, q chan tdns.DelegationSyncRequest) bool {
 	n := &conf.InternalMp.parentNotices
 	var kdb *tdns.KeyDB
