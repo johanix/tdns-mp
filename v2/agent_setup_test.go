@@ -969,3 +969,52 @@ func TestAConfigListedIdentityZoneWithTheOptionIsSynced(t *testing.T) {
 		})
 	}
 }
+
+// Both roles start the refresh engine before SetupAgent, so a config-listed
+// identity zone may be loading while SetupAgent adds its first-load
+// callbacks. tdns drains OnFirstLoad under the zone's lock; the callbacks
+// are added under it too, so a drain between two of them loses none. A
+// stand-in for the drain runs throughout; between what it took and what is
+// left, every callback is there. The unlocked adds show as a race only
+// under -race (make test-race).
+func TestTheConfigIdentityZonesCallbacksAreAddedUnderTheLock(t *testing.T) {
+	const zone = "auditor.locked.example."
+	conf, zd := configListedIdentityZone(t, zone)
+	conf.Config.ParentSync.Schemes = []string{"notify"}
+	zd.Options[tdns.OptParentSync] = true // the auditor's: the gate's callback and the sync's
+	const added = 2
+	zdp, ok := Zones.Get(zone)
+	if !ok {
+		t.Fatal("the config-listed identity zone is not registered")
+	}
+
+	var drained []func(*tdns.ZoneData)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			// as tdns's drainAndRunOnFirstLoad takes them
+			zdp.Lock()
+			drained = append(drained, zdp.OnFirstLoad...)
+			zdp.OnFirstLoad = nil
+			zdp.Unlock()
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+	err := conf.SetupAgent(context.Background(), []string{zone})
+	close(stop)
+	<-done
+	if err != nil {
+		t.Fatalf("SetupAgent: %v", err)
+	}
+	zdp.Lock()
+	left := len(zdp.OnFirstLoad)
+	zdp.Unlock()
+	if got := len(drained) + left; got != added {
+		t.Errorf("%d first-load callbacks taken and %d left, want %d in all", len(drained), left, added)
+	}
+}

@@ -504,6 +504,12 @@ func (conf *Config) SetupAgent(ctx context.Context, all_zones []string) error {
 		// configIdentityZoneSyncedHere); without it, an operator who
 		// configured parentsync: is told so here, once, at the start.
 		conf.warnConfigIdentityZoneNotSynced(zdp.ZoneData)
+		syncedHere := conf.configIdentityZoneSyncedHere(zdp.ZoneData)
+		// Under the zone's lock, as tdns drains OnFirstLoad: the refresh
+		// engine runs already (both roles start it before SetupAgent), and
+		// a drain between two unlocked appends could take the slice and
+		// clear the callbacks appended after.
+		zdp.Lock()
 		if wantApi {
 			zdp.OnFirstLoad = append(zdp.OnFirstLoad, func(zd *tdns.ZoneData) {
 				if err := conf.publishApiTransport(zd); err != nil {
@@ -522,13 +528,14 @@ func (conf *Config) SetupAgent(ctx context.Context, all_zones []string) error {
 			lgAgent.Info("identity zone loaded and its transport records queued; the first hello may leave", "zone", zd.ZoneName)
 			conf.InternalMp.IdentityReady.Publish()
 		})
-		if conf.configIdentityZoneSyncedHere(zdp.ZoneData) {
+		if syncedHere {
 			// Off the refresh engine's loop, which drains OnFirstLoad: the
 			// auditor's CDS publish waits for the zone to serve it.
 			zdp.OnFirstLoad = append(zdp.OnFirstLoad, func(zd *tdns.ZoneData) {
 				go conf.startIdentityParentSync(ctx, zd)
 			})
 		}
+		zdp.Unlock()
 	}
 
 	lgAgent.Debug("SetupAgent exit")
