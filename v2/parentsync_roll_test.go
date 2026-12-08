@@ -40,6 +40,8 @@ type rollTestParent struct {
 	// gate, when set, is called before an inquiry is answered, outside the
 	// lock
 	gate func(keyid uint16)
+	// stateErr: an inquiry fails with it
+	stateErr error
 }
 
 type rollTestUpdate struct {
@@ -92,6 +94,9 @@ func (p *rollTestParent) keyState(_ context.Context, _ ZoneName, keyid uint16) (
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.stateErr != nil {
+		return 0, p.stateErr
+	}
 	if p.trusted[keyid] && (!p.holdTrust || p.initial[keyid]) {
 		return edns0.KeyStateTrusted, nil
 	}
@@ -1749,7 +1754,10 @@ func TestALateRefusalDoesNotEndALaterLeadsWord(t *testing.T) {
 	}
 	r.parent.mu.Unlock()
 	answer := make(chan bool, 1)
-	go func() { answer <- r.conf.askParentTrust(r.ctx, r.mpzd.KeyDB, r.zone, r.old.keyid) }()
+	go func() {
+		trusted, _ := r.conf.askParentTrust(r.ctx, r.mpzd.KeyDB, r.zone, r.old.keyid)
+		answer <- trusted
+	}()
 	if _, ok := recvWithin(entered, 5*time.Second); !ok {
 		t.Fatal("the inquiry did not reach the parent")
 	}
@@ -1767,7 +1775,43 @@ func TestALateRefusalDoesNotEndALaterLeadsWord(t *testing.T) {
 	r.parent.mu.Lock()
 	r.parent.gate = nil
 	r.parent.mu.Unlock()
-	if r.conf.askParentTrust(r.ctx, r.mpzd.KeyDB, r.zone, r.old.keyid) || r.conf.trustHeardInLead(r.zone, r.old.keyid) {
+	if trusted, _ := r.conf.askParentTrust(r.ctx, r.mpzd.KeyDB, r.zone, r.old.keyid); trusted || r.conf.trustHeardInLead(r.zone, r.old.keyid) {
 		t.Error("a refusal heard in this lead did not end its word")
 	}
+}
+
+// The inquiry right before the send that fails holds the sync, owed for the
+// key, as a hold does: it is not a failed sync, whose bounded retries end in
+// giving the zone up with nothing owed. The tick's retest asks for it once
+// the parent answers (CodeRabbit at 604aecc0, delegation_sync.go:445).
+func TestAFailedTrustInquiryKeepsTheSyncOwed(t *testing.T) {
+	r := newSeveralRig(t, "several.inquiryfails.example.")
+	if _, sent := r.explicitSync(t); !sent {
+		t.Fatal("no UPDATE went out while the parent answered")
+	}
+	r.parent.mu.Lock()
+	r.parent.stateErr = errors.New("the parent does not answer")
+	r.parent.mu.Unlock()
+	if got, sent := r.explicitSync(t); sent || !strings.Contains(got, "could not be asked") {
+		t.Errorf("the sync whose inquiry failed: sent %v, %q", sent, got)
+	}
+	if !slices.Contains(r.conf.InternalMp.CatchUp.keyOwedZones(), r.zone) {
+		t.Error("the sync whose inquiry failed is not owed for the key")
+	}
+	c := &r.conf.InternalMp.delegationSyncChains
+	c.mu.Lock()
+	failures := 0
+	if ch := c.zones[string(r.zone)]; ch != nil {
+		failures = ch.failures
+	}
+	c.mu.Unlock()
+	if failures != 0 {
+		t.Errorf("the failed inquiry counts as %d failed syncs", failures)
+	}
+	r.parent.mu.Lock()
+	r.parent.stateErr = nil
+	r.parent.mu.Unlock()
+	before := r.keyRoundRig.parent.updatesSeen()
+	r.conf.retestKeyHolds(r.ctx)
+	waitUntil(t, "no UPDATE went out once the parent answered", func() bool { return r.keyRoundRig.parent.updatesSeen() > before })
 }
