@@ -182,9 +182,12 @@ func sig0RowByID(kdb *tdns.KeyDB, zone ZoneName, state string, keyid uint16) *si
 // rollBook: the rolls a pass runs for, one at a time per zone, and their
 // goroutines. A leaf lock.
 type rollBook struct {
-	mu         sync.Mutex
-	running    map[ZoneName]bool
-	swept      map[ZoneName]time.Time // the last sweep of retired keys
+	mu      sync.Mutex
+	running map[ZoneName]bool
+	swept   map[ZoneName]time.Time // the last sweep of retired keys
+	// sweepOwed: the zones whose last sweep left a retired key to ask
+	// about or delete, which the tick sweeps again (rollsDue)
+	sweepOwed  map[ZoneName]bool
 	goroutines sync.WaitGroup
 }
 
@@ -202,6 +205,31 @@ func (b *rollBook) sweepDue(zone ZoneName, every time.Duration) bool {
 	}
 	b.swept[zone] = time.Now()
 	return true
+}
+
+// oweSweep notes whether the zone's retired keys are left to sweep again.
+func (b *rollBook) oweSweep(zone ZoneName, owed bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sweepOwed == nil {
+		b.sweepOwed = map[ZoneName]bool{}
+	}
+	if owed {
+		b.sweepOwed[canonZone(zone)] = true
+	} else {
+		delete(b.sweepOwed, canonZone(zone))
+	}
+}
+
+// sweepsOwed are the zones left to sweep again.
+func (b *rollBook) sweepsOwed() []ZoneName {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []ZoneName
+	for zone := range b.sweepOwed {
+		out = append(out, zone)
+	}
+	return out
 }
 
 func (b *rollBook) claim(zone ZoneName) bool {
@@ -491,8 +519,13 @@ func (conf *Config) rollOnce(ctx context.Context, zone ZoneName, cause syncCause
 
 // rollsDue runs a pass of every roll in the agent's keystores, its own and
 // each zone's (zoneKeyDB): the backstop, from the 30 s ticker, which carries
-// a roll waiting for its members and one whose retry is due.
+// a roll waiting for its members and one whose retry is due. It sweeps again
+// each zone whose last sweep left a retired key (sweepRetiredKeys), at most
+// every roll-retry.
 func (conf *Config) rollsDue(ctx context.Context) {
+	for _, zone := range conf.InternalMp.sig0Rolls.sweepsOwed() {
+		conf.sweepInBackground(ctx, zone)
+	}
 	seen := map[*tdns.KeyDB]bool{}
 	var kdbs []*tdns.KeyDB
 	add := func(kdb *tdns.KeyDB) {
@@ -836,18 +869,30 @@ func (conf *Config) sweepInBackground(ctx context.Context, zone ZoneName) {
 // that the parent may still trust (by what was last recorded of it) is asked
 // about, and deleted at the parent, signed with the zone's key. A key the
 // parent does not trust is not asked about again. At most every roll-retry
-// while one is left to ask about.
+// while one is left to ask about: a sweep that leaves one (an inquiry or a
+// delete that failed) is owed, and the tick sweeps again (rollsDue), with
+// these checks made again. One that finds none to sweep, or no sweep to
+// make here, owes none: the end of a set-up or a key poll sweeps then.
 func (conf *Config) sweepRetiredKeys(ctx context.Context, zone ZoneName) {
+	b := &conf.InternalMp.sig0Rolls
 	lem := conf.InternalMp.LeaderElectionManager
 	kdb := conf.zoneKeyDB(zone)
 	if lem == nil || !lem.IsLeader(zone) || kdb == nil {
+		b.oweSweep(zone, false)
 		return
 	}
 	if r, err := loadRoll(kdb, zone); err != nil || r != nil {
+		if r != nil {
+			b.oweSweep(zone, false)
+		}
 		return
 	}
 	zk, err := readZoneKey(kdb, zone)
-	if err != nil || zk.held == nil || zk.rolling || len(zk.active) != 1 || zk.held.parentState != edns0.KeyStateTrusted {
+	if err != nil {
+		return
+	}
+	if zk.held == nil || zk.rolling || len(zk.active) != 1 || zk.held.parentState != edns0.KeyStateTrusted {
+		b.oweSweep(zone, false)
 		return
 	}
 	retired, err := sig0Rows(kdb, zone, tdns.Sig0StateRetired)
@@ -857,18 +902,26 @@ func (conf *Config) sweepRetiredKeys(ctx context.Context, zone ZoneName) {
 	retired = slices.DeleteFunc(retired, func(old sig0Row) bool {
 		return old.key == nil || old.keyid == zk.held.keyid || (old.parentState != 0 && old.parentState != edns0.KeyStateTrusted)
 	})
-	if len(retired) == 0 || !conf.InternalMp.sig0Rolls.sweepDue(zone, rollRetryFor(conf.MpConfig())) {
+	if len(retired) == 0 {
+		b.oweSweep(zone, false)
 		return
 	}
+	if !b.sweepDue(zone, rollRetryFor(conf.MpConfig())) {
+		return
+	}
+	left := false
+	defer func() { b.oweSweep(zone, left) }()
 	for _, old := range retired {
 		state, err := conf.rollParentOf().keyState(ctx, zone, old.keyid)
 		if err != nil {
-			lgAgent.Warn("the parent could not be asked about a retired SIG(0) key of the zone", "zone", zone, "keyid", old.keyid, "err", err)
+			lgAgent.Warn("the parent could not be asked about a retired SIG(0) key of the zone, trying again", "zone", zone, "keyid", old.keyid, "err", err)
+			left = true
 			continue
 		}
 		if state == edns0.KeyStateTrusted {
 			if err := conf.deleteKeyAtParent(ctx, zone, old.key, zk.held); err != nil {
-				lgAgent.Warn("the parent still trusts a retired SIG(0) key of the zone, and its delete failed", "zone", zone, "keyid", old.keyid, "err", err)
+				lgAgent.Warn("the parent still trusts a retired SIG(0) key of the zone, and its delete failed, trying again", "zone", zone, "keyid", old.keyid, "err", err)
+				left = true
 				continue
 			}
 			lgAgent.Info("a retired SIG(0) key of the zone the parent still trusted is deleted there", "zone", zone, "keyid", old.keyid, "signer", zk.held.keyid)

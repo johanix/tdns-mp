@@ -1106,6 +1106,56 @@ func TestTheLeaderDeletesARetiredKeyTheParentStillTrusts(t *testing.T) {
 	}
 }
 
+// A sweep whose delete fails is tried again by the tick, at roll-retry, while
+// the retired key is left: nothing else would until the next set-up or key
+// poll. Once it is deleted, the tick sends nothing more (CodeRabbit at
+// 604aecc0, parentsync_roll.go:851).
+func TestAFailedSweepIsTriedAgainByTheTick(t *testing.T) {
+	r := newRollRig(t, "roll.sweepagain.example.")
+	k2 := testSig0Key(t, r.mpzd.KeyDB, string(r.zone))
+	if err := sig0KeyChange(r.mpzd.KeyDB, tdns.KeystorePost{Command: "sig0-mgmt", SubCommand: "setstate",
+		Keyname: string(r.zone), Keyid: r.old.keyid, State: tdns.Sig0StateRetired}); err != nil {
+		t.Fatal(err)
+	}
+	r.publish(t, k2)
+	trustKey(r.mpzd.KeyDB, string(r.zone), k2.keyid)
+	r.parentTrusts(k2.keyid) // the parent trusts both
+	r.parent.mu.Lock()
+	r.parent.refuse["delete"] = dns.RcodeServerFailure
+	r.parent.mu.Unlock()
+	retryDue := func() {
+		r.conf.InternalMp.sig0Rolls.mu.Lock()
+		r.conf.InternalMp.sig0Rolls.swept = nil
+		r.conf.InternalMp.sig0Rolls.mu.Unlock()
+	}
+
+	r.conf.sweepRetiredKeys(r.ctx, r.zone)
+	if u := r.parent.updates(); len(u) != 1 || u[0].what != "delete" || u[0].rcode != dns.RcodeServerFailure {
+		t.Fatalf("the parent got %+v, want one failed delete", u)
+	}
+	r.conf.rollsDue(r.ctx)
+	r.conf.InternalMp.sig0Rolls.wait()
+	if n := len(r.parent.updates()); n != 1 {
+		t.Fatalf("the tick within roll-retry sent %d updates more", n-1)
+	}
+	retryDue()
+	r.conf.rollsDue(r.ctx)
+	r.conf.InternalMp.sig0Rolls.wait()
+	u := r.parent.updates()
+	if len(u) != 2 || u[1].what != "delete" || u[1].keyid != r.old.keyid || u[1].signer != k2.keyid || u[1].rcode != dns.RcodeSuccess {
+		t.Fatalf("the parent got %+v, want the delete of %d again, signed with %d", u, r.old.keyid, k2.keyid)
+	}
+	if got := r.parent.trusts(); !slices.Equal(got, []uint16{k2.keyid}) {
+		t.Errorf("the parent trusts %v, want %d alone", got, k2.keyid)
+	}
+	retryDue()
+	r.conf.rollsDue(r.ctx)
+	r.conf.InternalMp.sig0Rolls.wait()
+	if n := len(r.parent.updates()); n != 2 {
+		t.Errorf("the tick after the delete sent %d updates more", n-2)
+	}
+}
+
 // formerLeaderRig: this agent led the zone and sent its KEY straight to its
 // combiner (sendZoneKEY), so its data holds no KEY of its own. The other
 // provider leads now. The drops asked of the combiner are noted by origin.
