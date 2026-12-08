@@ -1005,6 +1005,9 @@ func (conf *Config) dropOtherKEYs(ctx context.Context, zdr *ZoneDataRepo, zone Z
 	every := rollRetryFor(conf.MpConfig())
 	self := conf.localAgentID()
 	if self != "" && sameName(string(self), string(leader)) {
+		// a drop of its own KEY belongs to a lead it lost: leading, it
+		// holds that KEY again (noteKeySent forgets it too)
+		tm.keyPurges.forget(zone, self)
 		conf.dropLeftoverKEYs(ctx, zdr, ar, zone, self, every)
 		return
 	}

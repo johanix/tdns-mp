@@ -1346,6 +1346,62 @@ func TestAFormerLeaderThatStaysDropsItsOwnKEYAfterTheNewLeadersRoll(t *testing.T
 	}
 }
 
+// A drop of this agent's own KEY that the combiner made belongs to the lead
+// it lost. Once this agent leads again it holds the zone's KEY under its own
+// name again, and at its next step-down that KEY is asked to be dropped
+// anew, not taken as dropped by the old word (CodeRabbit at 604aecc0,
+// hsync_transport.go:55, not verified there).
+func TestALeadRegainedEndsTheDropOfItsOwnKEY(t *testing.T) {
+	for _, via := range []string{"tick", "send"} {
+		t.Run(via, func(t *testing.T) {
+			r := newFormerLeaderRig(t, "roll.regained."+via+".example.")
+			self := r.conf.localAgentID()
+			book := &r.conf.InternalMp.MPTransport.keyPurges
+			rolled := testSig0Key(t, newMPTestKeyDB(t), string(r.zone))
+			r.holdsKEY(r.them, rolled.key)
+			r.parentTrusts(rolled.keyid)
+			r.publish(t, r.old, rolled)
+			r.tick()
+			if len(r.sends) != 1 || r.sends[0] != self {
+				t.Fatalf("the first step-down asked for %v, want %s's drop", r.sends, self)
+			}
+			book.heard(r.dists[0], "SUCCESS", "", false)
+			if !book.taken(r.zone, self) {
+				t.Fatal("the combiner's word on the drop is not booked")
+			}
+
+			// this agent leads again, and holds its KEY under its own name
+			r.leader(self)
+			switch via {
+			case "tick":
+				r.tick()
+			case "send":
+				r.conf.noteKeySent(r.zone, r.old.keyid, r.lem.LeadStart(r.zone), []string{"at-apex"})
+			}
+			if book.taken(r.zone, self) {
+				t.Error("the drop of the lead it lost still stands in its lead")
+			}
+
+			// and steps down, with the new leader's KEY beside its own
+			newer := testSig0Key(t, newMPTestKeyDB(t), string(r.zone))
+			r.leader(r.them)
+			r.holdsKEY(r.them, newer.key)
+			r.parentTrusts(newer.keyid)
+			r.publish(t, r.old, newer)
+			r.tick()
+			var own []AgentId
+			for _, o := range r.sends {
+				if o == self {
+					own = append(own, o)
+				}
+			}
+			if len(own) != 2 {
+				t.Errorf("the second step-down asked for %v, want %s's drop again", r.sends, self)
+			}
+		})
+	}
+}
+
 // After a restart the combiner's own read can put the former leader's KEY in
 // its data. It goes by the same rule, and leaves the data once dropped.
 func TestAFormerLeadersOwnKEYInItsDataGoesOnceTheCombinerHasDroppedIt(t *testing.T) {

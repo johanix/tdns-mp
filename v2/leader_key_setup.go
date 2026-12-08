@@ -253,8 +253,15 @@ func zoneKEYUpdate(zone ZoneName, keyRR *dns.KEY, locations []string) *ZoneUpdat
 // the lead, both read before the send. Read again after it, a refresh in
 // between would note a location the payload did not name, and the KEY
 // would not go there (sendKeyToNewLocations).
+//
+// The KEY is under this agent's own name again: a drop of it the combiner
+// made after an earlier lead is forgotten, so that at the next step-down
+// the KEY is asked to be dropped anew (dropOwnKEY).
 func (conf *Config) noteKeySent(zone ZoneName, keyid uint16, lead uint64, locations []string) {
 	conf.InternalMp.keyPolls.sentTo(zone, keyid, lead, locations)
+	if tm, self := conf.InternalMp.MPTransport, conf.localAgentID(); tm != nil && self != "" {
+		tm.keyPurges.forget(zone, self)
+	}
 }
 
 // sendKeyToNewLocations sends the zone's KEY again, with its publish
