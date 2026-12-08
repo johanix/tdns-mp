@@ -653,12 +653,34 @@ func (mpzd *MPZoneData) combinerApplyPublishInstruction(req *CombinerSyncRequest
 			lgCombiner.Error("publish instruction: retracting the at-apex KEY failed", "zone", zone, "sender", senderID, "err", err)
 			failed = append(failed, fmt.Errorf("retracting the at-apex KEY: %w", err))
 		}
+		// A signal name whose KEY is not taken back stays in the stored
+		// instruction for the retry to find: deleted, the instruction
+		// leaves the retry no name to retract, and the KEY served.
+		// retractSignalKey, as its retry is the one that saves and
+		// publishes what the first try took out of memory only.
+		var owed []string
 		if storedInstr != nil {
 			for _, ns := range storedInstr.PublishedNS {
-				publishSignalKeyToProvider(zone, ns, senderID, nil)
+				if err := retractSignalKey(zone, ns, senderID); err != nil {
+					lgCombiner.Error("publish instruction: retracting an at-ns KEY failed", "zone", zone, "sender", senderID, "ns", ns, "err", err)
+					owed = append(owed, ns)
+					failed = append(failed, fmt.Errorf("retracting the at-ns KEY under %s: %w", ns, err))
+				}
 			}
 		}
-		if hdb != nil {
+		switch {
+		case hdb == nil:
+		case len(owed) > 0:
+			// kept without the KEY: the resync that follows, a re-apply
+			// and a start publish a stored instruction's KEY, and would
+			// put it back under the names this drop did retract
+			kept := storedInstr.ToPublishInstruction()
+			kept.KEYRRs = nil
+			if err := SavePublishInstruction(hdb, zone, senderID, kept, owed); err != nil {
+				lgCombiner.Error("publish instruction: saving the at-ns KEYs still owed failed", "zone", zone, "sender", senderID, "owed", owed, "err", err)
+				failed = append(failed, err)
+			}
+		default:
 			if err := DeletePublishInstruction(hdb, zone, senderID); err != nil {
 				lgCombiner.Error("publish instruction: deleting the stored instruction failed", "zone", zone, "sender", senderID, "err", err)
 				failed = append(failed, err)
