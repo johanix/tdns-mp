@@ -305,7 +305,7 @@ use: restart
 short: Stop and then start the management daemon
 flags: |
       --clear string   Truncate the specified log file before starting
-      --update         Update the server binary from /tmp/{binary} to /usr/local/libexec/ before starting
+      --update         Install a newer $TMPDIR/<binary> over the daemon binary before starting
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -3618,7 +3618,7 @@ use: restart
 short: Stop and then start the management daemon
 flags: |
       --clear string   Truncate the specified log file before starting
-      --update         Update the server binary from /tmp/{binary} to /usr/local/libexec/ before starting
+      --update         Install a newer $TMPDIR/<binary> over the daemon binary before starting
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -7259,7 +7259,7 @@ use: restart
 short: Stop and then start the management daemon
 flags: |
       --clear string   Truncate the specified log file before starting
-      --update         Update the server binary from /tmp/{binary} to /usr/local/libexec/ before starting
+      --update         Install a newer $TMPDIR/<binary> over the daemon binary before starting
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -8273,7 +8273,11 @@ long: |
   entry's name is now its command word), its role, its address (https, or
   the local socket through config-file:) and its pins. Each problem comes
   with the command that fixes it. The exit status is non-zero if there is
-  any. config list --check asks the daemons as well.
+  any. An entry whose daemon is on this host (its TCP address, or its
+  daemon config or socket) gets a warning when daemon start could not
+  start it: its launch binary (command:, else the role's default) is
+  missing or not executable, or its config is another role's. config list
+  --check asks the daemons as well.
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -8724,7 +8728,7 @@ use: restart
 short: Stop and then start the management daemon
 flags: |
       --clear string   Truncate the specified log file before starting
-      --update         Update the server binary from /tmp/{binary} to /usr/local/libexec/ before starting
+      --update         Install a newer $TMPDIR/<binary> over the daemon binary before starting
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
