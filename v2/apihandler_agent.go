@@ -72,12 +72,10 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 
 		switch amp.Command {
 		case "config":
-			tmp := tdns.SanitizeForJSON(mp)
+			tmp := tdns.SanitizeForJSON(mpConfWithoutKeys(mp))
 			if p, ok := tmp.(*MultiProviderConf); ok && p != nil {
 				resp.AgentConfig = *p
 			}
-			resp.AgentConfig.Api.CertData = ""
-			resp.AgentConfig.Api.KeyData = ""
 
 		case "update-local-zonedata":
 			lgApi.Debug("update-local-zonedata", "addedRRs", amp.AddedRRs, "removedRRs", amp.RemovedRRs)
@@ -854,6 +852,21 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 	}
 }
 
+// mpConfWithoutKeys is mp as a management response may carry it: a copy
+// without the agent API's certificate and private key (Api.CertData,
+// Api.KeyData), which SetupAgent reads from their files into the live
+// config. config and dump-agentregistry are reports, read-only over TCP, and
+// key material is admin in tdns. mp itself is not changed; nil stays nil.
+func mpConfWithoutKeys(mp *MultiProviderConf) *MultiProviderConf {
+	if mp == nil {
+		return nil
+	}
+	c := *mp
+	c.Api.CertData = ""
+	c.Api.KeyData = ""
+	return &c
+}
+
 func (conf *Config) APIagentDebug() func(w http.ResponseWriter, r *http.Request) {
 	if conf.InternalMp.MsgQs.DebugCommand == nil {
 		lgApi.Error("DebugCommand channel is not set, cannot forward debug commands, fatal")
@@ -948,9 +961,11 @@ func (conf *Config) APIagentDebug() func(w http.ResponseWriter, r *http.Request)
 					regs[key] = ar.agentInfo(agent)
 				}
 			}
+			// A report, read-only: the live config without the agent API's
+			// certificate and private key, as config gives it.
 			resp.AgentRegistry = &AgentRegistryDump{
 				Agents:     regs,
-				LocalAgent: ar.LocalAgent,
+				LocalAgent: mpConfWithoutKeys(ar.LocalAgent),
 			}
 
 		case "dump-zonedatarepo":

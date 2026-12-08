@@ -799,6 +799,62 @@ func TestSig0KeyRfiOverTCPNeedsAdmin(t *testing.T) {
 	}
 }
 
+// config and dump-agentregistry are reports, read-only. The registry's
+// LocalAgent is the live multi-provider config, into which SetupAgent reads
+// the agent API's certificate and private key (Api.CertData, Api.KeyData):
+// a read-only client over TCP gets both reports without them, and the live
+// config keeps them.
+func TestAgentReportsCarryNoApiKey(t *testing.T) {
+	registerMPRouteRoles()
+	const keyPEM = "-----BEGIN EC PRIVATE KEY-----\nthe-agent-api-private-key\n-----END EC PRIVATE KEY-----\n"
+	const certPEM = "-----BEGIN CERTIFICATE-----\nthe-agent-api-certificate\n-----END CERTIFICATE-----\n"
+	const self = "agent.reports.api.example."
+	conf := &Config{Config: &tdns.Config{}}
+	mp := &MultiProviderConf{Role: "agent", Identity: self}
+	mp.Api.CertData, mp.Api.KeyData = certPEM, keyPEM
+	conf.SetMpConfig(mp)
+	conf.InternalMp.MsgQs = &MsgQs{DebugCommand: make(chan *AgentMgmtPostPlus, 1)}
+	conf.InternalMp.AgentRegistry = conf.NewAgentRegistry()
+
+	call := mpAPIOverTLS(t, func(sr *mux.Router) {
+		sr.HandleFunc("/agent", conf.APIagent(t.Context(), nil, nil)).Methods("POST")
+		sr.HandleFunc("/agent/debug", conf.APIagentDebug()).Methods("POST")
+	})
+	for _, tc := range []struct {
+		route, cmd string
+		local      func(AgentMgmtResponse) *MultiProviderConf
+	}{
+		{"/api/v1/agent", "config", func(r AgentMgmtResponse) *MultiProviderConf { return &r.AgentConfig }},
+		{"/api/v1/agent/debug", "dump-agentregistry", func(r AgentMgmtResponse) *MultiProviderConf {
+			if r.AgentRegistry == nil {
+				return nil
+			}
+			return r.AgentRegistry.LocalAgent
+		}},
+	} {
+		st, body := call("reader", tc.route, `{"command":"`+tc.cmd+`"}`)
+		if st != http.StatusOK {
+			t.Errorf("reader %s %s: %d %q, want 200", tc.route, tc.cmd, st, body)
+			continue
+		}
+		for _, s := range []string{"the-agent-api-private-key", "PRIVATE KEY", "the-agent-api-certificate"} {
+			if strings.Contains(body, s) {
+				t.Errorf("reader %s %s: the response carries %q", tc.route, tc.cmd, s)
+			}
+		}
+		var resp AgentMgmtResponse
+		if err := json.Unmarshal([]byte(body), &resp); err != nil {
+			t.Fatalf("%s %s: %v", tc.route, tc.cmd, err)
+		}
+		if lc := tc.local(resp); lc == nil || lc.Identity != self {
+			t.Errorf("reader %s %s: no local agent config in %q", tc.route, tc.cmd, body)
+		}
+	}
+	if mp.Api.KeyData != keyPEM || mp.Api.CertData != certPEM {
+		t.Errorf("the live config lost the API certificate or key: %q %q", mp.Api.CertData, mp.Api.KeyData)
+	}
+}
+
 // testMPClientCert makes a self-signed client certificate and returns it with
 // its certificate pin.
 func testMPClientCert(t *testing.T, cn string) (tls.Certificate, string) {

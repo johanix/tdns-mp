@@ -29,7 +29,9 @@ import (
 // The rule, tdns's applied to tdns-mp:
 //   - read-only: reports. Lists, status, shows, dumps, and probes that change
 //     nothing (a ping to a peer, a KeyState inquiry to the parent), as tdns's
-//     own probes are.
+//     own probes are. A report carries no key material: config and
+//     dump-agentregistry give the agent's config without the API
+//     certificate and its key (mpConfWithoutKeys).
 //   - read-write: whatever changes state or makes the daemon act. Zone data
 //     and edits, the key lifecycle as tdns-mp runs it, peers (discovery,
 //     reset, hello), elections, resyncs, messages to peers, caches, queues
@@ -72,7 +74,7 @@ var mpRouteRoles = map[string]map[string]tdns.ApiRole{
 		"parentsync-bootstrap":  tdns.RoleReadWrite,
 	},
 	"/api/v1/agent/debug": {
-		"dump-agentregistry": tdns.RoleReadOnly,
+		"dump-agentregistry": tdns.RoleReadOnly, // without the API certificate and its key, as config
 		"dump-zonedatarepo":  tdns.RoleReadOnly,
 		"show-key-inventory": tdns.RoleReadOnly,
 		"show-combiner-data": tdns.RoleReadOnly,
