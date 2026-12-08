@@ -959,12 +959,16 @@ func (conf *Config) syncIdentityDelegation(ctx context.Context, zd *tdns.ZoneDat
 		// usable scheme is not asked (above); should it drop its last
 		// scheme between that look and the syncher's, the syncher sends
 		// nothing and says so (NothingSent), with the one warning such a
-		// parent gets, and the next round's look waits quietly.
+		// parent gets, and the next round's look waits quietly. The
+		// auditor's syncher is tdns's, which keeps that warning in its own
+		// notices: it is noted here too, or the next look would warn again.
 		sent := !st.Error && !st.NothingSent && st.Rcode == dns.RcodeSuccess
 		kv := []any{"zone", zd.ZoneName, "parent", zd.GetParent(), "attempt", attempt, "next", wait,
 			"rcode", dns.RcodeToString[int(st.Rcode)], "err", st.ErrorMsg, "answer", st.Msg}
 		switch {
 		case st.NothingSent && !st.Error:
+			n := &conf.InternalMp.parentNotices
+			n.note(&n.noScheme, zd.ZoneName, st.Parent, false)
 			lgAgent.Debug("identity zone: nothing sent; the parent offers no scheme this zone can use", kv...)
 		case !sent && !toldRefused:
 			toldRefused, quiet = true, 0
