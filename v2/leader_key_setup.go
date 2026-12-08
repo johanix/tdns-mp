@@ -38,8 +38,16 @@ func (conf *Config) leaderKeySetup(ctx context.Context, zone ZoneName, elected b
 	}
 	if applies, why := keySetupApplies(zd, lem.localID); !applies {
 		lgAgent.Info("onLeaderElected: "+why, "zone", zone)
+		// a zone not loaded yet has no option: its first load runs the
+		// set-up this lead skipped (electAtFirstLoad, #407). The answer
+		// says so from the read it made: a second read could see the
+		// option the first load has set meanwhile, and note nothing.
+		if why == keySetupNoOption {
+			lem.noteKeySetupSkipped(zone)
+		}
 		return nil
 	}
+	lem.keySetupRan(zone)
 	if elected {
 		lgAgent.Info("onLeaderElected: processing", "zone", zone)
 	} else {
@@ -85,9 +93,11 @@ func (conf *Config) leaderKeySetup(ctx context.Context, zone ZoneName, elected b
 	// A renewal of a lead whose poll of this key has ended in this process,
 	// with the key published, changes nothing: no publication again and no
 	// poll, whatever the poll's outcome. A new lead, a new or taken key, and
-	// a restart publish and poll as before.
-	_, _, ended := conf.InternalMp.keyPolls.state(zone)
-	if renewalKeepsKey(zk, ended, lem.LeadStart(zone)) {
+	// a restart publish and poll as before. So does a renewal after a
+	// publication that failed: the zone stays held until the key is
+	// published (keyPolls' unpublished).
+	_, unpublished, ended := conf.InternalMp.keyPolls.state(zone)
+	if !unpublished && renewalKeepsKey(zk, ended, lem.LeadStart(zone)) {
 		lgAgent.Info("a renewal of the lead keeps the zone's SIG(0) key as it is: published, and bootstrapped in this lead",
 			"zone", zone, "keyid", zk.held.keyid)
 		// a location the zone has gained since, at-ns once HSYNC3 is added,
@@ -183,10 +193,11 @@ func (conf *Config) publishZoneKey(ctx context.Context, zone ZoneName, tk *keyPo
 	held := *zk.held
 	keyRR := held.key
 	lgAgent.Info("publishing KEY to combiner with PublishInstruction", "zone", zone, "keyid", held.keyid)
-	if _, _, _, err := sendZoneKEY(conf.InternalMp.MPTransport, zone, keyRR, ""); err != nil {
+	lead, locations := lem.LeadStart(zone), publishLocations(zone)
+	if _, _, _, err := sendZoneKEYAt(conf.InternalMp.MPTransport, zone, keyRR, "", locations); err != nil {
 		return err
 	}
-	conf.noteKeySent(zone, held.keyid)
+	conf.noteKeySent(zone, held.keyid, lead, locations)
 	conf.InternalMp.keyPolls.published(zone)
 
 	// The KeyState inquiry and bootstrap with the parent (async), for the
@@ -197,26 +208,19 @@ func (conf *Config) publishZoneKey(ctx context.Context, zone ZoneName, tk *keyPo
 	return nil
 }
 
-// sendZoneKEY sends the leader's KEY, as its replace with the publish
-// instruction, to its combiner and to the zone's other agents, under one
-// distribution (distID, or a new one), and returns it with the agents it
-// went to. err is the combiner's; agentsErr names the agents the KEY could
-// not be queued for, which is logged. Its caller notes where a send of the
-// zone's key in a lead went (noteKeySent).
+// sendZoneKEY is sendZoneKEYAt where publishLocations says now.
 func sendZoneKEY(tm *MPTransportBridge, zone ZoneName, keyRR *dns.KEY, distID string) (_ string, _ []AgentId, agentsErr, err error) {
-	locations := publishLocations(zone)
-	zu := &ZoneUpdate{
-		Zone: zone,
-		Operations: []core.RROperation{{
-			Operation: "replace",
-			RRtype:    "KEY",
-			Records:   []string{keyRR.String()},
-		}},
-		Publish: &core.PublishInstruction{
-			KEYRRs:    []string{keyRR.String()},
-			Locations: locations,
-		},
-	}
+	return sendZoneKEYAt(tm, zone, keyRR, distID, publishLocations(zone))
+}
+
+// sendZoneKEYAt sends the leader's KEY, as its replace with the publish
+// instruction for locations, to its combiner and to the zone's other agents,
+// under one distribution (distID, or a new one), and returns it with the
+// agents it went to. err is the combiner's; agentsErr names the agents the
+// KEY could not be queued for, which is logged. A send of the zone's key in
+// a lead is followed by noteKeySent, with the same locations.
+func sendZoneKEYAt(tm *MPTransportBridge, zone ZoneName, keyRR *dns.KEY, distID string, locations []string) (_ string, _ []AgentId, agentsErr, err error) {
+	zu := zoneKEYUpdate(zone, keyRR, locations)
 	distID, err = tm.EnqueueForCombiner(zone, zu, distID)
 	if err != nil {
 		lgAgent.Error("failed to publish KEY to combiner", "zone", zone, "err", err)
@@ -238,11 +242,36 @@ func sendZoneKEY(tm *MPTransportBridge, zone ZoneName, keyRR *dns.KEY, distID st
 	return distID, agents, agentsErr, nil
 }
 
-// noteKeySent notes, after sendZoneKEY, where the zone's KEY keyid went in
-// this lead: where publishLocations says now (keyPolls.sentTo).
-func (conf *Config) noteKeySent(zone ZoneName, keyid uint16) {
-	if lem := conf.InternalMp.LeaderElectionManager; lem != nil {
-		conf.InternalMp.keyPolls.sentTo(zone, keyid, lem.LeadStart(zone), publishLocations(zone))
+// zoneKEYUpdate is the leader's KEY as sendZoneKEYAt sends it: its replace,
+// with the publish instruction for locations.
+func zoneKEYUpdate(zone ZoneName, keyRR *dns.KEY, locations []string) *ZoneUpdate {
+	return &ZoneUpdate{
+		Zone: zone,
+		Operations: []core.RROperation{{
+			Operation: "replace",
+			RRtype:    "KEY",
+			Records:   []string{keyRR.String()},
+		}},
+		Publish: &core.PublishInstruction{
+			KEYRRs:    []string{keyRR.String()},
+			Locations: locations,
+		},
+	}
+}
+
+// noteKeySent notes, after sendZoneKEYAt, where the zone's KEY keyid went,
+// and in which lead (keyPolls.sentTo): the locations its payload named and
+// the lead, both read before the send. Read again after it, a refresh in
+// between would note a location the payload did not name, and the KEY
+// would not go there (sendKeyToNewLocations).
+//
+// The KEY is under this agent's own name again: a drop of it the combiner
+// made after an earlier lead is forgotten, so that at the next step-down
+// the KEY is asked to be dropped anew (dropOwnKEY).
+func (conf *Config) noteKeySent(zone ZoneName, keyid uint16, lead uint64, locations []string) {
+	conf.InternalMp.keyPolls.sentTo(zone, keyid, lead, locations)
+	if tm, self := conf.InternalMp.MPTransport, conf.localAgentID(); tm != nil && self != "" {
+		tm.keyPurges.forget(zone, self)
 	}
 }
 
@@ -262,9 +291,9 @@ func (conf *Config) sendKeyToNewLocations(ctx context.Context, zone ZoneName) er
 		return nil
 	}
 	last := conf.InternalMp.keyPolls.lastSent(zone)
-	locations := publishLocations(zone)
+	lead, locations := lem.LeadStart(zone), publishLocations(zone)
 	gained := slices.ContainsFunc(locations, func(l string) bool { return !slices.Contains(last.locations, l) })
-	if last.leadStart == 0 || last.leadStart != lem.LeadStart(zone) || !gained {
+	if last.leadStart == 0 || last.leadStart != lead || !gained {
 		return nil
 	}
 	kdb := conf.zoneKeyDB(zone)
@@ -284,11 +313,37 @@ func (conf *Config) sendKeyToNewLocations(ctx context.Context, zone ZoneName) er
 	}
 	lgAgent.Info("the zone has a location for its KEY that the KEY's last send in this lead did not name: sending it again",
 		"zone", zone, "keyid", zk.held.keyid, "was", last.locations, "now", locations)
-	if _, _, _, err := sendZoneKEY(conf.InternalMp.MPTransport, zone, zk.held.key, ""); err != nil {
+	if _, _, _, err := sendZoneKEYAt(conf.InternalMp.MPTransport, zone, zk.held.key, "", locations); err != nil {
 		return err
 	}
-	conf.noteKeySent(zone, zk.held.keyid)
+	conf.noteKeySent(zone, zk.held.keyid, lead, locations)
 	conf.InternalMp.CatchUp.keyCheck(zone)
+	return nil
+}
+
+// runSkippedKeySetup is, at a zone's first load, the key set-up that this
+// agent's present lead of the zone skipped because the zone had no
+// parentsync option yet (SetOnSkippedKeySetup, #407), and the sync with the
+// parent that the lead asked for when the zone did not sync through its
+// agents. It is what a zone that joins a group this agent leads gets
+// (onZoneJoined): the zone's key is left as it is, the key this agent holds
+// is published and polled, and one it does not hold is asked for by the key
+// rounds. The sync is asked for whatever the set-up said: while the zone's
+// key is not held, or still bootstrapped, it waits for it.
+func (conf *Config) runSkippedKeySetup(ctx context.Context, zone ZoneName) error {
+	lem := conf.InternalMp.LeaderElectionManager
+	if lem == nil || !lem.IsLeader(zone) {
+		return nil
+	}
+	lgAgent.Info("the zone's first load gave it its parentsync option: the key set-up that this agent's lead skipped runs now", "zone", zone)
+	err := conf.leaderKeySetup(ctx, zone, false)
+	if errors.Is(err, errLeadMoved) {
+		return nil // a sync asked for now would go out from nobody
+	}
+	if err != nil && !errors.Is(err, errZoneKeyNotHeld) && !errors.Is(err, errHeldDuringTransition) {
+		lgAgent.Warn("the key set-up at the zone's first load failed; the sync waits for the key", "zone", zone, "err", err)
+	}
+	conf.requestDelegationSync(ctx, string(zone), "the zone's first load gave it its parentsync option, and this agent leads it")
 	return nil
 }
 

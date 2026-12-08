@@ -210,13 +210,15 @@ type LeaderElectionManager struct {
 	onLeaderElected      func(zone ZoneName) error       // called when local agent wins election
 	onZoneJoined         func(zone ZoneName) error       // called when a zone joins a group the local agent already leads
 	onKeyLocations       func(zone ZoneName) error       // called when a zone this agent leads changes its active instructions (zoneChanged)
+	onSkippedKeySetup    func(zone ZoneName) error       // runs at a zone's first load the key set-up its lead skipped (SetOnSkippedKeySetup, #407)
 	onZoneLeft           func(zone ZoneName) bool        // ends what is scheduled for the parent of a zone that left its group (step 8)
 	onZoneRegrouped      func(zone ZoneName)             // called when a zone enters a provider group, whoever leads it (SetOnZoneRegrouped)
 	onLeaderNamed        func()                          // called when an election names a leader, this agent or another (SetOnLeaderNamed)
 	onLeadLost           func(hold uint64)               // called when another agent takes a lead this agent held (SetOnLeadLost)
 	gateExcused          func(groupHash string) []string // the members a group's election leaves out (SetGateExcused, plan S7)
 	keySetups            sync.Map                        // ZoneName -> *sync.Mutex: one SIG(0) key setup per zone at a time (inKeySetup)
-	hooks                sync.WaitGroup                  // the callbacks that run in goroutines of their own (onLeadLost, onLeaderNamed), until each has returned
+	skippedKeySetups     sync.Map                        // ZoneName -> uint64: the lead whose key set-up the zone's missing parentsync option skipped (noteKeySetupSkipped)
+	hooks                sync.WaitGroup                  // the callbacks that run in goroutines of their own (onLeadLost, onLeaderNamed, onSkippedKeySetup), until each has returned
 	providerGroupMgr     *ProviderGroupManager
 }
 
@@ -305,6 +307,9 @@ type ParentSyncStatus struct {
 	// (instr_freeze.go). Empty when it is not frozen and keeps nothing.
 	Frozen string `json:"frozen,omitempty"`
 	Kept   string `json:"kept,omitempty"`
+	// OwnersNS is the report of an owner's NS RRset that names the servers
+	// of a provider whose role is not done (plan S19).
+	OwnersNS []string `json:"owners_ns,omitempty"`
 	// Combiner is what the agent knows its combiner acts by for the zone
 	// (the hand-over, plan S10); empty when it hands it nothing.
 	Combiner string `json:"combiner,omitempty"`

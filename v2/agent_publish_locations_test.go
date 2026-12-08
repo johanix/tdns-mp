@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -163,5 +164,62 @@ func keyAtNSOnceHSYNC3IsAdded(t *testing.T, via string) {
 	}
 	if got := keySent(300 * time.Millisecond); got != nil {
 		t.Errorf("the KEY went again with no location gained: %+v", got)
+	}
+}
+
+// The send of the zone's KEY notes where its payload said the KEY goes, in
+// the lead it went in, not where the zone says a moment later: an HSYNC3
+// refresh that adds at-ns right after the send's read leaves at-ns to send
+// to, and the KEY goes there (CodeRabbit at 604aecc0,
+// leader_key_setup.go:244).
+func TestTheKEYsSendNotesTheLocationsItsPayloadNamed(t *testing.T) {
+	// at-ns from the second read on, once armed: the refresh lands right
+	// after the first read of the send
+	var armed atomic.Bool
+	var reads atomic.Int32
+	saved := publishLocations
+	publishLocations = func(ZoneName) []string {
+		if armed.Load() && reads.Add(1) > 1 {
+			return []string{"at-apex", "at-ns"}
+		}
+		return []string{"at-apex"}
+	}
+	t.Cleanup(func() { publishLocations = saved })
+
+	r := newKeyRoundRig(t, "noted.atns.example.", "UPDATE")
+	toCombiner := make(chan *core.PublishInstruction, 8)
+	self := r.notifyRig.us
+	self.Registry.S.Set(AgentId(rigCombiner), NewAgent(AgentId(rigCombiner)))
+	self.Bridge.PeerRegistry.GetOrCreate(rigCombiner).SetMechanismState("DNS", transport.PeerStateOperational, "test")
+	self.Bridge.TransportManager.StartReliableQueue(r.ctx, func(_ context.Context, m *transport.OutgoingMessage) error {
+		if u, ok := m.Payload.(*ZoneUpdate); ok && m.RecipientID == rigCombiner && u.Publish != nil {
+			toCombiner <- u.Publish
+		}
+		return nil
+	})
+	k := testSig0Key(t, newMPTestKeyDB(t), string(r.zone))
+	r.publish(t, k)
+	if err := importSig0KeyFromPeer(NewHsyncDB(r.mpzd.KeyDB), string(r.zone), keyData(k)); err != nil {
+		t.Fatal(err)
+	}
+	r.caughtUp()
+	armed.Store(true)
+	if err := r.conf.leaderKeySetup(r.ctx, r.zone, true); err != nil {
+		t.Fatalf("the lead's set-up: %v", err)
+	}
+	got, _ := recvWithin(toCombiner, 5*time.Second)
+	if got == nil || !slices.Equal(got.Locations, []string{"at-apex"}) {
+		t.Fatalf("the lead's set-up handed the combiner %+v, want the KEY at the apex only\n%s", got, r.alog)
+	}
+	r.polled(t, "the lead's set-up")
+	if last := r.conf.InternalMp.keyPolls.lastSent(r.zone); !slices.Equal(last.locations, got.Locations) || last.leadStart != r.lem.LeadStart(r.zone) {
+		t.Errorf("the send is noted at %v in lead %d, its payload named %v in lead %d", last.locations, last.leadStart, got.Locations, r.lem.LeadStart(r.zone))
+	}
+	if err := r.conf.sendKeyToNewLocations(r.ctx, r.zone); err != nil {
+		t.Fatal(err)
+	}
+	again, _ := recvWithin(toCombiner, 5*time.Second)
+	if again == nil || !slices.Equal(again.Locations, []string{"at-apex", "at-ns"}) {
+		t.Errorf("the KEY to the location the refresh added: %+v\n%s", again, r.alog)
 	}
 }

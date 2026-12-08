@@ -215,7 +215,7 @@ func (l leaver) steps(p planView) []plannedStep {
 				}
 				logRemovalStep(zone, id, "2 (its NS)", "")
 			},
-			wait: func(conf *Config, zone string, _ time.Time) string {
+			wait: func(conf *Config, zone string, _ heldStep) string {
 				return conf.removalNSWait(zone, label, id, agentNS)
 			},
 		})
@@ -246,7 +246,7 @@ func (l leaver) steps(p planView) []plannedStep {
 				askWithdrawal(conf, zone, Withdraw{Provider: id, RRtype: "CDS"})
 				logRemovalStep(zone, id, "3 (its DS)", "")
 			},
-			wait: func(conf *Config, zone string, _ time.Time) string {
+			wait: func(conf *Config, zone string, _ heldStep) string {
 				return conf.removalDSWait(zone, label, id)
 			},
 		}, plannedStep{
@@ -260,7 +260,7 @@ func (l leaver) steps(p planView) []plannedStep {
 				askWithdrawal(conf, zone, Withdraw{Provider: id, RRtype: "DNSKEY"})
 				logRemovalStep(zone, id, "4 (its DNSKEY)", "")
 			},
-			wait: func(conf *Config, zone string, _ time.Time) string {
+			wait: func(conf *Config, zone string, _ heldStep) string {
 				if !conf.removalWithdrawn(zone, id, "DNSKEY") {
 					return "for the withdrawal of its DNSKEY to be confirmed"
 				}

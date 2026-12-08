@@ -688,12 +688,14 @@ func TestASecondAskWhileACheckWaitsStartsNoSecondChain(t *testing.T) {
 	r := newNotifyRig(t, "twice.notify.example.", "NOTIFY", repeat(delay, 400)...)
 	z := r.mpzd.ZoneName
 	r.parent.holdsNS("ns1."+z, r.oldNS)
-	// both are on the syncher's queue before it has sent for the first
+	// the second is asked once the first has gone, while its check waits:
+	// two asks that wait in the zone's queue together are merged into one
+	// sync (tdns #1002's per-parent queues), and only one NOTIFY would go
 	r.ask()
+	r.notified(t, "the first trigger", dns.TypeCSYNC)
 	if !r.conf.requestDelegationSync(r.ctx, z, "this agent was elected the zone's delegation sync leader") {
 		t.Fatal("the second request was not queued")
 	}
-	r.notified(t, "the first trigger", dns.TypeCSYNC)
 	r.notified(t, "the second trigger", dns.TypeCSYNC)
 	// the parent catches up before any check comes due
 	r.parent.holdsNS("ns1." + z)

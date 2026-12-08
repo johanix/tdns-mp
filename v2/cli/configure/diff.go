@@ -27,6 +27,10 @@ type FileChange struct {
 	Path   string
 	OldTxt string
 	NewTxt string
+	// CreateOnly: Path is written only if no file is there when it
+	// is written, and never replaced (Spec.CreateOnly). One that
+	// appeared after the flow looked is left as it is.
+	CreateOnly bool
 }
 
 // Changed reports whether content is going to move.
@@ -111,7 +115,8 @@ func confirmApply(w io.Writer, in *bufio.Reader, changes []FileChange) bool {
 	return strings.TrimSpace(line) == "yes"
 }
 
-// applyChanges writes each pending change using atomicWrite.
+// applyChanges writes each pending change using atomicWrite, or
+// createFile for a CreateOnly one, which replaces no file.
 // Returns the list of backup paths created (for reporting).
 //
 // No rollback on partial failure. atomicWrite is atomic per file
@@ -131,6 +136,18 @@ func applyChanges(w io.Writer, changes []FileChange) ([]string, error) {
 	var backups []string
 	for _, c := range changes {
 		if !c.Changed() {
+			continue
+		}
+		if c.CreateOnly {
+			created, err := createFile(c.Path, c.NewTxt)
+			if err != nil {
+				return backups, err
+			}
+			if created {
+				fmt.Fprintf(w, "  wrote %s (new)\n", c.Path)
+			} else {
+				fmt.Fprintf(w, "  %s: created meanwhile, left as it is\n", c.Path)
+			}
 			continue
 		}
 		bak, err := atomicWrite(c.Path, c.NewTxt)
