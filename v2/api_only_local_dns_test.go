@@ -366,7 +366,11 @@ func TestAnAgentWithoutDNSHasItsSignerReleaseAWithheldZone(t *testing.T) {
 				t.Fatalf("the signer has %+v, want the agent's KEYSTATE \"acting\" (no copy: %v)", sig, !tc.handOver)
 			}
 			// as the signer's message handler takes it, and its turn of the
-			// zone's role follows
+			// zone's role follows. SignerMsgHandler passes an "acting" signal
+			// with a sender, as checked above, to signerTakeHandover unchanged;
+			// the test calls it itself, since the rig's conf is not the signer
+			// bridge's. Should the handler come to filter or change the signal
+			// first, this test does not see it.
 			r.conf.signerTakeHandover(sig)
 			if _, held := actingHeld.Load().get(tc.zone); held != tc.handOver {
 				t.Errorf("the signer holds a hand-over: %v, want %v", held, tc.handOver)
