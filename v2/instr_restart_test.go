@@ -277,6 +277,116 @@ func TestAZoneAddedAgainWaitsAfresh(t *testing.T) {
 	}
 }
 
+// A zone pruned while the restart rule looks at it, between rolesHeld and
+// restartWaitSince, as a status request can be (CodeRabbit on #381): the
+// rule puts no wait back with the time it was asked at, so the zone added
+// again waits afresh, and does not take the newest a leaving timeout after
+// that time.
+func TestAPruneWhileTheRuleLooksPutsNoWaitBack(t *testing.T) {
+	p := newThawRig(t, "racing.restart.example.", "")
+	p.noRecord(p.n, freezeAt(t, 92, "none", "", ""))
+	zd, ok := tdns.Zones.Get(p.zone)
+	if !ok {
+		t.Fatal("the zone is not among tdns's zones")
+	}
+	pruned := false
+	restartWaitHook = func(zone string) {
+		if pruned || !core.EqualNames(zone, p.zone) {
+			return
+		}
+		pruned = true
+		was := zd.Options[tdns.OptMultiProvider]
+		zd.Options[tdns.OptMultiProvider] = false // the zone left the configuration
+		p.conf.pruneInstructions()
+		zd.Options[tdns.OptMultiProvider] = was
+	}
+	t.Cleanup(func() { restartWaitHook = nil })
+	asked := time.Now()
+	p.conf.restartView(p.zone, asked)
+	if !pruned {
+		t.Fatal("precondition: the rule did not reach the wait")
+	}
+	if p.store.keeps(p.zone) {
+		t.Fatal("the serials of a zone that left the configuration are kept")
+	}
+	b := &p.conf.InternalMp.thaws
+	b.mu.Lock()
+	since, kept := b.restartWaits[canonicalName(p.zone)]
+	b.mu.Unlock()
+	if kept {
+		t.Errorf("a wait put back for a pruned zone, since %s", since.Format(time.TimeOnly))
+	}
+	p.store.Note(p.zone, p.n, nil)
+	p.store.Note(p.zone, freezeAt(t, 92, "none", "", ""), nil)
+	later := asked.Add(leavingTimeoutFor(p.conf.MpConfig()) + time.Second)
+	if v, _ := p.conf.restartView(p.zone, later); v.take != nil || len(v.waits) == 0 {
+		t.Errorf("added again, a leaving timeout after the status request: take %v, waits %q", v.take, v.waits)
+	}
+}
+
+// With no voting member under the newest serial, the other voting members'
+// word counts like the leader's before the newest is taken (the project
+// owner, 2026-12-08, on merging #360 into #381). Held: 41, under which a and
+// b vote, and 92, with no voting member; b leads nothing by the election
+// records. X: b tells 41 and nobody tells 92: 41 is taken at once, not after
+// the wait for the fleet. Y: b tells 41 and n, with no role under either,
+// tells 92: 41 is taken, not 92. S: 42, under which a and n vote, is held
+// too, and n's telling of 42 was not heard lately: it stops 41 as #360's
+// rule has it, so nothing is taken while the rule waits; the stamps as heard
+// count, not only those heard within the leaving timeout.
+func TestTheVotersWordComesBeforeANewestWithNoVotingMember(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		take uint32
+	}{
+		{name: "X", take: 41},
+		{name: "Y", take: 41},
+		{name: "S"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newThawRig(t, strings.ToLower(c.name)+".voters.novoter.restart.example.", "")
+			none := freezeAt(t, 92, "none", "", "")
+			switch c.name {
+			case "S":
+				older := freezeAt(t, 42, "y", "a,n", "")
+				r.noRecord(r.n, older, none)
+				r.hear(roleB, tells(r.n, none), true)
+				r.hear(roleN, tells(older, none), true)
+				r.stamps.mu.Lock()
+				r.stamps.kept[canonicalName(roleN)].ZoneHeard[r.zone] = time.Now().Add(-2 * leavingTimeoutFor(r.conf.MpConfig()))
+				r.stamps.mu.Unlock()
+			default:
+				r.noRecord(r.n, none)
+				r.hear(roleB, tells(r.n, none), true)
+				if c.name == "Y" {
+					r.hear(roleN, tells(none, none), true)
+				}
+			}
+			v, ok := r.conf.restartView(r.zone, time.Now())
+			if !ok {
+				t.Fatal("no view")
+			}
+			switch {
+			case c.take == 0 && v.take != nil:
+				t.Errorf("%d taken (%s)", v.take.Serial, v.from)
+			case c.take == 0 && len(v.waits) == 0:
+				t.Errorf("nothing taken and nothing waited for: %s", v.line())
+			case c.take != 0 && (v.take == nil || v.take.Serial != c.take):
+				t.Errorf("want %d taken, the view takes %+v: %s", c.take, v.take, v.line())
+			case c.take != 0 && v.from != knownFromRecords:
+				t.Errorf("%d taken from %q, want %q", c.take, v.from, knownFromRecords)
+			}
+			if c.take == 0 {
+				return
+			}
+			r.conf.thawTurn(r.zone)
+			if r.known() != c.take {
+				t.Errorf("after the turn: known %d, want %d", r.known(), c.take)
+			}
+		})
+	}
+}
+
 // A member with no record does not take the active serial of a member that
 // neither leads nor votes under it.
 func TestAMemberWithNoRecordIgnoresAnotherMembersActive(t *testing.T) {
