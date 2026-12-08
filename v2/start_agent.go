@@ -63,11 +63,11 @@ func (conf *Config) StartMPAgent(ctx context.Context, apirouter *mux.Router) err
 	// initialization fails, crash early rather than get nil panics later.
 	imrActive := conf.Config.Imr.Active == nil || *conf.Config.Imr.Active
 	if imrActive {
-		if err := conf.Config.InitImrEngine(ctx, true); err != nil {
+		if err := conf.Config.InitImrEngine(ctx); err != nil {
 			log.Fatalf("IMR initialization failed: %v", err)
 		}
 		tdns.StartEngine(&tdns.Globals.App, "ImrEngine", func() error {
-			return conf.Config.ImrEngine(ctx, true)
+			return conf.Config.ImrEngine(ctx)
 		})
 		conf.warnWhileDnssecNotEnforced(ctx, lgAgent)
 	} else {
@@ -237,15 +237,22 @@ func (conf *Config) StartMPAgent(ctx context.Context, apirouter *mux.Router) err
 	return nil
 }
 
+// keySetupNoOption is keySetupApplies' answer for a zone whose parentsync
+// option is off: one not loaded yet, or one whose owner syncs it.
+const keySetupNoOption = "zone does not have OptParentSync, skipping"
+
 // keySetupApplies: the leader's key setup is for a zone whose parentsync
 // option is on and in which this agent votes. A group's election makes its
 // winner the leader of every zone of the group; since step 8 the winner
 // votes in each of them, and the test guards against a leader record that
 // names this agent for a zone it does not vote in. For such a zone it looks
 // up no parent and asks no peer for the key.
+//
+// For a zone with no parentsync option it answers keySetupNoOption: the
+// option it read, which the leader's set-up notes a skip by (#407).
 func keySetupApplies(zd *MPZoneData, self AgentId) (bool, string) {
 	if !zd.Options[tdns.OptParentSync] {
-		return false, "zone does not have OptParentSync, skipping"
+		return false, keySetupNoOption
 	}
 	if !votesInZone(ZoneName(zd.ZoneName), self) {
 		return false, "this agent does not vote in the zone; no key setup for it"
@@ -404,6 +411,13 @@ func (conf *Config) setUpLeaderElection(ctx context.Context, mp *MultiProviderCo
 		}
 		conf.requestDelegationSync(ctx, string(zone), "the zone joined a provider group this agent leads")
 		return nil
+	})
+	// A lead taken before a zone's first load, from gossip after a restart
+	// inside the lease or by an election, skips the zone's key set-up: the
+	// zone has no parentsync option until its first load reads HSYNCPARAM.
+	// The first load runs that set-up, and asks for the sync (#407).
+	lem.SetOnSkippedKeySetup(func(zone ZoneName) error {
+		return conf.runSkippedKeySetup(ctx, zone)
 	})
 	// HSYNC3 added to a zone this agent leads, which says pubkey, adds the
 	// at-ns location: the KEY goes there too, with no new lead. While the

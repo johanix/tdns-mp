@@ -44,9 +44,15 @@ type MPTransportBridge struct {
 	agentRegistry *AgentRegistry
 	msgQs         *MsgQs
 
-	// keyAsks: the zone SIG(0) key requests out, whose answers are let in
-	// (keyHandOverAdmits)
+	// keyAsks: the requests out for a zone's SIG(0) key or a serial of its
+	// instructions, whose answers are let in (keyHandOverAdmits)
 	keyAsks keyAskTable
+	// rollKEYs: the new KEY of each roll of a zone's SIG(0) key this agent
+	// runs, and its recipients' final words (plan S17a)
+	rollKEYs rollKEYBook
+	// keyPurges: the drops of KEYs held under another name asked of this
+	// agent's combiner, until they are made (plan S17a)
+	keyPurges keyPurgeBook
 
 	// catchUp is the agent's catch-up tracker (catchup.go), as
 	// conf.InternalMp.CatchUp; nil on every other role.
@@ -494,7 +500,13 @@ func NewMPTransportBridge(cfg *MPTransportBridgeConfig) (*MPTransportBridge, err
 					removed = append(slices.Clip(removed), rr)
 				}
 			}
+			// its word on the drop of a KEY held under another name (plan
+			// S17a), which no other peer can give; only now is it final
+			tm.keyPurges.heard(distributionID, status.String(), c.Message, notYet)
 		}
+		// a recipient's word on a roll's new KEY (plan S17a); a word the
+		// hand-over sends again has gone no further than the above
+		tm.rollKEYs.heard(distributionID, senderID, status.String(), c.Message, notYet)
 		if notYet {
 			tm.noteNotYetAfter(ZoneName(zone), AgentId(senderID), distributionID, instr, notYetWait(c.Message))
 		}
@@ -1395,6 +1407,8 @@ func (tm *MPTransportBridge) routeKeystateMessage(msg *transport.IncomingMessage
 		Rollover:   payload.Rollover,
 		WaitsOn:    payload.WaitsOn,
 		Hold:       payload.Hold,
+		Signs:      payload.Signs,
+		Withheld:   payload.Withheld,
 		seq:        keystateInventorySeq.Add(1),
 	}
 	// a signer that runs the zone's key lifecycle gets what the other

@@ -6,8 +6,8 @@
  * Cmd is exported for registration from cmd/mpcli/shared_cmds.go.
  * Both the role-specific logic (types, YAML parsers, interview
  * flow, templates) and the generic plumbing (prompts, diff,
- * atomic write, live-ping, generation of JOSE/TLS/apikey) live
- * here in this package.
+ * atomic write, live-ping over the local admin socket, generation
+ * of JOSE keys and TLS certificates) live here in this package.
  */
 package configure
 
@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"strconv"
 
 	"github.com/spf13/cobra"
 )
@@ -30,16 +29,29 @@ optionally, tdns-mpauditor under /etc/tdns/, plus the example
 zone mptest.example. that the generated stack loads, signs
 and serves.
 
+tdns-mpcli reaches each daemon, as root on this host, over the
+local admin socket its config names: the generated CLI config
+has one entry per daemon (signer, combiner, agent, auditor),
+naming the daemon's config. No API keys, no certificate pins.
+
 Safe to re-run: existing values become the prompt defaults,
 and existing keys, certificates and the example zone file
-are left alone. Live servers must be explicitly confirmed
-before their config is replaced.`,
+are left alone. Live servers (those that answer a ping on
+their local admin socket) must be explicitly confirmed before
+their config is replaced.
+
+tdns-mpcli.yaml is written only when it does not exist yet.
+Once it does, "tdns-mpcli config add" and "config update"
+maintain it, and configure leaves it alone.`,
 	RunE: runConfigureCmd,
 }
 
 func runConfigureCmd(cmd *cobra.Command, args []string) error {
 	return Run(Spec{
 		Paths: allConfigPaths(),
+		// config add and config update maintain it once it exists:
+		// replacing it would undo what they wrote.
+		CreateOnly: []string{pathMpcli},
 
 		ReadExisting: func() (any, error) {
 			return readExistingCoordinated()
@@ -50,11 +62,7 @@ func runConfigureCmd(cmd *cobra.Command, args []string) error {
 		},
 
 		RenderAll: func(state any) (map[string]string, error) {
-			cv, err := materialiseApiKeys(state.(CoordinatedValues))
-			if err != nil {
-				return nil, err
-			}
-			return renderAll(cv)
+			return renderAll(state.(CoordinatedValues))
 		},
 
 		LiveTargets: func(state any) []LiveTarget {
@@ -67,53 +75,18 @@ func runConfigureCmd(cmd *cobra.Command, args []string) error {
 	})
 }
 
-// materialiseApiKeys fills in any missing API keys so the
-// template render has something to interpolate.
-func materialiseApiKeys(cv CoordinatedValues) (CoordinatedValues, error) {
-	var err error
-	if cv.Agent.ApiKey, err = EnsureApiKey(cv.Agent.ApiKey); err != nil {
-		return cv, err
-	}
-	if cv.Signer.ApiKey, err = EnsureApiKey(cv.Signer.ApiKey); err != nil {
-		return cv, err
-	}
-	if cv.Combiner.ApiKey, err = EnsureApiKey(cv.Combiner.ApiKey); err != nil {
-		return cv, err
-	}
-	if cv.Auditor.Identity != "" {
-		if cv.Auditor.ApiKey, err = EnsureApiKey(cv.Auditor.ApiKey); err != nil {
-			return cv, err
-		}
-	}
-	return cv, nil
-}
-
-// liveTargetsFor builds the LiveTarget list for the three
-// running-daemon roles. mpcli itself is not a server. The
-// live-ping happens from the same host, so InternalIP is the
-// correct dial target (matches what the daemons bind to).
+// liveTargetsFor lists the daemons whose configs the flow may
+// replace, for the live-server gate. mpcli itself is not a server.
+// Each is probed on the local admin socket its config on disk names
+// (the running daemon's), so the paths are the configs themselves.
 func liveTargetsFor(cv CoordinatedValues) []LiveTarget {
-	ip := cv.Global.InternalIP
-	mk := func(role, path string, port int, apiKey string) LiveTarget {
-		url := ""
-		if ip != "" {
-			url = "https://" + net.JoinHostPort(ip, strconv.Itoa(port)) + "/api/v1"
-		}
-		return LiveTarget{
-			Role:      role,
-			Path:      path,
-			BaseURL:   url,
-			APIKey:    apiKey,
-			HasConfig: apiKey != "",
-		}
-	}
 	targets := []LiveTarget{
-		mk("mpagent", pathMpagent, agentApiPort, cv.Agent.ApiKey),
-		mk("mpsigner", pathMpsigner, signerApiPort, cv.Signer.ApiKey),
-		mk("mpcombiner", pathMpcombiner, combinerApiPort, cv.Combiner.ApiKey),
+		{Role: "mpagent", Path: pathMpagent},
+		{Role: "mpsigner", Path: pathMpsigner},
+		{Role: "mpcombiner", Path: pathMpcombiner},
 	}
 	if cv.Auditor.Identity != "" {
-		targets = append(targets, mk("mpauditor", pathMpauditor, auditorApiPort, cv.Auditor.ApiKey))
+		targets = append(targets, LiveTarget{Role: "mpauditor", Path: pathMpauditor})
 	}
 	return targets
 }

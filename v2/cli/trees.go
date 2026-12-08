@@ -16,6 +16,10 @@
  * this package's. A *cobra.Command has exactly one parent, so a second tree
  * has to be a second instantiation -- but it is not a second DEFINITION.
  *
+ * The config subtree is built for the daemon type (kind), not the role:
+ * an instance's role is its own name, and tdns decides by the type which
+ * commands the subtree has (an agent has no transport-signal).
+ *
  * Keystore and truststore are added last, by the rule tdns follows: their
  * --help text embeds the supported-algorithm list at construction time, so
  * they must not be built before the binary's init() has registered its
@@ -53,10 +57,9 @@ func NewAgentTree(use, role string) *cobra.Command {
 
 	c.AddCommand(
 		tdnscli.NewPingCmd(role),
-		tdnscli.NewStopCmd(role),
 		tdnscli.NewDaemonCmd(role),
 		tdnscli.NewDebugCmd(role, debugAgentLeaves(kind)...),
-		tdnscli.NewConfigCmd(role),
+		tdnscli.NewConfigCmdFor(role, kind),
 		NewKeysCmd(kind),
 		newAgentDistribCmd(kind),
 		newAgentTransactionCmd(kind),
@@ -74,6 +77,7 @@ func NewAgentTree(use, role string) *cobra.Command {
 		tdnscli.NewKeystoreCmd(role),
 		tdnscli.NewTruststoreCmd(role),
 	)
+	c.AddCommand(tdnscli.NewClientCmd(role))
 	return c
 }
 
@@ -86,7 +90,6 @@ func NewCombinerTree(use, role string) *cobra.Command {
 
 	c.AddCommand(
 		tdnscli.NewPingCmd(role),
-		tdnscli.NewStopCmd(role),
 		tdnscli.NewDaemonCmd(role),
 		tdnscli.NewDebugCmd(role),
 		combinerConfigCmd(role, kind),
@@ -102,6 +105,7 @@ func NewCombinerTree(use, role string) *cobra.Command {
 		newRouterCmd(kind),
 		NewGossipCmd(kind),
 	)
+	c.AddCommand(tdnscli.NewClientCmd(role))
 	return c
 }
 
@@ -112,7 +116,7 @@ func NewCombinerTree(use, role string) *cobra.Command {
 // (tdns's) was unreachable; now reload and reload-zones are reachable and
 // status keeps the behaviour it had.
 func combinerConfigCmd(role, kind string) *cobra.Command {
-	c := tdnscli.NewConfigCmd(role)
+	c := tdnscli.NewConfigCmdFor(role, kind)
 	c.Short = "Runtime introspection of the combiner's multi-provider config; config and zone reload"
 	for _, sub := range c.Commands() {
 		if sub.Name() == "status" {
@@ -125,11 +129,14 @@ func combinerConfigCmd(role, kind string) *cobra.Command {
 
 // NewSignerTree builds a tdns-mpsigner command tree targeting one instance.
 //
-// The canonical signer tree additionally carries tdns's static AuthCmd and
-// ReportCmd and this package's RootKeysCmd and JwtCmd (see
-// cmd/mpcli/shared_cmds.go). They are package-level vars, so they can hang
-// off one tree only, and they are offline tools or (auth) target a
-// tdns-auth this CLI has no client for; an instance tree does without them.
+// The canonical signer tree additionally carries tdns's static ReportCmd and
+// this package's RootKeysCmd and JwtCmd (see cmd/mpcli/shared_cmds.go). They
+// are package-level vars, so they can hang off one tree only, and none of
+// them is an API client of a daemon; an instance tree does without them.
+//
+// No signer tree has an auth subtree. tdns's AuthCmd aims at a tdns-auth,
+// which tdns-mpcli does not drive, and what the mp signer serves of it
+// (ping, daemon, zone) is in the tree already.
 func NewSignerTree(use, role string) *cobra.Command {
 	const kind = "signer"
 	c := treeRoot(use, role, kind, "tdns-mpsigner")
@@ -137,10 +144,9 @@ func NewSignerTree(use, role string) *cobra.Command {
 
 	c.AddCommand(
 		tdnscli.NewPingCmd(role),
-		tdnscli.NewStopCmd(role),
 		tdnscli.NewDaemonCmd(role),
 		tdnscli.NewDebugCmd(role),
-		tdnscli.NewConfigCmd(role),
+		tdnscli.NewConfigCmdFor(role, kind),
 		tdnscli.NewZoneCmd(role, newSignerZoneMPListCmd(kind)),
 		NewPeerCmd(kind),
 		newRouterCmd(kind),
@@ -151,6 +157,7 @@ func NewSignerTree(use, role string) *cobra.Command {
 		tdnscli.NewTruststoreCmd(role),
 		newSignerKeyCmd(),
 	)
+	c.AddCommand(tdnscli.NewClientCmd(role))
 	return c
 }
 
@@ -190,10 +197,9 @@ func NewAuditorTree(use, role string) *cobra.Command {
 
 	c.AddCommand(
 		tdnscli.NewPingCmd(role),
-		tdnscli.NewStopCmd(role),
 		tdnscli.NewDaemonCmd(role),
 		tdnscli.NewDebugCmd(role),
-		tdnscli.NewConfigCmd(role),
+		tdnscli.NewConfigCmdFor(role, kind),
 		NewGossipCmd(kind),
 		peer,
 		tdnscli.NewZoneCmd(role, newAuditorZoneMPListCmd(kind)),
@@ -208,6 +214,7 @@ func NewAuditorTree(use, role string) *cobra.Command {
 		tdnscli.NewKeystoreCmd(role),
 		tdnscli.NewTruststoreCmd(role),
 	)
+	c.AddCommand(tdnscli.NewClientCmd(role))
 	return c
 }
 

@@ -6,14 +6,12 @@ package tdnsmp
 
 import (
 	"encoding/json"
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/johanix/tdns-mp/v2/hsync"
 	"github.com/johanix/tdns-transport/v2/transport"
-	tdns "github.com/johanix/tdns/v2"
 	core "github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
 )
@@ -87,7 +85,6 @@ type Agent struct {
 	*hsync.Peer // ID, Mu, Zones, Deferred, ApiMethod, DnsMethod, IsInfraPeer, LastState
 
 	InitialZone ZoneName
-	Api         *AgentApi
 	ErrorMsg    string // why the registry could not complete this agent, if it could not
 }
 
@@ -251,15 +248,6 @@ func (ar *AgentRegistry) removePeerView(peer *hsync.Peer) {
 // existing DeferredAgentTask call sites (END.1 / E1.a). Same shape (Precondition
 // / Action / Desc); the alias dedupes the type.
 type DeferredAgentTask = hsync.DeferredTask
-
-type AgentApi struct {
-	Name       string
-	Client     *http.Client
-	BaseUrl    string
-	ApiKey     string
-	Authmethod string
-	ApiClient  *tdns.ApiClient
-}
 
 type AgentRegistry struct {
 	// *hsync.Registry is the engine-owned peer map + protocol methods

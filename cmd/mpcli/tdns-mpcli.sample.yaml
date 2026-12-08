@@ -1,12 +1,25 @@
 # TDNS MP CLI Configuration (sample)
 #
 # tdns-mpcli is the management CLI for the tdns-mp daemons. Each
-# apiservers entry is one daemon. The names below are the lookup keys of
-# the built-in command words:
-#   tdns-mpcli signer ...    → tdns-mpsigner
-#   tdns-mpcli combiner ...  → tdns-mpcombiner
-#   tdns-mpcli agent ...     → tdns-mpagent
-#   tdns-mpcli auditor ...   → tdns-mpauditor
+# apiservers entry is one daemon, and its name is the command word that
+# reaches it:
+#   tdns-mpcli signer ...    → the entry named signer   (tdns-mpsigner)
+#   tdns-mpcli combiner ...  → the entry named combiner (tdns-mpcombiner)
+#   tdns-mpcli agent ...     → the entry named agent    (tdns-mpagent)
+#   tdns-mpcli auditor ...   → the entry named auditor  (tdns-mpauditor)
+# The old names (tdns-mpsigner and so on) are refused: rename the entry.
+#
+# config-file: is the daemon's own config. tdns-mpcli, run as root on the
+# daemon's host, reaches the daemon over the local admin socket that
+# config names (by default /var/run/tdns/<its path>.sock), with no key or
+# certificate. config-file: is also what "... config check" reads, and
+# what "... daemon start, stop and restart" act on. With no entry, only
+# "... config check" goes on: it reads the daemon's default config
+# (/etc/tdns/tdns-mpsigner.yaml and so on). Every command that talks to
+# the daemon refuses, with the config add that makes the entry: daemon
+# start, stop and restart, and "... client ..." unless --daemon-config
+# names the daemon's config.
+# command: is what "... daemon start" runs.
 #
 # A SECOND (third, ...) instance of a daemon kind gets an entry with a
 # "role:" field. Its "name" becomes both the command word and the lookup
@@ -14,11 +27,12 @@
 #   tdns-mpcli p2-agent ping → the entry named p2-agent (role: agent)
 # See the commented entry at the end of apiservers below.
 #
-# config-file: is the daemon's own config, read by "... config check" and
-# "... keys"; command: is what "... daemon start" runs.
-#
 # The config file: --config, else $TDNS_MPCLI_CONFIG, else
-# /etc/tdns/tdns-mpcli.yaml. `tdns-mpcli configure` generates one.
+# /etc/tdns/tdns-mpcli.yaml. "tdns-mpcli config add <daemon-config>"
+# adds an entry (as root, on the daemon's host) and creates the file if
+# need be; "config list", "config check" and "config update" show, check
+# and change the entries. "tdns-mpcli configure" writes the file only
+# when it does not exist yet.
 
 # Pull in shared algorithm enrichment data so that
 # `signer keystore dnssec algorithms` prints the rich table (sizes,
@@ -29,43 +43,29 @@ include:
    - /etc/tdns/algorithms.yaml
 
 apiservers:
-   - name:         tdns-mpsigner
-     baseurl:      https://127.0.0.1:7053/api/v1
-     apikey:       change-me-to-something-secret
-     authmethod:   X-API-Key
+   - name:         signer
      config-file:  /etc/tdns/tdns-mpsigner.yaml
      command:      /usr/local/libexec/tdns-mpsigner
 
-   - name:         tdns-mpcombiner
-     baseurl:      https://127.0.0.1:7055/api/v1
-     apikey:       change-me-to-something-secret
-     authmethod:   X-API-Key
+   - name:         combiner
      config-file:  /etc/tdns/tdns-mpcombiner.yaml
      command:      /usr/local/libexec/tdns-mpcombiner
 
-   - name:         tdns-mpagent
-     baseurl:      https://127.0.0.1:7054/api/v1
-     apikey:       change-me-to-something-secret
-     authmethod:   X-API-Key
+   - name:         agent
      config-file:  /etc/tdns/tdns-mpagent.yaml
      command:      /usr/local/libexec/tdns-mpagent
 
-   - name:         tdns-mpauditor
-     baseurl:      https://127.0.0.1:7056/api/v1
-     apikey:       change-me-to-something-secret
-     authmethod:   X-API-Key
+   - name:         auditor
      config-file:  /etc/tdns/tdns-mpauditor.yaml
      command:      /usr/local/libexec/tdns-mpauditor
 
    # A second agent instance, addressed as "tdns-mpcli p2-agent ...".
    # role: picks the command tree (agent | combiner | signer | auditor);
    # the name must not be one of those four words, nor "version",
-   # "configure", "show-cmds", "help" or "completion".
+   # "configure", "config", "client", "show-cmds", "help" or
+   # "completion".
    # - name:         p2-agent
    #   role:         agent
-   #   baseurl:      https://127.0.0.1:7254/api/v1
-   #   apikey:       change-me-to-something-secret
-   #   authmethod:   X-API-Key
    #   config-file:  /etc/tdns/p2/tdns-mpagent.yaml
    #   command:      /usr/local/libexec/tdns-mpagent
 

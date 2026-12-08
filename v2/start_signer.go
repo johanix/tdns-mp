@@ -84,7 +84,7 @@ func (conf *Config) StartMPSigner(ctx context.Context, apirouter *mux.Router) er
 	// KSK waits.
 	if want, why := conf.signerResolverWanted(); want {
 		tdns.StartEngine(&tdns.Globals.App, "ImrEngine", func() error {
-			return conf.Config.ImrEngine(ctx, true)
+			return conf.Config.ImrEngine(ctx)
 		})
 	} else if why != "" {
 		lgSigner.Warn("key lifecycle: no resolver in this signer; a retired KSK of an owned zone will wait for the operator", "why", why)
@@ -127,6 +127,7 @@ func (conf *Config) StartMPSigner(ctx context.Context, apirouter *mux.Router) er
 		// holds, and the agent hands it what it does not (plan S11)
 		go conf.reportSignerStart(ctx)
 	}
+	go conf.runSignerRoles(ctx)
 
 	tdns.StartEngineNoError(&tdns.Globals.App, "SignerMsgHandler",
 		func() { SignerMsgHandler(ctx, conf, conf.InternalMp.MsgQs) })

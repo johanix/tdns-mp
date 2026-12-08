@@ -380,6 +380,13 @@ type InternalMpConf struct {
 	// that run in this process, and what the hold of the leader's sync for
 	// the key needs besides (step 7b, key_hold.go).
 	keyPolls keyPollBook
+	// sig0Rolls: the passes of the leader's rolls of a zone's SIG(0) key
+	// that run (plan S17a, parentsync_roll.go); rollParent stands in for the
+	// parent in a test. Nil asks the parent through tdns.
+	sig0Rolls  rollBook
+	rollParent rollParent
+	// keyTrust: the parent's word a KEY drop waits for (parentsync_roll.go)
+	keyTrust keyTrustBook
 	// ownReads counts the re-reads of the agents' own state under way
 	// (own_read.go), until each has handed its answer back.
 	ownReads sync.WaitGroup
@@ -405,7 +412,17 @@ type InternalMpConf struct {
 	// reconciles: what the agent and the auditor keep of their zones'
 	// reconciliations in memory (reconcile.go).
 	reconciles reconcileBook
+	// ownersNSLogged is when each report of the owner's NS RRset was last
+	// logged (nsmgmt.go); the data engine's.
+	ownersNSLogged map[string]time.Time
 	// transfers: the agent's transfer confirmations for a server role's
 	// step (server_role.go).
 	transfers transferBook
+	// signerAdds is what the agent has looked up for a signer's addition, and
+	// signerRoles the signer's side of it (plan S18b).
+	signerAdds  signerAddBook
+	signerRoles signerRoleBook
+	// servedKeys is what the signer has seen the servers of a zone it does not
+	// sign yet serve its DNSKEY RRset with (E5).
+	servedKeys servedKeysBook
 }
