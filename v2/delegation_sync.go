@@ -59,9 +59,19 @@ func (hdb *HsyncDB) handleDelegationSyncRequest(ctx context.Context, notifyq cha
 		// The bootstrap goes to the parent's UPDATE target. A parent
 		// that advertises none is told once, as a warning, and the
 		// setup ends here with no error; it is looked at again
-		// quietly (parent_offer.go). Nothing known: the setup runs.
-		if off, oerr := conf.parentOfferOf(ctx, zd, hdb.KeyDB); oerr == nil && !conf.noteUpdateOffer(ds.ZoneName, off, true) {
-			return
+		// quietly (parent_offer.go). A parent that offers no scheme
+		// at all gets the one warning such a parent gets, the one the
+		// sync after this setup would give as well (noteParentOffer),
+		// and none for the UPDATE scheme besides it. Nothing known:
+		// the setup runs.
+		if off, oerr := conf.parentOfferOf(ctx, zd, hdb.KeyDB); oerr == nil {
+			if !off.update && !off.usable {
+				conf.noteParentOffer(ds.ZoneName, off, true)
+				return
+			}
+			if !conf.noteUpdateOffer(ds.ZoneName, off, true) {
+				return
+			}
 		}
 		err := zd.DelegationSyncSetup(ctx, hdb.KeyDB)
 		if err != nil {

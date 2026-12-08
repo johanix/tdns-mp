@@ -367,6 +367,32 @@ func TestOnlyAnEmptyPlanIsTakenForNoUsableScheme(t *testing.T) {
 	}
 }
 
+// A setup and the sync after it, for a parent that publishes no DSYNC at
+// all: the identity loop queues both when its own look at the parent fails.
+// The parent gets the one warning a parent with no usable scheme gets, from
+// whichever looks first, and no second one for the UPDATE scheme: there is
+// no other scheme to go on through.
+func TestASetupForAParentWithNoSchemeAtAllAddsNoWarning(t *testing.T) {
+	logs := zonesLog(t)
+	r := noSchemeSingleRig(t, "noscheme.single.example.", nil)
+	r.q <- tdns.DelegationSyncRequest{Command: "DELEGATION-SYNC-SETUP", ZoneName: r.mpzd.ZoneName, ZoneData: r.mpzd.ZoneData}
+	if st := r.explicitSync(t); st.Error || !st.NothingSent {
+		t.Errorf("the sync after the setup: error %v %q, nothing sent %v; want no error and nothing sent", st.Error, st.ErrorMsg, st.NothingSent)
+	}
+	if n := logLines(t, logs, "WARN", ""); n != 1 {
+		t.Errorf("%d warnings for one parent with no DSYNC, want 1\n%s", n, logs)
+	}
+	if n := logLines(t, logs, "WARN", msgNoScheme); n != 1 {
+		t.Errorf("the no-scheme warning was logged %d times, want once\n%s", n, logs)
+	}
+	if n := logLines(t, logs, "ERROR", ""); n != 0 {
+		t.Errorf("%d ERROR lines\n%s", n, logs)
+	}
+	if n := r.parent.updatesSeen(); n != 0 {
+		t.Errorf("the parent got %d UPDATEs (a bootstrap), want none", n)
+	}
+}
+
 // The SIG(0) setup of a zone that is not multi-provider, for a parent that
 // advertises no UPDATE target: one warning, no ERROR, and no key bootstrap
 // is tried, however often the setup is asked for.
