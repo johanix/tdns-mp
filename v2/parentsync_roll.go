@@ -1037,7 +1037,8 @@ func (conf *Config) dropOtherKEYs(ctx context.Context, zdr *ZoneDataRepo, zone Z
 			tm.keyPurges.forget(zone, id)
 			continue
 		}
-		if tm.keyPurges.taken(zone, id) {
+		keys := keyRRIDs(od.RRtypes.GetOnlyRRSet(dns.TypeKEY).RRs)
+		if tm.keyPurges.taken(zone, id, keys) {
 			od.RRtypes.Delete(dns.TypeKEY)
 			zdr.removeTracking(zone, id, dns.TypeKEY)
 			tm.keyPurges.forget(zone, id)
@@ -1047,7 +1048,7 @@ func (conf *Config) dropOtherKEYs(ctx context.Context, zdr *ZoneDataRepo, zone Z
 		if !held {
 			continue
 		}
-		distID, due := tm.keyPurges.due(zone, id, every)
+		distID, due := tm.keyPurges.due(zone, id, keys, every)
 		if !due {
 			continue
 		}
@@ -1078,7 +1079,8 @@ func (conf *Config) dropOwnKEY(ctx context.Context, zdr *ZoneDataRepo, zone Zone
 		tm.keyPurges.forget(zone, self)
 		return
 	}
-	if tm.keyPurges.taken(zone, self) {
+	keys := keysBeside(zone, leaderKEY)
+	if tm.keyPurges.taken(zone, self, keys) {
 		if ar, ok := zdr.Repo.Get(zone); ok && ar != nil {
 			if od, ok := ar.Data.Get(self); ok && od != nil && od.RRtypes != nil {
 				od.RRtypes.Delete(dns.TypeKEY)
@@ -1091,7 +1093,7 @@ func (conf *Config) dropOwnKEY(ctx context.Context, zdr *ZoneDataRepo, zone Zone
 	if !w.trusted {
 		return
 	}
-	distID, due := tm.keyPurges.due(zone, self, every)
+	distID, due := tm.keyPurges.due(zone, self, keys, every)
 	if !due {
 		return
 	}
@@ -1131,7 +1133,8 @@ func (conf *Config) dropLeftoverKEYs(ctx context.Context, zdr *ZoneDataRepo, ar 
 	w := conf.keyTrustWord(ctx, zone, nil)
 	for _, id := range others {
 		od, _ := ar.Data.Get(id)
-		if tm.keyPurges.taken(zone, id) {
+		keys := keyRRIDs(od.RRtypes.GetOnlyRRSet(dns.TypeKEY).RRs)
+		if tm.keyPurges.taken(zone, id, keys) {
 			od.RRtypes.Delete(dns.TypeKEY)
 			zdr.removeTracking(zone, id, dns.TypeKEY)
 			tm.keyPurges.forget(zone, id)
@@ -1148,7 +1151,7 @@ func (conf *Config) dropLeftoverKEYs(ctx context.Context, zdr *ZoneDataRepo, ar 
 		if !w.trusted {
 			continue
 		}
-		distID, due := tm.keyPurges.due(zone, id, every)
+		distID, due := tm.keyPurges.due(zone, id, keys, every)
 		if !due {
 			continue
 		}
@@ -1311,6 +1314,23 @@ func publishesBeside(zone ZoneName, keys []dns.RR) bool {
 	})
 }
 
+// keysBeside are the key tags of the KEYs the apex of this agent's copy of
+// the zone publishes beside keys, in order: this agent's own, at a member
+// whose former lead's KEY stayed (dropOwnKEY).
+func keysBeside(zone ZoneName, keys []dns.RR) []uint16 {
+	var out []uint16
+	for _, k := range publishedKeys(zone) {
+		if !slices.ContainsFunc(keys, func(rr dns.RR) bool {
+			held, ok := rr.(*dns.KEY)
+			return ok && sameKey(held, k)
+		}) {
+			out = append(out, k.KeyTag())
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // retryKEYPurges: the tick's word on the KEYs held under another name than
 // the zone's leader's: those the combiner has dropped go from the data, and
 // the others are asked for again when due. On the engine's goroutine.
@@ -1379,7 +1399,8 @@ var sendKEYPurge = func(tm *MPTransportBridge, zone ZoneName, origin AgentId, di
 }
 
 // keyPurgeBook: the drops of KEYs held under another name this agent asked
-// its combiner for, and whether it has made them. A leaf lock.
+// its combiner for, of which KEY (its key tags), and whether it has made
+// them. A leaf lock.
 type keyPurgeBook struct {
 	mu   sync.Mutex
 	sent map[keyPurgeKey]*keyPurgeSent
@@ -1394,15 +1415,16 @@ type keyPurgeSent struct {
 	distID  string
 	at      time.Time
 	dropped bool
+	keys    []uint16 // the key tags of the KEY the drop was asked for
 }
 
 func purgeKey(zone ZoneName, origin AgentId) keyPurgeKey {
 	return keyPurgeKey{zone: canonZone(zone), origin: canonicalName(string(origin))}
 }
 
-// due books a new request for origin's drop, under a new distribution ID,
-// unless the combiner has made it or one went within every.
-func (b *keyPurgeBook) due(zone ZoneName, origin AgentId, every time.Duration) (string, bool) {
+// due books a new request for the drop of origin's KEY, keys, under a new
+// distribution ID, unless the combiner has made it or one went within every.
+func (b *keyPurgeBook) due(zone ZoneName, origin AgentId, keys []uint16, every time.Duration) (string, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.sent == nil {
@@ -1413,7 +1435,7 @@ func (b *keyPurgeBook) due(zone ZoneName, origin AgentId, every time.Duration) (
 		return "", false
 	}
 	distID := transport.GenerateDistributionID()
-	b.sent[k] = &keyPurgeSent{distID: distID, at: time.Now()}
+	b.sent[k] = &keyPurgeSent{distID: distID, at: time.Now(), keys: slices.Clone(keys)}
 	return distID, true
 }
 
@@ -1439,11 +1461,23 @@ func (b *keyPurgeBook) heard(distID, status, message string, notYet bool) {
 	}
 }
 
-func (b *keyPurgeBook) taken(zone ZoneName, origin AgentId) bool {
+// taken: the combiner has made the drop of origin's KEY keys. A drop it
+// made of another KEY, one origin held before this one reached this agent,
+// is forgotten, and this KEY is judged anew: else a newer KEY would go from
+// the data on the word on the older, while the combiner may hold it.
+func (b *keyPurgeBook) taken(zone ZoneName, origin AgentId, keys []uint16) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	s := b.sent[purgeKey(zone, origin)]
-	return s != nil && s.dropped
+	k := purgeKey(zone, origin)
+	s := b.sent[k]
+	if s == nil || !s.dropped {
+		return false
+	}
+	if !slices.Equal(s.keys, keys) {
+		delete(b.sent, k)
+		return false
+	}
+	return true
 }
 
 func (b *keyPurgeBook) forget(zone ZoneName, origin AgentId) {

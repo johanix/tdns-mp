@@ -783,6 +783,35 @@ func TestAKEYPurgeIsAskedForAgainUntilTheCombinerHasMadeIt(t *testing.T) {
 	}
 }
 
+// A drop the combiner made is of the KEY it was asked for: a newer KEY of
+// the same origin that reaches this agent before the next tick stays in its
+// data, and is asked to be dropped anew (CodeRabbit at 604aecc0,
+// parentsync_roll.go:1335, review body).
+func TestADropMadeIsOfTheKEYItWasAskedFor(t *testing.T) {
+	r := newKeyPurgeRig(t, "roll.purgerevision.example.")
+	r.conf.dropOtherKEYs(r.ctx, r.zdr, r.zone, r.them)
+	if len(r.sends) != 1 {
+		t.Fatalf("the combiner was asked %d times", len(r.sends))
+	}
+	r.conf.InternalMp.MPTransport.keyPurges.heard(r.sends[0], "SUCCESS", "", false)
+	newer := testSig0Key(t, newMPTestKeyDB(t), string(r.zone))
+	od := tdns.NewOwnerData(string(r.zone))
+	od.RRtypes.Set(dns.TypeKEY, core.RRset{RRs: []dns.RR{newer.key}})
+	r.ar.Set(earlierLeader, od)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if !r.holds(earlierLeader) {
+		t.Error("a newer KEY left the data on the word on the drop of the older")
+	}
+	if len(r.sends) != 2 || r.sends[1] == r.sends[0] {
+		t.Errorf("the drop of the newer KEY: %v", r.sends)
+	}
+	r.conf.InternalMp.MPTransport.keyPurges.heard(r.sends[len(r.sends)-1], "SUCCESS", "", false)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if r.holds(earlierLeader) {
+		t.Error("the newer KEY is kept after the combiner dropped it")
+	}
+}
+
 // The combiner's IGNORED on a drop sent under another serial is no final word:
 // the KEY stays in the member's data until the word on the drop sent again.
 func TestAWordNotFinalDoesNotDropTheKEY(t *testing.T) {
@@ -1366,7 +1395,7 @@ func TestALeadRegainedEndsTheDropOfItsOwnKEY(t *testing.T) {
 				t.Fatalf("the first step-down asked for %v, want %s's drop", r.sends, self)
 			}
 			book.heard(r.dists[0], "SUCCESS", "", false)
-			if !book.taken(r.zone, self) {
+			if !purgeDropped(book, r.zone, self) {
 				t.Fatal("the combiner's word on the drop is not booked")
 			}
 
@@ -1378,7 +1407,7 @@ func TestALeadRegainedEndsTheDropOfItsOwnKEY(t *testing.T) {
 			case "send":
 				r.conf.noteKeySent(r.zone, r.old.keyid, r.lem.LeadStart(r.zone), []string{"at-apex"})
 			}
-			if book.taken(r.zone, self) {
+			if purgeDropped(book, r.zone, self) {
 				t.Error("the drop of the lead it lost still stands in its lead")
 			}
 
@@ -1400,6 +1429,15 @@ func TestALeadRegainedEndsTheDropOfItsOwnKEY(t *testing.T) {
 			}
 		})
 	}
+}
+
+// purgeDropped: the book has the combiner's word that it made the drop of
+// origin's KEY, whatever KEY it was.
+func purgeDropped(b *keyPurgeBook, zone ZoneName, origin AgentId) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s := b.sent[purgeKey(zone, origin)]
+	return s != nil && s.dropped
 }
 
 // After a restart the combiner's own read can put the former leader's KEY in
