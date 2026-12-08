@@ -1277,11 +1277,6 @@ func (lem *LeaderElectionManager) electAtFirstLoad(zd *tdns.ZoneData) {
 	if !zd.Options[tdns.OptParentSync] && !zd.Options[tdns.OptMultiProvider] {
 		return
 	}
-	// The agent's own identity zone holds no election, whatever its
-	// options: it has no delegation sync (tdns-mp #391).
-	if sameName(zd.ZoneName, string(lem.localID)) {
-		return
-	}
 	zone := ZoneName(zd.ZoneName)
 	if zd.Options[tdns.OptParentSync] {
 		defer lem.skippedKeySetupAtFirstLoad(zone)
