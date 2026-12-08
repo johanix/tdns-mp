@@ -797,3 +797,80 @@ func TestAPurgeWhoseSignalKeyStaysIsNotTakenAsDone(t *testing.T) {
 		})
 	}
 }
+
+// apexKey says where a customer zone's KEY is at its apex: served, held
+// as the agent's contribution, and in the persisted contributions a
+// restart loads.
+func (c *consentCombiner) apexKey(zone string) (served, held, persisted bool) {
+	c.t.Helper()
+	mpzd, ok := Zones.Get(zone)
+	if !ok {
+		c.t.Fatalf("zone %s is not configured", zone)
+	}
+	served = len(servedNames(c.t, mpzd.ZoneData, zone, dns.TypeKEY)) > 0
+	mpzd.Lock()
+	if mpzd.MP != nil {
+		held = len(mpzd.MP.AgentContributions[consentAgent][zone][dns.TypeKEY].RRs) > 0
+	}
+	mpzd.Unlock()
+	all, err := LoadAllContributions(c.hdb)
+	if err != nil {
+		c.t.Fatalf("LoadAllContributions: %v", err)
+	}
+	persisted = len(all[zone][consentAgent][zone][dns.TypeKEY].RRs) > 0
+	return
+}
+
+// A drop of the agent's KEY whose at-apex removal is not saved is not told
+// as done until a retry has saved it. The first drop takes the KEY out of
+// memory, the save fails, and the drop answers FAILED. The retry finds
+// nothing left to change in memory: it saves the contributions all the
+// same and publishes the zone without the KEY, and only then answers ok.
+// Answered ok without that save, the KEY stayed in the saved
+// contributions, and a start put it back at the apex.
+func TestAPurgeWhoseApexKeyIsNotSavedIsNotTakenAsDone(t *testing.T) {
+	const zone = "apex.customer.example."
+	c := newConsentCombiner(t)
+	c.start(consentProviderZone, zone)
+	c.load(consentProviderZone, consentProviderText())
+	cust := c.load(zone, consentCustomerText(zone, true))
+	c.sendKey(zone)
+	if served, held, persisted := c.apexKey(zone); !served || !held || !persisted {
+		t.Fatalf("before the drop: the at-apex KEY: served=%v held=%v persisted=%v, want it published", served, held, persisted)
+	}
+
+	cust.Lock()
+	save := cust.MP.PersistContributions
+	cust.MP.PersistContributions = func(z, s string, contribs map[string]map[uint16]core.RRset) error {
+		return errors.New("the database is away")
+	}
+	cust.Unlock()
+	resp := c.purge(zone)
+	cust.Lock()
+	cust.MP.PersistContributions = save
+	cust.Unlock()
+	if resp.Status != "error" {
+		t.Errorf("a drop whose at-apex removal was not saved: %s: %s", resp.Status, resp.Message)
+	}
+	if _, held, persisted := c.apexKey(zone); held || !persisted {
+		t.Fatalf("the save did not fail as the test needs: held=%v persisted=%v, want held=false persisted=true", held, persisted)
+	}
+
+	if resp := c.purge(zone); resp.Status != "ok" {
+		t.Fatalf("the drop asked again: %s: %s", resp.Status, resp.Message)
+	}
+	if served, held, persisted := c.apexKey(zone); served || held || persisted {
+		t.Errorf("the drop asked again: the at-apex KEY: served=%v held=%v persisted=%v, want it nowhere", served, held, persisted)
+	}
+	if stored, err := GetPublishInstruction(c.hdb, zone, consentAgent); err != nil || stored != nil {
+		t.Errorf("the drop asked again: the stored instruction is %+v, err=%v; want none", stored, err)
+	}
+
+	// A start loads the saved contributions: the KEY does not come back.
+	c.start(consentProviderZone, zone)
+	c.load(consentProviderZone, consentProviderText())
+	c.load(zone, consentCustomerText(zone, true))
+	if served, held, persisted := c.apexKey(zone); served || held || persisted {
+		t.Errorf("a start after the drop: the at-apex KEY: served=%v held=%v persisted=%v, want it nowhere", served, held, persisted)
+	}
+}

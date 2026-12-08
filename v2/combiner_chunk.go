@@ -647,9 +647,12 @@ func (mpzd *MPZoneData) combinerApplyPublishInstruction(req *CombinerSyncRequest
 	if len(instr.Locations) == 0 {
 		// what is not taken back fails the request: a stored instruction
 		// would publish the KEY again at a reapply. The retry is newer, so
-		// the guard takes it, and it comes here again
+		// the guard takes it, and it comes here again. retractAndPublish,
+		// as a first try whose save failed has taken the KEY out of
+		// memory only, and the retry then finds nothing to change: it
+		// saves and publishes all the same, and only then answers ok
 		var failed []error
-		if _, _, _, err := mpzd.replaceAndPublish(senderID, zone, dns.TypeKEY, nil); err != nil {
+		if err := mpzd.retractAndPublish(senderID, zone, dns.TypeKEY); err != nil {
 			lgCombiner.Error("publish instruction: retracting the at-apex KEY failed", "zone", zone, "sender", senderID, "err", err)
 			failed = append(failed, fmt.Errorf("retracting the at-apex KEY: %w", err))
 		}
@@ -914,23 +917,35 @@ func retractSignalKey(childZone, nsTarget, senderID string) error {
 	if !ok {
 		return fmt.Errorf("provider zone %s is not loaded", providerZone)
 	}
-	_, _, changed, err := mpzd.ReplaceCombinerDataByRRtype(senderID, ownerName, dns.TypeKEY, nil)
-	if err != nil {
+	if err := mpzd.retractAndPublish(senderID, ownerName, dns.TypeKEY); err != nil {
 		return fmt.Errorf("provider zone %s: retracting %s: %w", providerZone, ownerName, err)
 	}
-	// A retraction whose save failed is tried again with the KEY already gone
-	// from memory, and the replace then saves nothing. The saved
-	// contributions are what a restart loads, so the retry saves them all
-	// the same: otherwise the instruction would be booked as withdrawn while
-	// the saved KEY comes back at the next start, with nothing left to
-	// withdraw it.
+	return nil
+}
+
+// retractAndPublish takes senderID's contribution of rrtype at owner out of
+// the zone, and says whether that worked: the contribution is gone, saved
+// so, and the zone is published without it.
+//
+// A retraction whose save failed is tried again with the contribution
+// already gone from memory, and the replace then saves nothing. The saved
+// contributions are what a restart loads, so the retry saves them all the
+// same: otherwise the retraction would be booked as done while the saved
+// record comes back at the next start, with nothing left to take it out.
+// The publish is asked for whether or not the contribution changed: the
+// combine has kept the cleanup the first try could not make.
+func (mpzd *MPZoneData) retractAndPublish(senderID, owner string, rrtype uint16) error {
+	_, _, changed, err := mpzd.ReplaceCombinerDataByRRtype(senderID, owner, rrtype, nil)
+	if err != nil {
+		return err
+	}
 	if !changed {
 		if err := mpzd.persistContributionsOf(senderID); err != nil {
-			return fmt.Errorf("provider zone %s: saving the contributions without %s: %w", providerZone, ownerName, err)
+			return fmt.Errorf("saving the contributions: %w", err)
 		}
 	}
 	if _, err := mpzd.CombineWithLocalChanges(); err != nil {
-		return fmt.Errorf("provider zone %s: publishing without %s: %w", providerZone, ownerName, err)
+		return fmt.Errorf("publishing the zone: %w", err)
 	}
 	return nil
 }
