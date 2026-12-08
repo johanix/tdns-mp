@@ -570,6 +570,9 @@ func requestConfig(ar *AgentRegistry, agent *Agent, zone string, subtype string,
 	return requestConfigWith(ar, agent, zone, subtype, nil, msgQs)
 }
 
+// sendConfigRfi sends an RFI CONFIG to a peer agent; a seam for the tests.
+var sendConfigRfi = (*AgentRegistry).sendRfiToAgent
+
 // requestConfigWith is requestConfig with records that say what is asked
 // for (the instructions RFI's serial and digest, plan S7).
 func requestConfigWith(ar *AgentRegistry, agent *Agent, zone string, subtype string, records map[string][]string, msgQs *MsgQs) (*ConfigResponseMsg, error) {
@@ -586,17 +589,19 @@ func requestConfigWith(ar *AgentRegistry, agent *Agent, zone string, subtype str
 	defer cancel()
 	// The answer to a request for the zone's SIG(0) key is let in from a
 	// peer that is no member of the zone here (keyHandOverAdmits): a voting
-	// member under the zone's other serial (plan S14, S15). Its delivery
+	// member under the zone's other serial (plan S14, S15). So is the answer
+	// to a request for a serial of its instructions: until this agent knows
+	// the active serial, its copy may make it no member itself. Its delivery
 	// confirmation is let in by its distribution id alone.
 	var distributionID string
-	if subtype == "sig0key" && ar.MPTransport != nil {
+	if (subtype == "sig0key" || subtype == "instructions") && ar.MPTransport != nil {
 		defer ar.MPTransport.keyAsks.start(string(agent.ID), zone)()
 		distributionID = transport.GenerateDistributionID()
 		ar.MPTransport.keyAsks.expectConfirm(string(agent.ID), distributionID)
 	}
 
 	// Send RFI CONFIG to the peer agent
-	_, err := ar.sendRfiToAgent(agent, &AgentMsgPost{
+	_, err := sendConfigRfi(ar, agent, &AgentMsgPost{
 		MessageType:    AgentMsgRfi,
 		OriginatorID:   AgentId(ar.LocalAgent.Identity),
 		YourIdentity:   agent.ID,
@@ -703,15 +708,24 @@ func requestAudit(ar *AgentRegistry, agent *Agent, zone string, msgQs *MsgQs) (*
 // hydration or the inventory put there. And a set the engine changed, or
 // whose change its combiner had not confirmed, before the request was sent
 // at sentAt (mayApplyOwnRead): the answer can predate it.
-func applyEditsToSDE(zd *tdns.ZoneData, agentRecords map[string]map[string][]string, zdr *ZoneDataRepo, self AgentId, sentAt time.Time) {
+func applyEditsToSDE(zd *tdns.ZoneData, agentRecords map[string]map[string][]string, acting *ActingHandover, zdr *ZoneDataRepo, self AgentId, sentAt time.Time) {
 	if zdr == nil {
 		zd.Logger.Printf("applyEditsToSDE: zone %s: no ZoneDataRepo available", zd.ZoneName)
 		return
 	}
 
 	zone := ZoneName(zd.ZoneName)
+	// under nsmgmt=owner what the combiner stores of NS is no agent's data
+	// (plan S19): a late contribution there does not come back here. By this
+	// agent's sets, and by those the combiner held when it answered: an answer
+	// made under the owner can arrive after the step to the agents, and the
+	// combiner drops what it stores only when it takes that step
+	nsOwner := nsLeftToOwner(zone) || acting != nil && len(acting.Records) > 0 && acting.Sets.NSmgmt != core.HsyncNSmgmtAGENT
 	leave := func(agent AgentId, rrtype uint16) bool {
 		if rrtype == dns.TypeDNSKEY && isAmong([]string{string(self)}, agent) {
+			return true
+		}
+		if rrtype == dns.TypeNS && nsOwner {
 			return true
 		}
 		return !zdr.mayApplyOwnRead(zone, agent, rrtype, sentAt)
