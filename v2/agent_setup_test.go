@@ -6,6 +6,7 @@ package tdnsmp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -267,6 +269,23 @@ func newIdentitySyncRig(t *testing.T, zone string, pace identitySyncPace) *ident
 func newIdentitySyncRigWith(t *testing.T, zone string, pace identitySyncPace, schemes []string,
 	offer func(ctx context.Context, zd *tdns.ZoneData) (parentOffer, error)) *identitySyncRig {
 	t.Helper()
+	return startIdentitySyncRig(t, zone, pace, schemes, offer, nil)
+}
+
+// newIdentitySyncRigOwingCds is newIdentitySyncRig for a zone whose CDS the
+// start could not publish (cdsOwed), with publish in place of the publish.
+func newIdentitySyncRigOwingCds(t *testing.T, zone string, pace identitySyncPace,
+	publish func(ctx context.Context, zd *tdns.ZoneData) error) *identitySyncRig {
+	t.Helper()
+	return startIdentitySyncRig(t, zone, pace, []string{"notify"}, nil, publish)
+}
+
+// startIdentitySyncRig starts the rig. A publish that is not nil stands in
+// for the CDS publish, and the sync starts with the CDS owed.
+func startIdentitySyncRig(t *testing.T, zone string, pace identitySyncPace, schemes []string,
+	offer func(ctx context.Context, zd *tdns.ZoneData) (parentOffer, error),
+	publish func(ctx context.Context, zd *tdns.ZoneData) error) *identitySyncRig {
+	t.Helper()
 	r := &identitySyncRig{q: make(chan tdns.DelegationSyncRequest), done: make(chan struct{})}
 	savedPace := identitySync
 	logTo(t, lgAgent, slog.NewJSONHandler(&r.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -277,12 +296,13 @@ func newIdentitySyncRigWith(t *testing.T, zone string, pace identitySyncPace, sc
 	conf.Config.Internal.ImrReady.Publish()
 	conf.Config.ParentSync.Schemes = schemes
 	conf.InternalMp.parentOffer = offer
+	conf.InternalMp.identityCds = publish
 	zd, _, _ := newIdentityTestZone(t, zone)
 	r.zd = zd
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
 	go func() {
-		conf.syncIdentityDelegation(ctx, zd, false)
+		conf.syncIdentityDelegation(ctx, zd, publish != nil)
 		close(r.done)
 	}()
 	// The goroutine reads the logger and the pace: the pace is put back once
@@ -492,6 +512,66 @@ func TestSyncIdentityDelegationDoesNotTellNothingSentAsSent(t *testing.T) {
 	if l := lines[1]; l.Level != "INFO" || l.Attempt != 2 || !l.says("delegation in sync with the parent") {
 		t.Errorf("the second attempt is logged as %s, want the parent in sync at info level", l.line)
 	}
+}
+
+// A CDS the start could not publish, and that is still not published when
+// the parent says it is in sync, is not left behind: nothing more is asked
+// of the parent, and the publish is tried again alone until the zone serves
+// the CDS, or until the sync's context ends.
+func TestAnOwedIdentityCDSIsTriedAgainAfterTheParentIsInSync(t *testing.T) {
+	pace := identitySyncPace{fast: identitySync.fast, interval: time.Millisecond, max: 8 * time.Millisecond, remind: time.Hour}
+	// publisher fails while failing is above zero, and counts the tries
+	type publisher struct{ failing, tries, published atomic.Int32 }
+	newPublisher := func() (*publisher, func(context.Context, *tdns.ZoneData) error) {
+		p := &publisher{}
+		p.failing.Store(1 << 30)
+		return p, func(context.Context, *tdns.ZoneData) error {
+			p.tries.Add(1)
+			if p.failing.Add(-1) >= 0 {
+				return errors.New("the key store is busy")
+			}
+			p.published.Add(1)
+			return nil
+		}
+	}
+
+	t.Run("published once it can be", func(t *testing.T) {
+		p, publish := newPublisher()
+		r := newIdentitySyncRigOwingCds(t, "agent.cdsowed.example.", pace, publish)
+		req := r.next(t)
+		if n := p.tries.Load(); n != 1 {
+			t.Errorf("%d CDS publish tries before the first ask, want 1 (the round's)", n)
+		}
+		p.failing.Store(1) // one more failure after the parent is in sync
+		req.Response <- tdns.DelegationSyncStatus{InSync: true}
+		r.ended(t, "once the CDS was published")
+		if n := p.published.Load(); n != 1 {
+			t.Fatalf("the CDS was published %d times after the parent was in sync, want once:\n%s", n, r.log.String())
+		}
+		if n := p.tries.Load(); n != 3 {
+			t.Errorf("%d CDS publish tries, want 3: the round's, one more that failed, and the one that published", n)
+		}
+		if n := strings.Count(r.log.String(), `"msg":"identity zone: CDS published"`); n != 1 {
+			t.Errorf("\"CDS published\" logged %d times, want once:\n%s", n, r.log.String())
+		}
+	})
+
+	t.Run("ends with its context", func(t *testing.T) {
+		p, publish := newPublisher()
+		r := newIdentitySyncRigOwingCds(t, "agent.cdsneverpublished.example.", pace, publish)
+		r.next(t).Response <- tdns.DelegationSyncStatus{InSync: true}
+		waitUntil(t, "the CDS publish was not tried again after the parent was in sync", func() bool { return p.tries.Load() >= 4 })
+		select {
+		case req := <-r.q:
+			t.Errorf("asked %q after the parent was in sync", req.Command)
+		case <-time.After(20 * time.Millisecond):
+		}
+		r.cancel()
+		r.ended(t, "once its context ended")
+		if n := p.published.Load(); n != 0 {
+			t.Errorf("the CDS was published %d times by a publish that always fails", n)
+		}
+	})
 }
 
 // The sync runs for as long as the parent disagrees, so it must end with

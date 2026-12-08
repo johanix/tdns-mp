@@ -191,20 +191,23 @@ func (conf *Config) commitIdentityZone(ctx context.Context, zd *tdns.ZoneData, t
 //
 // Where no DS engine runs (the auditor) the CDS is published here, a serial
 // of its own, after the one that carries the identity; the parent, not
-// discovery, is what reads it. The delegation sync then starts only once
-// the zone serves the CDS. Its first step, the SIG(0) key preparation,
-// writes the key store, and the updater persists the CDS update there too;
-// the key store takes one transaction at a time and refuses a second rather
-// than wait for it. With the CDS queued and not waited for, the two ran
-// together and one of them lost: either the update was refused and the zone
-// published no CDS, or no key was generated and the setup was queued
-// without one.
+// discovery, is what reads it. A publish that succeeds comes before the
+// delegation sync starts. One that fails leaves the CDS owed: nothing else
+// publishes this CDS, so the sync tries it again at the start of each of
+// its rounds, and, should the parent be in sync while it is still owed,
+// goes on trying it alone until it is published (publishOwedIdentityCds).
+// The sync is not held up for it: the UPDATE and API schemes do not read
+// the CDS.
 //
-// A CDS publish that fails here is owed: nothing else publishes this CDS,
-// so the delegation sync tries it again at the start of each of its rounds,
-// in its own goroutine, before the round prepares a key or asks the
-// syncher anything. The sync is not held up for it: the UPDATE and API
-// schemes do not read the CDS.
+// The CDS write and the SIG(0) key preparation never run together: after
+// this start both happen only in the sync's own goroutine, the key in the
+// round that queues the setup, after that round's CDS retry and its look at
+// the parent. Both write the key store (the updater persists the CDS update
+// there), and the key store takes one transaction at a time and refuses a
+// second rather than wait for it. With the CDS queued and not waited for,
+// the two ran together and one of them lost: either the update was refused
+// and the zone published no CDS, or no key was generated and the setup was
+// queued without one.
 func (conf *Config) startIdentityParentSync(ctx context.Context, zd *tdns.ZoneData) {
 	if !zd.Options[tdns.OptParentSync] {
 		return
@@ -213,7 +216,7 @@ func (conf *Config) startIdentityParentSync(ctx context.Context, zd *tdns.ZoneDa
 	// (ensureDSEngineQueue).
 	cdsOwed := false
 	if zd.KeyDB == nil || zd.KeyDB.DSEngineQ == nil {
-		if err := publishIdentityCds(ctx, zd); err != nil {
+		if err := conf.publishIdentityCds(ctx, zd); err != nil {
 			cdsOwed = true
 			lgAgent.Warn("identity zone: could not publish CDS; the delegation sync tries again", "zone", zd.ZoneName, "err", err)
 		}
@@ -224,7 +227,10 @@ func (conf *Config) startIdentityParentSync(ctx context.Context, zd *tdns.ZoneDa
 // publishIdentityCds publishes the CDS for the SEP keys of the zone's served
 // DNSKEY RRset, as PublishCdsRRs does, and returns once the zone serves it.
 // For a role without a DS engine only (startIdentityParentSync).
-func publishIdentityCds(ctx context.Context, zd *tdns.ZoneData) error {
+func (conf *Config) publishIdentityCds(ctx context.Context, zd *tdns.ZoneData) error {
+	if hook := conf.InternalMp.identityCds; hook != nil {
+		return hook(ctx, zd)
+	}
 	cds, err := zd.SynthesizeCdsRRs()
 	if err != nil {
 		return err
@@ -837,8 +843,10 @@ var identitySync = identitySyncPace{fast: 12, interval: 15 * time.Second, max: t
 // that is not followed up from here.
 //
 // cdsOwed says that the zone's CDS, which only startIdentityParentSync
-// publishes, could not be published there: each round tries it again,
-// before anything else, until it is published.
+// publishes, could not be published there. Each round tries it again,
+// before anything else. A CDS still owed when the parent is in sync is
+// tried again alone after that, with no more asks, until it is published
+// or ctx ends (publishOwedIdentityCds).
 //
 // The parent is not set here: tdns resolves it through the resolver as for
 // any other zone (AnalyseZoneDelegation, via ResolveParentVia), because the
@@ -876,7 +884,7 @@ func (conf *Config) syncIdentityDelegation(ctx context.Context, zd *tdns.ZoneDat
 		// preparation and its requests: one key store transaction at a
 		// time (startIdentityParentSync).
 		if cdsOwed {
-			if err := publishIdentityCds(ctx, zd); err != nil {
+			if err := conf.publishIdentityCds(ctx, zd); err != nil {
 				lgAgent.Debug("identity zone: the CDS is still not published; tried again next round", "zone", zd.ZoneName, "err", err)
 			} else {
 				cdsOwed = false
@@ -924,6 +932,9 @@ func (conf *Config) syncIdentityDelegation(ctx context.Context, zd *tdns.ZoneDat
 		}
 		if st.InSync {
 			lgAgent.Info("identity zone: delegation in sync with the parent", "zone", zd.ZoneName, "parent", zd.GetParent(), "attempt", attempt)
+			if cdsOwed {
+				conf.publishOwedIdentityCds(ctx, zd, wait, pace.max)
+			}
 			return
 		}
 		if attempt >= pace.fast {
@@ -965,5 +976,34 @@ func (conf *Config) syncIdentityDelegation(ctx context.Context, zd *tdns.ZoneDat
 		case <-ctx.Done():
 			return
 		}
+	}
+}
+
+// publishOwedIdentityCds ends syncIdentityDelegation for a zone whose parent
+// is in sync while its CDS is still owed. Nothing else publishes that CDS
+// where no DS engine runs (startIdentityParentSync), so it is tried again,
+// alone, in the sync's own goroutine: first after wait, then at an interval
+// that doubles up to max, until the zone serves it or ctx ends. Nothing more
+// is asked of the parent: it holds the DS already.
+func (conf *Config) publishOwedIdentityCds(ctx context.Context, zd *tdns.ZoneData, wait, max time.Duration) {
+	if wait <= 0 || wait > max {
+		wait = max
+	}
+	lgAgent.Info("identity zone: the CDS is still not published; it is tried again until it is", "zone", zd.ZoneName, "next", wait)
+	for {
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return
+		}
+		err := conf.publishIdentityCds(ctx, zd)
+		if err == nil {
+			lgAgent.Info("identity zone: CDS published", "zone", zd.ZoneName)
+			return
+		}
+		if wait *= 2; wait > max {
+			wait = max
+		}
+		lgAgent.Debug("identity zone: the CDS is still not published; tried again later", "zone", zd.ZoneName, "next", wait, "err", err)
 	}
 }

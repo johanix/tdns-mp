@@ -377,6 +377,9 @@ type InternalMpConf struct {
 	// parentOffer stands in for the look at a zone's parent's DSYNC records
 	// in a test (parentOfferOf). Nil looks them up.
 	parentOffer func(ctx context.Context, zd *tdns.ZoneData) (parentOffer, error)
+	// identityCds stands in for the publish of the identity zone's CDS in
+	// a test (publishIdentityCds). Nil publishes it.
+	identityCds func(ctx context.Context, zd *tdns.ZoneData) error
 	// keyLogs: when the key rounds' lines were last logged (step 7b, the
 	// first time and then once an hour).
 	keyLogs hourlyLog
