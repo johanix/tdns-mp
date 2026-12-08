@@ -19,6 +19,7 @@ import (
 	"go/types"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -455,7 +456,7 @@ func importNames(f *ast.File) map[string]bool {
 // or a comparison may name a string constant of this package (consts); one
 // that is neither a string nor such a constant fails the test, as its
 // command could not be held to the table.
-func handlerCommands(t *testing.T, funcs map[string][]*ast.FuncDecl, consts map[string]string, name string) []string {
+func handlerCommands(t *testing.T, funcs map[string][]*ast.FuncDecl, consts pkgConsts, name string) []string {
 	t.Helper()
 	fds := funcs[name]
 	if len(fds) != 1 {
@@ -488,10 +489,17 @@ func readsCommand(e ast.Expr) bool {
 	return found
 }
 
+// pkgConsts are the string constants a package declares at package level:
+// those whose value is a string literal.
+type pkgConsts struct {
+	byName map[string]string       // each one's value
+	specs  map[*ast.ValueSpec]bool // their declarations
+}
+
 // stringConsts returns the string constants the files declare at package
-// level, by name: those whose value is a string literal.
-func stringConsts(files []*ast.File) map[string]string {
-	consts := map[string]string{}
+// level.
+func stringConsts(files []*ast.File) pkgConsts {
+	pc := pkgConsts{byName: map[string]string{}, specs: map[*ast.ValueSpec]bool{}}
 	for _, f := range files {
 		for _, d := range f.Decls {
 			gd, ok := d.(*ast.GenDecl)
@@ -505,13 +513,35 @@ func stringConsts(files []*ast.File) map[string]string {
 						continue
 					}
 					if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
-						consts[n.Name], _ = strconv.Unquote(lit.Value)
+						pc.byName[n.Name], _ = strconv.Unquote(lit.Value)
+						pc.specs[vs] = true
 					}
 				}
 			}
 		}
 	}
-	return consts
+	return pc
+}
+
+// resolve returns the value of the package's string constant that id names,
+// if it names one. The parse resolves the names a file declares: a name
+// declared in the function (a local constant or variable, a parameter) is
+// resolved to that declaration, and is no package constant even when one of
+// the package's has its name; one declared at package level in the same file
+// is resolved to its spec. A name the file leaves unresolved is declared in
+// another file of the package, at package level, as nothing local can be.
+func (pc pkgConsts) resolve(id *ast.Ident) (string, bool) {
+	s, ok := pc.byName[id.Name]
+	if !ok {
+		return "", false
+	}
+	if id.Obj == nil {
+		return s, true
+	}
+	if vs, isSpec := id.Obj.Decl.(*ast.ValueSpec); id.Obj.Kind == ast.Con && isSpec && pc.specs[vs] {
+		return s, true
+	}
+	return "", false
 }
 
 // collect adds to seen the commands fd dispatches on, where isCmd says which
@@ -519,7 +549,7 @@ func stringConsts(files []*ast.File) map[string]string {
 // function of this package. A case or a comparison that is neither a string
 // nor one of consts goes to unresolved: a command the table cannot be held
 // to. A number is no command (len(req.Command) == 0).
-func collect(fd *ast.FuncDecl, isCmd func(ast.Expr) bool, funcs map[string][]*ast.FuncDecl, consts map[string]string, seen map[string]bool, unresolved *[]string, visited map[*ast.FuncDecl]bool) {
+func collect(fd *ast.FuncDecl, isCmd func(ast.Expr) bool, funcs map[string][]*ast.FuncDecl, consts pkgConsts, seen map[string]bool, unresolved *[]string, visited map[*ast.FuncDecl]bool) {
 	if visited[fd] || fd.Body == nil {
 		return
 	}
@@ -533,7 +563,7 @@ func collect(fd *ast.FuncDecl, isCmd func(ast.Expr) bool, funcs map[string][]*as
 			}
 			return
 		case *ast.Ident:
-			if s, ok := consts[e.Name]; ok {
+			if s, ok := consts.resolve(e); ok {
 				seen[strings.ToLower(strings.TrimSpace(s))] = true
 				return
 			}
@@ -727,25 +757,18 @@ func TestSig0KeyRfiNeedsAdmin(t *testing.T) {
 	}
 }
 
-// Over TCP, through tdns's role check and the real /agent and /agent/debug
-// handlers: a read-write client is refused send-rfi CONFIG sig0key (403, and
-// nothing reaches the engine, so no key comes back), and may still send a
-// SYNC RFI, which agent resync --pull does.
-func TestSig0KeyRfiOverTCPNeedsAdmin(t *testing.T) {
-	registerMPRouteRoles()
-	const zone = "sig0rfi.api.example."
-	const secret = "the-zone-sig0-private-key"
-	rig := newAgentAPIRig(t, roleA, zone)
+// fakeRfiEngine stands in for the agent's engine on rig's command queues: it
+// answers every request with key, as a peer's answer to CONFIG sig0key
+// carries the zone's key, and passes on what it got.
+func fakeRfiEngine(t *testing.T, rig *agentAPIRig, key string) <-chan AgentMgmtPost {
+	t.Helper()
 	rig.msgQs.DebugCommand = make(chan *AgentMgmtPostPlus, 4)
-
-	// The engine: answers every request it gets with a key, as a peer's
-	// answer to CONFIG sig0key carries one, and says what it got.
 	reached := make(chan AgentMgmtPost, 16)
 	answer := func(p *AgentMgmtPostPlus) {
 		reached <- p.AgentMgmtPost
 		p.Response <- &AgentMgmtResponse{
 			Msg:         "the engine answered",
-			RfiResponse: map[AgentId]*RfiData{"peer.example.": {Status: "ok", ConfigData: map[string]string{"privatekey": secret}}},
+			RfiResponse: map[AgentId]*RfiData{"peer.example.": {Status: "ok", ConfigData: map[string]string{"privatekey": key}}},
 		}
 	}
 	stop := make(chan struct{})
@@ -762,29 +785,45 @@ func TestSig0KeyRfiOverTCPNeedsAdmin(t *testing.T) {
 			}
 		}
 	}()
+	return reached
+}
+
+// rfiPost is the body of a send-rfi of type typ and subtype sub for zone.
+func rfiPost(t *testing.T, zone, typ, sub string) string {
+	t.Helper()
+	b, err := json.Marshal(AgentMgmtPost{Command: "send-rfi", MessageType: AgentMsgRfi, Zone: ZoneName(zone), RfiType: typ, RfiSubtype: sub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// Over TCP, through tdns's role check and the real /agent and /agent/debug
+// handlers: a read-write client is refused send-rfi CONFIG sig0key (403, and
+// nothing reaches the engine, so no key comes back), and may still send a
+// SYNC RFI, which agent resync --pull does.
+func TestSig0KeyRfiOverTCPNeedsAdmin(t *testing.T) {
+	registerMPRouteRoles()
+	const zone = "sig0rfi.api.example."
+	const secret = "the-zone-sig0-private-key"
+	rig := newAgentAPIRig(t, roleA, zone)
+	reached := fakeRfiEngine(t, rig, secret)
 
 	call := mpAPIOverTLS(t, func(sr *mux.Router) {
 		sr.HandleFunc("/agent", rig.conf.APIagent(t.Context(), nil, nil)).Methods("POST")
 		sr.HandleFunc("/agent/debug", rig.conf.APIagentDebug()).Methods("POST")
 	})
-	rfi := func(typ, sub string) string {
-		b, err := json.Marshal(AgentMgmtPost{Command: "send-rfi", MessageType: AgentMsgRfi, Zone: zone, RfiType: typ, RfiSubtype: sub})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(b)
-	}
 	for _, route := range []string{"/api/v1/agent", "/api/v1/agent/debug"} {
 		for _, ts := range [][2]string{{"CONFIG", "sig0key"}, {"config", "SIG0KEY"}} {
-			st, body := call("writer", route, rfi(ts[0], ts[1]))
+			st, body := call("writer", route, rfiPost(t, zone, ts[0], ts[1]))
 			if st != http.StatusForbidden || !strings.Contains(body, "needs admin") || strings.Contains(body, secret) {
 				t.Errorf("writer %s send-rfi %s %s: %d %q, want 403 saying needs admin, with no key", route, ts[0], ts[1], st, body)
 			}
 		}
-		if st, body := call("writer", route, rfi("SYNC", "")); st != http.StatusOK || !strings.Contains(body, "the engine answered") {
+		if st, body := call("writer", route, rfiPost(t, zone, "SYNC", "")); st != http.StatusOK || !strings.Contains(body, "the engine answered") {
 			t.Errorf("writer %s send-rfi SYNC: %d %q, want 200 from the engine", route, st, body)
 		}
-		if st, body := call("reader", route, rfi("SYNC", "")); st != http.StatusForbidden || !strings.Contains(body, "needs read-write") {
+		if st, body := call("reader", route, rfiPost(t, zone, "SYNC", "")); st != http.StatusForbidden || !strings.Contains(body, "needs read-write") {
 			t.Errorf("reader %s send-rfi SYNC: %d %q, want 403 saying needs read-write", route, st, body)
 		}
 	}
@@ -795,6 +834,98 @@ func TestSig0KeyRfiOverTCPNeedsAdmin(t *testing.T) {
 	for n := len(reached); n > 0; n-- {
 		if p := <-reached; p.RfiType != "SYNC" {
 			t.Errorf("a %s %s RFI reached the engine", p.RfiType, p.RfiSubtype)
+		}
+	}
+}
+
+// mpAPIOnSocket serves tdns's API router on the local admin socket as a
+// daemon serves it: tdns.APIdispatcher with apiserver.socket set and no TCP
+// address, so that each request carries tdns.FromLocalSocket and tdns's role
+// check makes its caller admin. mount mounts routes on a second /api/v1
+// subrouter, as the builders do. It returns a call that posts body to route
+// on the socket.
+func mpAPIOnSocket(t *testing.T, mount func(sr *mux.Router)) func(route, body string) (int, string) {
+	t.Helper()
+	// A unix socket's path is short (tdns.CheckApiSocketPath), and a test's
+	// own temporary directory may be too long for one. The directory must be
+	// 0700, as MkdirTemp makes it.
+	dir, err := os.MkdirTemp("", "mpsock")
+	if err == nil && tdns.CheckApiSocketPath(filepath.Join(dir, "api.sock")) != nil {
+		os.RemoveAll(dir)
+		dir, err = os.MkdirTemp("/tmp", "mpsock")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "api.sock")
+	if err := tdns.CheckApiSocketPath(sock); err != nil {
+		t.Fatal(err)
+	}
+
+	conf := &tdns.Config{}
+	conf.ApiServer.Socket = sock
+	conf.ApiServer.AccessFile = filepath.Join(dir, "access.yaml") // none: no TLS clients
+	conf.Internal.ServerErrors = tdns.NewServerErrorRegistry()
+	rtr, err := conf.SetupSimpleAPIRouter(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount(rtr.PathPrefix("/api/v1").Subrouter())
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
+	if err := tdns.APIdispatcher(conf, rtr, done); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(sock); err != nil {
+		t.Fatalf("the local admin socket is not served: %v", err)
+	}
+
+	return func(route, body string) (int, string) {
+		t.Helper()
+		cl := &http.Client{Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sock)
+			},
+		}}
+		defer cl.CloseIdleConnections()
+		resp, err := cl.Post("http://local"+route, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+}
+
+// On the local admin socket, served as tdns serves it, the caller is admin:
+// send-rfi CONFIG sig0key goes through the real /agent and /agent/debug
+// handlers to the engine, and the engine's answer, the key, comes back.
+func TestSig0KeyRfiOnTheLocalSocket(t *testing.T) {
+	registerMPRouteRoles()
+	const zone = "sig0sock.api.example."
+	const secret = "the-zone-sig0-private-key"
+	rig := newAgentAPIRig(t, roleA, zone)
+	reached := fakeRfiEngine(t, rig, secret)
+
+	call := mpAPIOnSocket(t, func(sr *mux.Router) {
+		sr.HandleFunc("/agent", rig.conf.APIagent(t.Context(), nil, nil)).Methods("POST")
+		sr.HandleFunc("/agent/debug", rig.conf.APIagentDebug()).Methods("POST")
+	})
+	for _, route := range []string{"/api/v1/agent", "/api/v1/agent/debug"} {
+		st, body := call(route, rfiPost(t, zone, "CONFIG", "sig0key"))
+		if st != http.StatusOK || !strings.Contains(body, "the engine answered") || !strings.Contains(body, secret) {
+			t.Errorf("local socket %s send-rfi CONFIG sig0key: %d %q, want 200 with the engine's answer and its key", route, st, body)
+		}
+	}
+	if n := len(reached); n != 2 {
+		t.Fatalf("%d requests reached the engine, want the 2 CONFIG sig0key RFIs", n)
+	}
+	for range 2 {
+		if p := <-reached; p.Command != "send-rfi" || p.RfiType != "CONFIG" || p.RfiSubtype != "sig0key" || p.Zone != zone {
+			t.Errorf("the engine got %s %s %s for %s, want send-rfi CONFIG sig0key for %s", p.Command, p.RfiType, p.RfiSubtype, p.Zone, zone)
 		}
 	}
 }
@@ -880,10 +1011,13 @@ func testMPClientCert(t *testing.T, cn string) (tls.Certificate, string) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, tdns.SPKISHA256(leaf)
 }
 
-// A handler may dispatch on a string constant of this package: its command
-// is held to the table as a string's is. A case the parse cannot resolve to
-// a string fails the test rather than pass unchecked (CodeRabbit on #422). A
-// number compared with the command (its length) is no command.
+// A handler may dispatch on a string constant of this package, declared in
+// its own file or in another: its command is held to the table as a
+// string's is. A case the parse cannot resolve to a string fails the test
+// rather than pass unchecked (CodeRabbit on #422), and so does a local
+// constant or variable that has the name of a package constant: it holds
+// what the function gives it, not the package constant's value. A number
+// compared with the command (its length) is no command.
 func TestHandlerCommandsResolveConstants(t *testing.T) {
 	const src = `package p
 
@@ -896,23 +1030,46 @@ func handler(r req, x string) {
 	case "literal":
 	case cmdNamed:
 	case (cmdNamed):
+	case cmdOther:
 	case other.Thing:
 	}
 	if r.Command == x || len(r.Command) == 0 {
 	}
-}
-`
-	f, err := parser.ParseFile(token.NewFileSet(), "p.go", src, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	funcs := map[string][]*ast.FuncDecl{}
-	for _, d := range f.Decls {
-		if fd, ok := d.(*ast.FuncDecl); ok {
-			funcs[fd.Name.Name] = append(funcs[fd.Name.Name], fd)
+	{
+		cmdNamed := "local-var"
+		if r.Command == cmdNamed {
 		}
 	}
-	consts := stringConsts([]*ast.File{f})
+	{
+		const cmdOther = "local-const"
+		switch r.Command {
+		case cmdOther:
+		}
+	}
+}
+`
+	const src2 = `package p
+
+const cmdOther = "Other-Cmd"
+`
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for name, text := range map[string]string{"p.go": src, "q.go": src2} {
+		f, err := parser.ParseFile(fset, name, text, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f)
+	}
+	funcs := map[string][]*ast.FuncDecl{}
+	for _, f := range files {
+		for _, d := range f.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok {
+				funcs[fd.Name.Name] = append(funcs[fd.Name.Name], fd)
+			}
+		}
+	}
+	consts := stringConsts(files)
 	seen := map[string]bool{}
 	var unresolved []string
 	collect(funcs["handler"][0], readsCommand, funcs, consts, seen, &unresolved, map[*ast.FuncDecl]bool{})
@@ -922,10 +1079,10 @@ func handler(r req, x string) {
 		got = append(got, c)
 	}
 	sort.Strings(got)
-	if strings.Join(got, ",") != "literal,named-cmd" {
-		t.Errorf("commands %v, want [literal named-cmd]", got)
+	if strings.Join(got, ",") != "literal,named-cmd,other-cmd" {
+		t.Errorf("commands %v, want [literal named-cmd other-cmd]", got)
 	}
-	want := []string{"other.Thing", "x"}
+	want := []string{"other.Thing", "x", "cmdNamed", "cmdOther"}
 	if len(unresolved) != len(want) {
 		t.Fatalf("unresolved %q, want the cases %v", unresolved, want)
 	}
