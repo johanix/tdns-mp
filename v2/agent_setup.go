@@ -938,12 +938,18 @@ func (conf *Config) syncIdentityDelegation(ctx context.Context, zd *tdns.ZoneDat
 		case <-ctx.Done():
 			return
 		}
-		if st.InSync {
+		if st.InSync && st.Complete() {
 			lgAgent.Info("identity zone: delegation in sync with the parent", "zone", zd.ZoneName, "parent", zd.GetParent(), "attempt", attempt)
 			if cdsOwed {
 				conf.publishOwedIdentityCds(ctx, zd, wait, pace.max)
 			}
 			return
+		}
+		if st.InSync {
+			// In sync as far as it read, but not all was read (a DS query
+			// that failed): nothing was sent, and the parent is compared
+			// again next round, as after a failure.
+			st.Error, st.ErrorMsg = true, fmt.Sprintf("the parent's delegation was not all read: %v", st.Unread)
 		}
 		if attempt >= pace.fast {
 			wait *= 2
@@ -953,9 +959,10 @@ func (conf *Config) syncIdentityDelegation(ctx context.Context, zd *tdns.ZoneDat
 		}
 		// Sent and accepted: the next round's analysis confirms it. The
 		// synchers answer a refusal and a failure on the way as an error,
-		// and no answer is one too (above): an answer without an error is a
-		// sync that was accepted, whether or not it carries the scheme's
-		// message, unless it says that nothing was sent. A parent without a
+		// and no answer and an incomplete read are ones too (above): an
+		// answer without an error is a sync that was accepted, whether or
+		// not it carries the scheme's message, unless it says that nothing
+		// was sent. A parent without a
 		// usable scheme is not asked (above); should it drop its last
 		// scheme between that look and the syncher's, the syncher sends
 		// nothing and says so (NothingSent), with the one warning such a
