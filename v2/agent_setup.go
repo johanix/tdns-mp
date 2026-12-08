@@ -570,7 +570,7 @@ func AgentSig0KeyPrep(zd *tdns.ZoneData, ps tdns.ParentSyncConf, hdb *HsyncDB) e
 // may reach its parent through the UPDATE scheme, and so needs its SIG(0) key.
 func identityZoneUsesUpdate(zd *tdns.ZoneData, schemes []string) bool {
 	return zd.Options[tdns.OptParentSync] && slices.ContainsFunc(schemes, func(s string) bool {
-		return strings.EqualFold(s, "update") // not-a-name: a mode keyword
+		return strings.EqualFold(strings.TrimSpace(s), "update") // not-a-name: a mode keyword
 	})
 }
 
