@@ -608,8 +608,11 @@ func (conf *Config) SynchedDataEngine(ctx context.Context, msgQs *MsgQs) {
 
 			case "drop-ns":
 				// the zone's nsmgmt changed, or the owner has it and the
-				// data holds some (plan S19)
-				zdr.dropNS(sdcmd.Zone)
+				// data holds some (plan S19); looked at again here, as the
+				// engine's round may have done the drop since
+				if mpzd, ok := Zones.Get(string(sdcmd.Zone)); ok && mpzd != nil {
+					zdr.dropNSWhenDue(mpzd)
+				}
 
 			case "csync-progress":
 				// the time-out for the members with no role that the zone's

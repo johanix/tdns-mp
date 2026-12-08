@@ -516,6 +516,36 @@ func TestNsmgmtToAgentsLeavesNoNSInTheAgentsData(t *testing.T) {
 	}
 }
 
+// A request to drop that the engine reads after the drop was done drops
+// nothing: the round, or an earlier request, did what it asked, and an NS
+// the agents contribute since is no stale data.
+func TestARequestReadAfterTheDropIsDoneKeepsNewNS(t *testing.T) {
+	r := newNsmgmtRig(t, "settled.nsmgmt.example.", "owner", "agent")
+	r.runEngine()
+	mpzd, _ := Zones.Get(r.zone)
+	r.conf.followNSmgmt(mpzd) // the look of the zone's load: no change
+	r.firstStep()
+	if rolesForZone(ZoneName(r.zone)).NSmgmt != core.HsyncNSmgmtAGENT {
+		t.Fatal("the step did not hand the role")
+	}
+	r.repo() // the engine has read the step's request
+	if mpzd.nsDropOwed() {
+		t.Fatal("the step's drop is not done")
+	}
+	r.conf.InternalMp.MsgQs.SynchedDataUpdate <- &SynchedDataUpdate{Zone: ZoneName(r.zone), AgentId: roleB, UpdateType: "remote",
+		Update: &ZoneUpdate{Zone: ZoneName(r.zone), AgentId: roleB, Operations: []core.RROperation{{Operation: "replace", RRtype: "NS", Records: []string{r.nsRecord("ns.b.example.")}}}}}
+	for deadline := time.Now().Add(5 * time.Second); len(r.repo()[roleB][dns.TypeNS]) == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the peer's NS did not reach the data")
+		}
+	}
+	// a request queued before the drop was done, read only now
+	r.conf.InternalMp.MsgQs.SynchedDataCmd <- &SynchedDataCmd{Cmd: "drop-ns", Zone: ZoneName(r.zone)}
+	if got := r.repo(); len(got[roleB][dns.TypeNS]) != 1 {
+		t.Errorf("a request read after the drop was done dropped the peer's NS: %+v", got)
+	}
+}
+
 // An own read under nsmgmt=owner takes no NS: what the combiner stores of a
 // late contribution is no agent's data. A zone whose instructions are not
 // known reads as no such zone.

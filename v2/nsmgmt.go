@@ -205,6 +205,18 @@ func (zdr *ZoneDataRepo) dropNS(zone ZoneName) {
 	}
 }
 
+// dropNSWhenDue drops the zone's NS from the agent's data when a change of
+// nsmgmt owes that, or the owner has it and the data holds some: the look of
+// the engine's round, and of a queued request when the engine reads it. A
+// request read after the round did the drop drops nothing: what the agents
+// contribute since is no stale data.
+func (zdr *ZoneDataRepo) dropNSWhenDue(mpzd *MPZoneData) {
+	zone := ZoneName(mpzd.ZoneName)
+	if mpzd.nsDropOwed() || nsLeftToOwner(zone) && zdr.holdsNS(zone) {
+		zdr.dropNS(zone)
+	}
+}
+
 // nsmgmtRound is the data engine's look at every multi-provider zone: a drop a
 // change of nsmgmt owes, a request the full queue did not take; what the data
 // holds under nsmgmt=owner, a message that arrived late; and the report of the
@@ -215,10 +227,7 @@ func (conf *Config) nsmgmtRound(zdr *ZoneDataRepo, now time.Time) {
 		if !ok || mpzd == nil || !mpzd.Options[tdns.OptMultiProvider] {
 			continue
 		}
-		zone := ZoneName(mpzd.ZoneName)
-		if mpzd.nsDropOwed() || nsLeftToOwner(zone) && zdr.holdsNS(zone) {
-			zdr.dropNS(zone)
-		}
+		zdr.dropNSWhenDue(mpzd)
 		conf.logOwnersNS(mpzd, now)
 	}
 }
