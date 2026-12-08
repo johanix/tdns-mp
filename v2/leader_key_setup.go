@@ -11,6 +11,7 @@ import (
 
 	tdns "github.com/johanix/tdns/v2"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/miekg/dns"
 )
 
 // leaderKeySetup runs when the local agent wins a zone's leader election,
@@ -68,6 +69,12 @@ func (conf *Config) leaderKeySetup(ctx context.Context, zone ZoneName, elected b
 	if err != nil {
 		return fmt.Errorf("onLeaderElected: reading the SIG(0) keys of %s: %v", zone, err)
 	}
+	// While this agent rolls the zone's key, the roll publishes the new
+	// key and retires the old one (plan S17a): no set-up
+	if zk.rolling {
+		lgAgent.Info("the zone's SIG(0) key is being rolled; the roll publishes the new key", "zone", zone, "keyid", zk.held.keyid)
+		return nil
+	}
 	if zk.held == nil {
 		if zk.several() {
 			conf.logSeveralKeys(zone, zk)
@@ -81,6 +88,8 @@ func (conf *Config) leaderKeySetup(ctx context.Context, zone ZoneName, elected b
 	// The key rounds offer the key again while the parent does not trust
 	// it (keyPending, S14)
 	defer conf.InternalMp.CatchUp.keyCheck(zone)
+	// a retired key the parent still trusts is deleted there (S17a)
+	defer conf.sweepInBackground(ctx, zone)
 	// A renewal of a lead whose poll of this key has ended in this process,
 	// with the key published, changes nothing: no publication again and no
 	// poll, whatever the poll's outcome. A new lead, a new or taken key, and
@@ -184,9 +193,11 @@ func (conf *Config) publishZoneKey(ctx context.Context, zone ZoneName, tk *keyPo
 	held := *zk.held
 	keyRR := held.key
 	lgAgent.Info("publishing KEY to combiner with PublishInstruction", "zone", zone, "keyid", held.keyid)
-	if err := conf.sendZoneKey(zone, held); err != nil {
+	lead, locations := lem.LeadStart(zone), publishLocations(zone)
+	if _, _, _, err := sendZoneKEYAt(conf.InternalMp.MPTransport, zone, keyRR, "", locations); err != nil {
 		return err
 	}
+	conf.noteKeySent(zone, held.keyid, lead, locations)
 	conf.InternalMp.keyPolls.published(zone)
 
 	// The KeyState inquiry and bootstrap with the parent (async), for the
@@ -197,14 +208,44 @@ func (conf *Config) publishZoneKey(ctx context.Context, zone ZoneName, tk *keyPo
 	return nil
 }
 
-// sendZoneKey hands the zone's KEY, with its publish instruction, to the
-// combiner and to the zone's other agents, and notes where it went in this
-// lead (keyPolls.sentTo).
-func (conf *Config) sendZoneKey(zone ZoneName, held sig0Row) error {
-	tm := conf.InternalMp.MPTransport
-	keyRR := held.key
-	locations := publishLocations(zone)
-	zu := &ZoneUpdate{
+// sendZoneKEY is sendZoneKEYAt where publishLocations says now.
+func sendZoneKEY(tm *MPTransportBridge, zone ZoneName, keyRR *dns.KEY, distID string) (_ string, _ []AgentId, agentsErr, err error) {
+	return sendZoneKEYAt(tm, zone, keyRR, distID, publishLocations(zone))
+}
+
+// sendZoneKEYAt sends the leader's KEY, as its replace with the publish
+// instruction for locations, to its combiner and to the zone's other agents,
+// under one distribution (distID, or a new one), and returns it with the
+// agents it went to. err is the combiner's; agentsErr names the agents the
+// KEY could not be queued for, which is logged. A send of the zone's key in
+// a lead is followed by noteKeySent, with the same locations.
+func sendZoneKEYAt(tm *MPTransportBridge, zone ZoneName, keyRR *dns.KEY, distID string, locations []string) (_ string, _ []AgentId, agentsErr, err error) {
+	zu := zoneKEYUpdate(zone, keyRR, locations)
+	distID, err = tm.EnqueueForCombiner(zone, zu, distID)
+	if err != nil {
+		lgAgent.Error("failed to publish KEY to combiner", "zone", zone, "err", err)
+		return "", nil, nil, err
+	}
+	lgAgent.Info("KEY + PublishInstruction sent to combiner", "zone", zone, "distID", distID, "locations", locations)
+
+	// The KEY is the group's: every provider's combiner publishes it where
+	// the instruction says, at-ns under its own nameservers too (#206)
+	agentUpdate := &ZoneUpdate{
+		Zone:       zone,
+		Operations: zu.Operations,
+		Publish:    zu.Publish,
+	}
+	agents, _ := tm.getAllAgentsForZone(zone)
+	if agentsErr = tm.EnqueueForZoneAgents(zone, agentUpdate, distID); agentsErr != nil {
+		lgAgent.Error("failed to enqueue KEY for remote agents", "zone", zone, "err", agentsErr)
+	}
+	return distID, agents, agentsErr, nil
+}
+
+// zoneKEYUpdate is the leader's KEY as sendZoneKEYAt sends it: its replace,
+// with the publish instruction for locations.
+func zoneKEYUpdate(zone ZoneName, keyRR *dns.KEY, locations []string) *ZoneUpdate {
+	return &ZoneUpdate{
 		Zone: zone,
 		Operations: []core.RROperation{{
 			Operation: "replace",
@@ -216,31 +257,22 @@ func (conf *Config) sendZoneKey(zone ZoneName, held sig0Row) error {
 			Locations: locations,
 		},
 	}
-	distID, err := tm.EnqueueForCombiner(zone, zu, "")
-	if err != nil {
-		lgAgent.Error("failed to publish KEY to combiner", "zone", zone, "err", err)
-		return err
-	}
-	lgAgent.Info("KEY + PublishInstruction sent to combiner", "zone", zone, "distID", distID, "locations", locations)
-	if lem := conf.InternalMp.LeaderElectionManager; lem != nil {
-		conf.InternalMp.keyPolls.sentTo(zone, held.keyid, lem.LeadStart(zone), locations)
-	}
+}
 
-	// The KEY is the group's: every provider's combiner publishes it where
-	// the instruction says, at-ns under its own nameservers too (#206)
-	agentUpdate := &ZoneUpdate{
-		Zone: zone,
-		Operations: []core.RROperation{{
-			Operation: "replace",
-			RRtype:    "KEY",
-			Records:   []string{keyRR.String()},
-		}},
-		Publish: zu.Publish,
+// noteKeySent notes, after sendZoneKEYAt, where the zone's KEY keyid went,
+// and in which lead (keyPolls.sentTo): the locations its payload named and
+// the lead, both read before the send. Read again after it, a refresh in
+// between would note a location the payload did not name, and the KEY
+// would not go there (sendKeyToNewLocations).
+//
+// The KEY is under this agent's own name again: a drop of it the combiner
+// made after an earlier lead is forgotten, so that at the next step-down
+// the KEY is asked to be dropped anew (dropOwnKEY).
+func (conf *Config) noteKeySent(zone ZoneName, keyid uint16, lead uint64, locations []string) {
+	conf.InternalMp.keyPolls.sentTo(zone, keyid, lead, locations)
+	if tm, self := conf.InternalMp.MPTransport, conf.localAgentID(); tm != nil && self != "" {
+		tm.keyPurges.forget(zone, self)
 	}
-	if err := tm.EnqueueForZoneAgents(zone, agentUpdate, distID); err != nil {
-		lgAgent.Error("failed to enqueue KEY for remote agents", "zone", zone, "err", err)
-	}
-	return nil
 }
 
 // sendKeyToNewLocations sends the zone's KEY again, with its publish
@@ -259,9 +291,9 @@ func (conf *Config) sendKeyToNewLocations(ctx context.Context, zone ZoneName) er
 		return nil
 	}
 	last := conf.InternalMp.keyPolls.lastSent(zone)
-	locations := publishLocations(zone)
+	lead, locations := lem.LeadStart(zone), publishLocations(zone)
 	gained := slices.ContainsFunc(locations, func(l string) bool { return !slices.Contains(last.locations, l) })
-	if last.leadStart == 0 || last.leadStart != lem.LeadStart(zone) || !gained {
+	if last.leadStart == 0 || last.leadStart != lead || !gained {
 		return nil
 	}
 	kdb := conf.zoneKeyDB(zone)
@@ -281,9 +313,10 @@ func (conf *Config) sendKeyToNewLocations(ctx context.Context, zone ZoneName) er
 	}
 	lgAgent.Info("the zone has a location for its KEY that the KEY's last send in this lead did not name: sending it again",
 		"zone", zone, "keyid", zk.held.keyid, "was", last.locations, "now", locations)
-	if err := conf.sendZoneKey(zone, *zk.held); err != nil {
+	if _, _, _, err := sendZoneKEYAt(conf.InternalMp.MPTransport, zone, zk.held.key, "", locations); err != nil {
 		return err
 	}
+	conf.noteKeySent(zone, zk.held.keyid, lead, locations)
 	conf.InternalMp.CatchUp.keyCheck(zone)
 	return nil
 }
