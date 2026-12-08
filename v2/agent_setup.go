@@ -729,12 +729,13 @@ func (conf *Config) identityZoneParentSync() bool {
 }
 
 // configIdentityZoneNotSynced is what the operator is told about an identity
-// zone that is listed in the config while a parentsync: block is configured:
-// what is not done for it, what that costs, and the two ways out.
-const configIdentityZoneNotSynced = "identity zone is listed in the config, so parentsync does not apply to it: " +
+// zone that is listed in the config without the parentsync option while a
+// parentsync: block is configured: what is not done for it, what that
+// costs, and the ways out.
+const configIdentityZoneNotSynced = "identity zone is listed in the config without the parentsync option, so parentsync does not apply to it: " +
 	"no CDS is published, no DS is sent to the parent and the delegation is not synced. " +
 	"Without a DS at the parent a validating peer does not trust the zone's TLSA. " +
-	"Leave the zone out of the config so that the daemon builds it, or install its DS at the parent by hand"
+	"Give the zone the parentsync option, leave it out of the config so that the daemon builds it, or install its DS at the parent by hand"
 
 // warnConfigIdentityZoneNotSynced warns that a config-listed identity zone is
 // not a parentsync child, when one the daemon builds would have been
