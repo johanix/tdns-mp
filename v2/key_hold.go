@@ -442,22 +442,25 @@ func (conf *Config) askParentTrust(ctx context.Context, kdb *tdns.KeyDB, zone Zo
 	}
 	tdns.UpdateParentState(kdb, string(zone), keyid, state)
 	if state != edns0.KeyStateTrusted {
-		// the word of this lead that it trusts the key is ended by this one
-		conf.forgetTrustHeard(zone, keyid)
+		// the word of this lead that it trusts the key is ended by this one;
+		// a later lead's, heard while this inquiry waited, is not
+		conf.forgetTrustHeard(zone, keyid, lead)
 		return false
 	}
 	conf.noteTrustHeard(zone, keyid, lead)
 	return true
 }
 
-// forgetTrustHeard forgets the parent's word that it trusts keyid: the parent
-// has since said otherwise.
-func (conf *Config) forgetTrustHeard(zone ZoneName, keyid uint16) {
+// forgetTrustHeard forgets the parent's word that it trusts keyid, heard in
+// the lead lead: the parent has since said otherwise to an inquiry of that
+// lead. A word of another lead stays: it counts in its own lead alone
+// (trustHeardInLead), and the inquiry did not answer for it.
+func (conf *Config) forgetTrustHeard(zone ZoneName, keyid uint16, lead uint64) {
 	b := &conf.InternalMp.keyPolls
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
-	if w, ok := b.trustHeard[canonZone(zone)]; ok && w.keyid == keyid {
+	if w, ok := b.trustHeard[canonZone(zone)]; ok && w.keyid == keyid && w.lead == lead {
 		delete(b.trustHeard, canonZone(zone))
 	}
 }

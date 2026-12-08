@@ -37,6 +37,9 @@ type rollTestParent struct {
 	holdTrust bool
 	refuse    map[string]int // "add" or "delete": the rcode of the next one
 	sent      []rollTestUpdate
+	// gate, when set, is called before an inquiry is answered, outside the
+	// lock
+	gate func(keyid uint16)
 }
 
 type rollTestUpdate struct {
@@ -81,6 +84,12 @@ func (p *rollTestParent) update(_ context.Context, _ ZoneName, adds, removes []d
 }
 
 func (p *rollTestParent) keyState(_ context.Context, _ ZoneName, keyid uint16) (uint8, error) {
+	p.mu.Lock()
+	gate := p.gate
+	p.mu.Unlock()
+	if gate != nil {
+		gate(keyid)
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.trusted[keyid] && (!p.holdTrust || p.initial[keyid]) {
@@ -1719,5 +1728,46 @@ func TestSeveralKEYsSendNothingWithAKeyTheParentNoLongerTrusts(t *testing.T) {
 	// owed, rather than failing at the send again (CodeRabbit at bba7a10)
 	if got, sent := r.explicitSync(t); sent || !strings.Contains(got, "is not heard in this lead") {
 		t.Errorf("the sync after the parent's refusal: sent %v, %q", sent, got)
+	}
+}
+
+// A refusal heard by an inquiry of an earlier lead does not end the word of
+// a later one: the lead moved while the inquiry waited, and the new lead
+// heard the parent trust the key (CodeRabbit at 604aecc0, key_hold.go:460).
+func TestALateRefusalDoesNotEndALaterLeadsWord(t *testing.T) {
+	r := newSeveralRig(t, "several.laterlead.example.")
+	self := r.conf.localAgentID()
+	r.parentForgets(r.old.keyid) // what the earlier lead's inquiry hears
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	r.parent.mu.Lock()
+	r.parent.gate = func(uint16) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	r.parent.mu.Unlock()
+	answer := make(chan bool, 1)
+	go func() { answer <- r.conf.askParentTrust(r.ctx, r.mpzd.KeyDB, r.zone, r.old.keyid) }()
+	if _, ok := recvWithin(entered, 5*time.Second); !ok {
+		t.Fatal("the inquiry did not reach the parent")
+	}
+	r.leader(r.them)
+	r.leader(self)
+	r.conf.noteTrustHeard(r.zone, r.old.keyid, r.lem.LeadStart(r.zone))
+	close(release)
+	if trusted, ok := recvWithin(answer, 5*time.Second); !ok || trusted {
+		t.Fatalf("the earlier lead's inquiry: trusted %v, answered %v", trusted, ok)
+	}
+	if !r.conf.trustHeardInLead(r.zone, r.old.keyid) {
+		t.Error("an earlier lead's refusal ended the word the present lead heard")
+	}
+	// the refusal of an inquiry in this lead ends it
+	r.parent.mu.Lock()
+	r.parent.gate = nil
+	r.parent.mu.Unlock()
+	if r.conf.askParentTrust(r.ctx, r.mpzd.KeyDB, r.zone, r.old.keyid) || r.conf.trustHeardInLead(r.zone, r.old.keyid) {
+		t.Error("a refusal heard in this lead did not end its word")
 	}
 }
