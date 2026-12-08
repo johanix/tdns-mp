@@ -578,6 +578,50 @@ func TestANotYetOnATakeUpsKEYWithNoRollRecordSendsTheKEYAgain(t *testing.T) {
 	}
 }
 
+// A take-up's key is kept (MPSig0TakeUp) after the take-up, but a "not yet"
+// on a booked KEY with no rolling key behind it sends that key again only
+// while the step that took the parent sync up is taken: outside it, the
+// take-up's key does not go out under a booking that is not the take-up's.
+func TestANotYetOutsideTheTakeUpDoesNotSendTheTakeUpsKey(t *testing.T) {
+	r := newRollRig(t, "leftover.notyet.takeup.example.")
+	toPeer := make(chan *transport.OutgoingMessage, 8)
+	self := r.notifyRig.us
+	if _, known := self.Registry.S.Get(r.them); !known {
+		self.Registry.S.Set(r.them, NewAgent(r.them))
+	}
+	self.Bridge.PeerRegistry.GetOrCreate(string(r.them)).SetMechanismState("DNS", transport.PeerStateOperational, "test")
+	self.Bridge.TransportManager.StartReliableQueue(r.ctx, func(_ context.Context, m *transport.OutgoingMessage) error {
+		if m.RecipientID == string(r.them) {
+			toPeer <- m
+		}
+		return nil
+	})
+	// the zone's key is the one a take-up kept, and still active
+	if err := saveTakeUpKey(r.mpzd.KeyDB, r.zone, r.old.keyid, 1); err != nil {
+		t.Fatal(err)
+	}
+	if keyid, _, ok := loadTakeUpKey(r.mpzd.KeyDB, r.zone); !ok || keyid != r.old.keyid {
+		t.Fatalf("the take-up's key kept: %d (%v), want %d", keyid, ok, r.old.keyid)
+	}
+	r.row(t, tdns.Sig0StateActive, r.old.keyid)
+	if ro := r.roll(t); ro != nil {
+		t.Fatalf("a roll record: %+v", ro)
+	}
+	if r.conf.parentSyncTakenUp(string(r.zone)) {
+		t.Fatal("the take-up's step is taken")
+	}
+	tm := r.conf.InternalMp.MPTransport
+	distID := transport.GenerateDistributionID()
+	tm.rollKEYs.expect(r.zone, distID, []string{canonicalName(string(r.them))})
+	t.Cleanup(func() { tm.rollKEYs.forget(r.zone) })
+	if !r.conf.rollKEYAgain(r.zone, &notYet{zone: r.zone, peer: r.them, distID: distID, at: time.Now()}) {
+		t.Fatal("a not-yet on the booked KEY was not taken as its")
+	}
+	if m, ok := recvWithin(toPeer, 2*time.Second); ok {
+		t.Errorf("sent to the member outside the take-up: distrib %s, payload %+v", m.DistributionID, m.Payload)
+	}
+}
+
 // A recipient that keeps the new KEY and applies it not by its role
 // (IGNORED) has taken it; a refusal fails the try, and the KEY goes again.
 func TestARefusedKEYIsSentAgainAndAnIgnoredOneIsTaken(t *testing.T) {

@@ -905,7 +905,9 @@ func (conf *Config) publishRolledKEY(zone ZoneName, newKey *sig0Row) error {
 // its KEY here too (publishZoneKey), and a take-up's key kept under no roll
 // record, one made for the lead or since the hand-back (pickTakeUpKey), goes
 // again as the take-up's key (MPSig0TakeUp), which it kept before the KEY
-// went out. A roll whose new key is no longer the rolling one sends nothing.
+// went out. A roll whose new key is no longer the rolling one sends nothing,
+// nor does a take-up's key once the step that took the parent sync up is
+// no longer taken.
 func (conf *Config) rollKEYAgain(zone ZoneName, n *notYet) bool {
 	tm := conf.InternalMp.MPTransport
 	if st, ok := tm.rollKEYs.state(zone); !ok || st.distID != n.distID {
@@ -913,10 +915,12 @@ func (conf *Config) rollKEYAgain(zone ZoneName, n *notYet) bool {
 	}
 	tm.notYets.drop(zone, n.peer, n.distID)
 	var key *sig0Row
+	what := "the roll's new KEY"
 	if kdb := conf.zoneKeyDB(zone); kdb != nil {
 		key, _, _ = rollingKey(kdb, zone)
 		if key == nil && conf.parentSyncTakenUp(string(zone)) {
 			if keyid, _, ok := loadTakeUpKey(kdb, zone); ok {
+				what = "the take-up's KEY"
 				for _, state := range []string{tdns.Sig0StatePublished, tdns.Sig0StateActive} {
 					if key = sig0RowByID(kdb, zone, state, keyid); key != nil {
 						break
@@ -926,15 +930,15 @@ func (conf *Config) rollKEYAgain(zone ZoneName, n *notYet) bool {
 		}
 	}
 	if key == nil || key.key == nil {
-		lgEngine.Info("the roll's new KEY a peer answered \"not yet\" is no longer the rolling key: not sent again", "zone", zone, "peer", n.peer, "distrib", n.distID)
+		lgEngine.Info("a KEY a peer answered \"not yet\" is neither the roll's new key nor the take-up's key now: not sent again", "zone", zone, "peer", n.peer, "distrib", n.distID)
 		return true
 	}
 	if err := tm.EnqueueForSpecificAgent(zone, n.peer, zoneKEYUpdate(zone, key.key, publishLocations(zone)), n.distID); err != nil {
 		tm.notYets.add(n)
-		lgEngine.Warn("sending the roll's new KEY again to a peer now in step failed; the engine's tick tries again", "zone", zone, "peer", n.peer, "distrib", n.distID, "err", err)
+		lgEngine.Warn("sending a KEY again to a peer now in step failed; the engine's tick tries again", "zone", zone, "peer", n.peer, "distrib", n.distID, "what", what, "err", err)
 		return true
 	}
-	lgEngine.Info("sent the roll's new KEY again to a peer now in step", "zone", zone, "peer", n.peer, "distrib", n.distID, "keyid", key.keyid)
+	lgEngine.Info("sent a KEY again to a peer now in step", "zone", zone, "peer", n.peer, "distrib", n.distID, "what", what, "keyid", key.keyid)
 	return true
 }
 
