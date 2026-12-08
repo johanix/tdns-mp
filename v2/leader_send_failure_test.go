@@ -313,3 +313,40 @@ func TestAZoneThatLeavesTheConfigForgetsItsStretchWithNoLeader(t *testing.T) {
 		t.Errorf("a zone that stays lost its stretch: since %v, due %t", since.Sub(start), due)
 	}
 }
+
+// A zone that leaves the configuration forgets its stretch with no leader even
+// when its serials cannot be dropped: the book goes by the configuration, not
+// by the store, so the zone added back starts a new stretch (CodeRabbit on
+// #361).
+func TestAZoneThatLeavesTheConfigForgetsItsStretchEvenIfItsSerialsStay(t *testing.T) {
+	_, hdb := storeDB(t)
+	s := loadStore(t, hdb)
+	const gone = "stays.noleader.example."
+	noteKnown(t, s, gone, at(t, 7, "alpha,beta"))
+
+	conf := &Config{Config: &tdns.Config{}}
+	conf.InternalMp.Instructions = s
+	rb := &conf.InternalMp.reconciles
+	const after = 10 * time.Minute
+	start := time.Now()
+	rb.noLeader(canonicalName(gone), true, start, after)
+	if _, due := rb.noLeader(canonicalName(gone), true, start.Add(after), after); !due {
+		t.Fatal("no warning at the leaving time-out")
+	}
+	hdb.DB.Close()                    // the serials cannot be dropped
+	conf.RegisterMPRefreshCallbacks() // the reload that removes the zone
+	s.mu.Lock()
+	kept := s.zones[gone] != nil
+	s.mu.Unlock()
+	if !kept {
+		t.Fatal("the serials were dropped; the test needs them to stay")
+	}
+
+	later := start.Add(time.Hour)
+	if since, due := rb.noLeader(canonicalName(gone), true, later, after); due || !since.Equal(later) {
+		t.Errorf("added back: stretch since %v, due %t; want a new one", since.Sub(start), due)
+	}
+	if _, due := rb.noLeader(canonicalName(gone), true, later.Add(after), after); !due {
+		t.Error("added back: no warning at the new stretch's leaving time-out")
+	}
+}

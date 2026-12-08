@@ -57,14 +57,14 @@ func (conf *Config) RegisterMPRefreshCallbacks() {
 	// A zone that leaves the configuration takes its serials with it
 	// (design rule 3): at the start, and after every zone reload, which
 	// has removed it from tdns's zones by now. What its turns kept of its
-	// reconciliation goes too: a zone added back starts afresh.
-	gone := conf.InternalMp.Instructions.Prune(func(zone string) bool {
+	// reconciliation goes too, even if its serials could not be dropped: a
+	// zone added back starts afresh.
+	inConfig := func(zone string) bool {
 		zd, ok := tdns.Zones.Get(zone)
 		return ok && zd.Options[tdns.OptMultiProvider]
-	})
-	for _, zone := range gone {
-		conf.InternalMp.reconciles.forget(canonicalName(zone))
 	}
+	conf.InternalMp.Instructions.Prune(inConfig)
+	conf.InternalMp.reconciles.prune(inConfig)
 	// the zones this parse found (#401), and nothing of tdns-mp's keeps a
 	// removed or replaced ZoneData alive
 	conf.InternalMp.mpZones.refresh()

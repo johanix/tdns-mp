@@ -494,6 +494,19 @@ func (b *reconcileBook) forget(zone string) {
 	delete(b.zones, zone)
 }
 
+// prune drops what the book keeps of every zone that keep says has left the
+// configuration. It goes by the configuration, not by the serials: a zone
+// whose serials could not be dropped forgets its reconciliation all the same.
+func (b *reconcileBook) prune(keep func(zone string) bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for zone := range b.zones {
+		if !keep(zone) {
+			delete(b.zones, zone)
+		}
+	}
+}
+
 // noVotingMember: no ON record's label is in servers= or signers= under in,
 // as participantsOf counts the voting members; true for no instructions.
 func noVotingMember(in *Instructions) bool {
