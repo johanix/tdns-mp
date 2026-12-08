@@ -1540,6 +1540,31 @@ func TestARecordSettlesWhenTheSilentMemberItWaitsForLosesItsVote(t *testing.T) {
 	}
 }
 
+// A member can lose its vote while a look settles the zone's records. What
+// settles a record reads the vote as the look found it: an addition sent to n
+// alone, which votes at the look, waits on when n loses its vote halfway, as
+// nobody that votes has answered it.
+func TestALookSettlesByOneViewOfWhoVotes(t *testing.T) {
+	r := newLostVoteRig(t, "lookoneview.reconcile.example.")
+	votes, noVote := freezeAt(t, 42, "v", "a,b,n", ""), freezeAt(t, 43, "w", "a,b", "")
+	saved := settleTrackedLooked
+	t.Cleanup(func() { settleTrackedLooked = saved })
+
+	r.activate(t, votes)
+	zdr, tr := r.tracked(t, RRStatePending, []string{roleN})
+	settleTrackedLooked = func(ZoneName) { r.activate(t, noVote) }
+	zdr.settleTracked(r.zone)
+	settleTrackedLooked = saved
+	if tr.State != RRStatePending {
+		t.Errorf("an addition sent to n alone, n losing its vote during the look: %v", tr.State)
+	}
+	// the next look finds no recipient that votes: nothing to settle it on
+	zdr.settleTracked(r.zone)
+	if tr.State != RRStatePending {
+		t.Errorf("an addition sent to n alone, at the next look: %v", tr.State)
+	}
+}
+
 // A provider is down when another withdraws a record, and is then removed. It
 // loses its vote when the leader's step names the removal, not at the
 // activation. The record settles then, and a catch-up answer, which reads the

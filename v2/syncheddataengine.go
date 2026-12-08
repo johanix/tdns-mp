@@ -1037,16 +1037,38 @@ func (zdr *ZoneDataRepo) setExpectedRecipients(zone ZoneName, agent AgentId, dis
 // waits for it, and it is not recorded, as it would count here if the member
 // gained a vote.
 func allRecipientsConfirmed(zone ZoneName, tr *TrackedRR) bool {
+	return allVotersConfirmed(tr, votesNow(zone))
+}
+
+// allVotersConfirmed is allRecipientsConfirmed by the view of who votes that
+// votes gives.
+func allVotersConfirmed(tr *TrackedRR, votes func(string) bool) bool {
 	if len(tr.ExpectedRecipients) == 0 {
 		return true // No tracking — behave as before
 	}
 	for _, r := range tr.ExpectedRecipients {
 		c, ok := tr.Confirmations[r]
-		if (!ok || c.Status == "pending") && !nonVotingMember(zone, AgentId(r)) {
+		if (!ok || c.Status == "pending") && votes(r) {
 			return false
 		}
 	}
 	return true
+}
+
+// votesNow: a recipient has a vote, by the zone's instructions at each look.
+func votesNow(zone ZoneName) func(string) bool {
+	return func(r string) bool { return !nonVotingMember(zone, AgentId(r)) }
+}
+
+// votesAsNow: a recipient of the record has a vote, by the zone's
+// instructions now, each judged once. What settles a record by it reads one
+// view of who votes, also when a vote changes meanwhile (settleTracked).
+func votesAsNow(zone ZoneName, tr *TrackedRR) func(string) bool {
+	voting := make(map[string]bool, len(tr.ExpectedRecipients))
+	for _, r := range tr.ExpectedRecipients {
+		voting[r] = !nonVotingMember(zone, AgentId(r))
+	}
+	return func(r string) bool { return voting[r] }
 }
 
 // anyRecipientAccepted returns true if at least one expected recipient has
@@ -1054,9 +1076,9 @@ func allRecipientsConfirmed(zone ZoneName, tr *TrackedRR) bool {
 // (at least one combiner applied) from RRStateIgnored (all combiners
 // merely persisted). A member with no vote applies nothing here, and whether
 // it has answered yet must not decide the state.
-func anyRecipientAccepted(zone ZoneName, tr *TrackedRR) bool {
+func anyRecipientAccepted(tr *TrackedRR, votes func(string) bool) bool {
 	for _, r := range tr.ExpectedRecipients {
-		if c, ok := tr.Confirmations[r]; ok && c.Status == "accepted" && !nonVotingMember(zone, AgentId(r)) {
+		if c, ok := tr.Confirmations[r]; ok && c.Status == "accepted" && votes(r) {
 			return true
 		}
 	}
@@ -1066,12 +1088,18 @@ func anyRecipientAccepted(zone ZoneName, tr *TrackedRR) bool {
 // settleAddition: an addition is settled once every recipient with a vote has
 // answered.
 func settleAddition(zone ZoneName, tr *TrackedRR) {
-	if !allRecipientsConfirmed(zone, tr) {
+	settleAdditionBy(tr, votesNow(zone))
+}
+
+// settleAdditionBy is settleAddition by the view of who votes that votes
+// gives.
+func settleAdditionBy(tr *TrackedRR, votes func(string) bool) {
+	if !allVotersConfirmed(tr, votes) {
 		return
 	}
 	// If ANY recipient accepted, the RR is accepted.
 	// Only if ALL reported ignored does it go to RRStateIgnored.
-	if anyRecipientAccepted(zone, tr) {
+	if anyRecipientAccepted(tr, votes) {
 		tr.State = RRStateAccepted
 	} else {
 		tr.State = RRStateIgnored
@@ -1087,8 +1115,8 @@ func (zdr *ZoneDataRepo) finishRemoval(zone ZoneName, agent AgentId, rrtype uint
 }
 
 // aRecipientVotes: a recipient of the record has a vote.
-func aRecipientVotes(zone ZoneName, tr *TrackedRR) bool {
-	return slices.ContainsFunc(tr.ExpectedRecipients, func(r string) bool { return !nonVotingMember(zone, AgentId(r)) })
+func aRecipientVotes(tr *TrackedRR, votes func(string) bool) bool {
+	return slices.ContainsFunc(tr.ExpectedRecipients, votes)
 }
 
 // aRecipientRemoved: a recipient has removed the record. A rejection removes
@@ -1096,6 +1124,11 @@ func aRecipientVotes(zone ZoneName, tr *TrackedRR) bool {
 func aRecipientRemoved(tr *TrackedRR) bool {
 	return slices.ContainsFunc(tr.ExpectedRecipients, func(r string) bool { return tr.Confirmations[r].Status == "removed" })
 }
+
+// settleTrackedLooked runs in settleTracked after its look at who votes for a
+// record and before it settles the record: the window a change of vote can
+// land in. A test changes a vote there.
+var settleTrackedLooked = func(zone ZoneName) {}
 
 // settleTracked looks again at the zone's records still waiting for an answer.
 // A recipient that has lost its vote since a record was sent may be all it
@@ -1112,12 +1145,17 @@ func (zdr *ZoneDataRepo) settleTracked(zone ZoneName) {
 				if tr.State != RRStatePending && tr.State != RRStatePendingRemoval {
 					continue
 				}
-				if !aRecipientVotes(zone, tr) {
+				// one look at who votes, for the guard and the settling
+				// both: a vote lost between them settled an addition no
+				// voter had answered
+				votes := votesAsNow(zone, tr)
+				if !aRecipientVotes(tr, votes) {
 					continue
 				}
+				settleTrackedLooked(zone)
 				if tr.State == RRStatePending {
-					settleAddition(zone, tr)
-				} else if aRecipientRemoved(tr) && allRecipientsConfirmed(zone, tr) {
+					settleAdditionBy(tr, votes)
+				} else if aRecipientRemoved(tr) && allVotersConfirmed(tr, votes) {
 					zdr.finishRemoval(zone, agentId, rrtype, tr)
 				}
 				if tr.State != RRStatePending && tr.State != RRStatePendingRemoval {
