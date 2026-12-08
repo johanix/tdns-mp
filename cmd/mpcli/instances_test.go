@@ -21,12 +21,10 @@ import (
 )
 
 // deliberatelyAbsent are the canonical-tree subtrees an instance does not
-// get. All four are package-level command vars, which can hang off one tree
-// only; and none of them targets an mp daemon: auth and report are tdns
-// tools (auth talks to a tdns-auth this CLI has no client for), keys and jwt
-// are offline.
+// get. All three are package-level command vars, which can hang off one
+// tree only; and none of them is an API client of a daemon: report is a
+// tdns tool that sends a DNS report, keys and jwt are offline.
 var deliberatelyAbsent = map[string]string{
-	"signer auth":   "tdns auth tree; static var; targets tdns-auth, not an mp daemon",
 	"signer report": "tdns report tool; static var; not an API client",
 	"signer keys":   "offline JOSE keypair generation; static var",
 	"signer jwt":    "offline JWT inspection; static var",
@@ -113,9 +111,10 @@ func TestInstanceTreeMatchesCanonicalTree(t *testing.T) {
 // that collides with a built-in role, with an existing command, or with an
 // earlier entry is refused with a message that says which; the name
 // show-cmds, which is attached only after wiring, is refused as reserved; an
-// entry without a name is skipped. A role tdns-mpcli has no tree for (imr,
-// which tdns has one for) is refused, and an entry with an old name is
-// refused with the edit that renames it.
+// entry without a name is skipped. An instance of a tdns role tdns-mpcli
+// does not drive (imr, auth) is passed over without a warning (config list
+// shows it as ignored), and an entry with an old name is refused with the
+// tdns-mpcli config update that renames it.
 func TestInstanceWiringFromConfig(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "tdns-mpcli.yaml")
@@ -148,6 +147,9 @@ func TestInstanceWiringFromConfig(t *testing.T) {
    - name: nobody
      role: imr
      config-file: /etc/tdns/x.yaml
+   - name: auth2
+     role: auth
+     config-file: /etc/tdns/tdns-auth2.yaml
    - name: show-cmds
      role: agent
      config-file: /etc/tdns/x.yaml
@@ -161,8 +163,8 @@ func TestInstanceWiringFromConfig(t *testing.T) {
 	root := &cobra.Command{Use: "tdns-mpcli"}
 	root.AddCommand(&cobra.Command{Use: "agent"}, &cobra.Command{Use: "version"})
 
-	if entries := cli.EarlyApiServers(cfg); len(entries) != 12 {
-		t.Fatalf("EarlyApiServers: got %d entries, want 12", len(entries))
+	if entries := cli.EarlyApiServers(cfg); len(entries) != 13 {
+		t.Fatalf("EarlyApiServers: got %d entries, want 13", len(entries))
 	}
 	warnings := mpcli.WireInstances(root, cfg)
 
@@ -184,12 +186,17 @@ func TestInstanceWiringFromConfig(t *testing.T) {
 			t.Errorf("p2-signer is not tdns-mp's signer tree: %v", err)
 		}
 	}
+	for _, notDriven := range []string{"nobody", "auth2"} {
+		if findChild(root, notDriven) != nil {
+			t.Errorf("%q, an instance of a role tdns-mpcli does not drive, is wired", notDriven)
+		}
+	}
 	wantWarnings := []string{
-		"apiservers entry \"tdns-mpsigner\" is the old name of the\nsigner entry",
+		// Wrapped by tdns in lines of at most 72, the first after "tdns-mpcli: ".
+		"apiservers entry \"tdns-mpsigner\" is the old name of the\nsigner entry, and is ignored",
 		`apiservers entry "agent": name collides with a built-in role`,
 		`apiservers entry "version": name collides with the existing "version" command`,
 		`apiservers entry "p2-agent": name collides with an earlier apiservers entry with the same name`,
-		`apiservers entry "nobody": role "imr" has no command tree (known: agent, auditor, combiner, signer)`,
 		`apiservers entry "show-cmds": name is reserved`,
 		`apiservers entry with role but no name`,
 	}
@@ -207,11 +214,15 @@ func TestInstanceWiringFromConfig(t *testing.T) {
 	if len(warnings) != len(wantWarnings) {
 		t.Errorf("got %d warnings, want %d:\n  %s", len(warnings), len(wantWarnings), strings.Join(warnings, "\n  "))
 	}
-	// The old name's fix is an edit of this CLI config, not a tdns-ncli
-	// command (tdns-ncli does not edit tdns-mpcli's entries).
+	// The old name's fix is this tool's own config update. It names the CLI
+	// config this run reads: no --config was given, so the default.
+	fix := cli.ToolName + " config update tdns-mpsigner --rename signer"
 	for _, got := range warnings {
-		if strings.Contains(got, "tdns-mpsigner") && (!strings.Contains(got, cfg) || !strings.Contains(got, "(name: signer)") || strings.Contains(got, "tdns-ncli")) {
-			t.Errorf("old-name warning does not say to edit %s:\n%s", cfg, got)
+		if strings.Contains(got, "tdns-mpsigner") && !strings.Contains(got, fix) {
+			t.Errorf("old-name warning does not say %q:\n%s", fix, got)
+		}
+		if strings.Contains(got, "nobody") || strings.Contains(got, "auth2") {
+			t.Errorf("a warning about an instance of a role tdns-mpcli does not drive:\n%s", got)
 		}
 	}
 }

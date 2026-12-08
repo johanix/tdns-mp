@@ -215,6 +215,11 @@ func (s *actingStore) take(h *ActingHandover, by string) (prev *ActingHandover, 
 		return prev, true, nil
 	}
 	now := time.Now()
+	// a joiner's keys' step handed again, as it is every signerHandoverResend: its
+	// keys have gone to the other signers for this step (JoiningSince)
+	if cur := s.zones[key]; cur != nil && h.Joining && cur.handover.Joining && cur.handover.Serial == h.Serial && cur.handover.Digest == h.Digest && cur.handover.Step == h.Step {
+		now = cur.since
+	}
 	if s.hdb != nil {
 		js, err := json.Marshal(&stored)
 		if err != nil {
@@ -276,6 +281,16 @@ func (conf *Config) combinerTakeHandover(msg *AgentMsgPostPlus, localAgents map[
 	}
 	// what the combiner acted by before
 	pubkeyBefore := mpzd.pubkeyHere()
+	// Before the hand-over is kept: a stop between the two finds the same
+	// change at the next hand-over, and drops what is left (design 5.4).
+	if store.changesNSmgmt(h) {
+		readContributionsAgain(conf, mpzd, zone)
+		dropped, err := mpzd.dropStoredNS()
+		if err != nil {
+			return refuse(fmt.Sprintf("the stored NS could not be dropped: %v", err))
+		}
+		lgCombiner.Info("the hand-over changes nsmgmt: the stored NS of every origin is dropped", "zone", zone, "records", dropped)
+	}
 	prev, changed, err := store.take(h, sender)
 	switch {
 	case errors.Is(err, errHandoverOlder):

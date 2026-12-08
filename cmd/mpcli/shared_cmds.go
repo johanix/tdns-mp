@@ -28,21 +28,24 @@ func init() {
 	rootCmd.AddCommand(cli.VersionCmd)
 	rootCmd.AddCommand(mpconfigure.Cmd)
 
-	// Signer. The canonical tree also carries four package-level commands
+	// "config add|update|list|check": maintain the CLI config's
+	// apiservers: list. "client init": the operator's own certificate.
+	// Both are tdns's, for the roles mpcli's package registered. Attached
+	// here, before wireInstances runs, so an instance named "config" or
+	// "client" is refused as the collision it is.
+	rootCmd.AddCommand(cli.NewCliConfigCmd())
+	rootCmd.AddCommand(cli.NewClientTopCmd())
+
+	// Signer. The canonical tree also carries three package-level commands
 	// that an instance tree cannot (a *cobra.Command has one parent): tdns's
-	// ReportCmd and AuthCmd, and this package's RootKeysCmd and JwtCmd. Kept
-	// here so nothing an operator could type before is gone.
+	// ReportCmd, and this package's RootKeysCmd and JwtCmd. tdns's AuthCmd
+	// hung here too and is gone: it aimed at a tdns-auth, and what the mp
+	// signer serves of it is signer ping, daemon and zone.
 	signer := mpcli.NewSignerTree("signer", "signer")
-	signer.AddCommand(cli.ReportCmd, cli.AuthCmd, mpcli.RootKeysCmd, mpcli.JwtCmd)
+	signer.AddCommand(cli.ReportCmd, mpcli.RootKeysCmd, mpcli.JwtCmd)
 	rootCmd.AddCommand(signer)
 
 	rootCmd.AddCommand(mpcli.NewCombinerTree("combiner", "combiner"))
 	rootCmd.AddCommand(mpcli.NewAgentTree("agent", "agent"))
 	rootCmd.AddCommand(mpcli.NewAuditorTree("auditor", "auditor"))
-
-	// The factories guard their own daemon subtrees; tdns's AuthCmd under
-	// signer is not built by one. Its daemon start, stop and restart would
-	// otherwise fall back to the host's /etc/tdns/tdns-auth.yaml when this
-	// CLI config has no auth entry.
-	mpcli.GuardDaemonLifecycle(rootCmd)
 }

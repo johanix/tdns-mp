@@ -16,8 +16,8 @@ import "github.com/miekg/dns"
 // in zones of their own; without it the combiners publish nothing there. A
 // parent that requires DNSSEC of a child cannot validate the apex KEY of a
 // zone that has no DS yet, only the signal name in a provider's signed zone,
-// so a customer wanting that parent says pubkey.
-func publishLocations(zone ZoneName) []string {
+// so a customer wanting that parent says pubkey. A test stands in for it.
+var publishLocations = func(zone ZoneName) []string {
 	locs := []string{"at-apex"}
 	if mpzd, ok := Zones.Get(dns.Fqdn(string(zone))); ok && mpzd != nil && mpzd.pubkeyHere() {
 		locs = append(locs, "at-ns")

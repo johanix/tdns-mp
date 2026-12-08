@@ -75,6 +75,15 @@ func (zdr *ZoneDataRepo) noteCombinerSend(zone ZoneName, agent AgentId, rrtypes 
 	}
 }
 
+// combinerHoldsSet reports whether this agent's combiner holds agent's set of
+// rrtype as the repo last changed it: its final confirmation of that hand-over
+// arrived, or no change of the set was handed over here, and the set came from
+// the combiner's own read.
+func (zdr *ZoneDataRepo) combinerHoldsSet(zone ZoneName, agent AgentId, rrtype uint16) bool {
+	n := zdr.notes[zone][agent][rrtype]
+	return n == nil || n.distID != "" && !n.confirmed.IsZero()
+}
+
 // noteCombinerConfirmed notes the combiner's final confirmation of distID.
 // For a set that an empty replace emptied no record carries the ID, so the
 // note is found by the ID, not through the records.
@@ -346,12 +355,12 @@ func applyOwnRead(zd *MPZoneData, a *ownReadAnswer, zdr *ZoneDataRepo, self Agen
 		lgEngine.Info("the combiner has not loaded the zone's stored contributions; this agent's own state is not read", "zone", a.zone)
 		return
 	case editsLoaded:
-		applyEditsToSDE(zd.ZoneData, a.resp.AgentRecords, zdr, self, a.sentAt)
+		applyEditsToSDE(zd.ZoneData, a.resp.AgentRecords, a.resp.Acting, zdr, self, a.sentAt)
 		zdr.markOwnState(a.zone, true, "")
 	default:
 		applied := editsRecordCount(a.resp.AgentRecords) > 0 && !(a.reread && zdr.olderApplied[a.zone])
 		if applied {
-			applyEditsToSDE(zd.ZoneData, a.resp.AgentRecords, zdr, self, a.sentAt)
+			applyEditsToSDE(zd.ZoneData, a.resp.AgentRecords, a.resp.Acting, zdr, self, a.sentAt)
 			if zdr.olderApplied == nil {
 				zdr.olderApplied = map[ZoneName]bool{}
 			}
