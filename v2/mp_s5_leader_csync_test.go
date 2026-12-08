@@ -319,28 +319,45 @@ func rejectedCsync(t *testing.T, zone string, reject func(r *notifyRig, distID, 
 // all the same, for a parent that scans for it. One that cannot be handed
 // over for distribution is asked again for by the failure chain, as for a
 // parent with a scheme, and that ask makes it again; each sync still
-// answers that nothing was sent.
+// answers that nothing was sent. Both ways of finding no scheme: at the
+// syncher's look, and in tdns's own plan, when the parent drops its last
+// scheme after the look has found it.
 func TestAFailedCsyncHandoverIsAskedAgainWhenTheParentOffersNoScheme(t *testing.T) {
-	saved := delegationSyncFailureDelays
-	delegationSyncFailureDelays = append([]time.Duration{50 * time.Millisecond}, repeat(time.Hour, 7)...)
-	t.Cleanup(func() { delegationSyncFailureDelays = saved })
-	logs := zonesLog(t)
-	r := newNotifyRigWith(t, "noscheme.csync.example.", "", true, func(r *notifyRig) {
-		cacheDsync(t, r, "_dsync."+r.mpzd.GetParent())
-		r.noDataEngine = true
-	}, repeat(time.Minute, 4)...)
-	z := r.mpzd.ZoneName
-	r.parent.holdsNS("ns1."+z, r.oldNS)
+	for _, tc := range []struct {
+		name, zone string
+		stale      bool // the look still finds the scheme the parent has dropped
+	}{
+		{"at the look", "noscheme.csync.example.", false},
+		{"dropped after the look", "dropped.csync.example.", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			saved := delegationSyncFailureDelays
+			delegationSyncFailureDelays = append([]time.Duration{50 * time.Millisecond}, repeat(time.Hour, 7)...)
+			t.Cleanup(func() { delegationSyncFailureDelays = saved })
+			logs := zonesLog(t)
+			r := newNotifyRigWith(t, tc.zone, "", true, func(r *notifyRig) {
+				cacheDsync(t, r, "_dsync."+r.mpzd.GetParent())
+				if tc.stale {
+					r.conf.InternalMp.parentOffer = func(context.Context, *tdns.ZoneData) (parentOffer, error) {
+						return parentOffer{parent: r.mpzd.GetParent(), found: "will try NOTIFY", usable: true, schemes: "NOTIFY"}, nil
+					}
+				}
+				r.noDataEngine = true
+			}, repeat(time.Minute, 4)...)
+			z := r.mpzd.ZoneName
+			r.parent.holdsNS("ns1."+z, r.oldNS)
 
-	r.ask()
-	waitLines(t, logs, "DEBUG", msgNothingSent, 2)
-	r.logged(t, 2, `msg="the zone's CSYNC could not be handed over for distribution" zone=`+z)
-	r.logged(t, 1, `msg="the delegation sync failed; asking again" zone=`+z+" failure=1 in=50ms")
-	r.logged(t, 1, `msg="the delegation sync failed; asking again" zone=`+z+" failure=2 in=1h0m0s")
-	if n := r.chains(); n != 1 {
-		t.Errorf("%d failure chains, want the one that asks again for the CSYNC", n)
+			r.ask()
+			waitLines(t, logs, "DEBUG", msgNothingSent, 2)
+			r.logged(t, 2, `msg="the zone's CSYNC could not be handed over for distribution" zone=`+z)
+			r.logged(t, 1, `msg="the delegation sync failed; asking again" zone=`+z+" failure=1 in=50ms")
+			r.logged(t, 1, `msg="the delegation sync failed; asking again" zone=`+z+" failure=2 in=1h0m0s")
+			if n := r.chains(); n != 1 {
+				t.Errorf("%d failure chains, want the one that asks again for the CSYNC", n)
+			}
+			r.quiet(t, 0, "to a parent that offers no scheme")
+		})
 	}
-	r.quiet(t, 0, "to a parent that offers no scheme")
 }
 
 // A parent that takes UPDATE gets its UPDATE at once: it carries the change
