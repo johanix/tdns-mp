@@ -484,8 +484,13 @@ func (hdb *HsyncDB) syncDelegation(ctx context.Context, conf *Config, notifyq ch
 	}
 	// Nothing goes to a parent that offers no scheme this zone can use. The
 	// CSYNC above is made all the same: it is in the zone for a parent that
-	// scans for it, whether or not it publishes DSYNC.
+	// scans for it, whether or not it publishes DSYNC. One that could not be
+	// distributed is asked again for by the failure chain, as below, while
+	// the parent is still sent nothing.
 	if err := conf.noUsableScheme(runCtx, hdb, ds); err != nil {
+		if csyncErr != nil && runCtx.Err() == nil && !ownerSyncsDelegation(ds.ZoneData) {
+			conf.delegationSyncFailed(ctx, ds.ZoneName, csyncErr)
+		}
 		return "", 0, tdns.UpdateResult{}, false, err
 	}
 	// Room for more than the two NOTIFYs a sync sends (CSYNC, CDS): the sync

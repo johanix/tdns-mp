@@ -315,6 +315,34 @@ func rejectedCsync(t *testing.T, zone string, reject func(r *notifyRig, distID, 
 	r.quiet(t, 300*time.Millisecond, "a second time")
 }
 
+// The parent offers no scheme: nothing goes to it, but the CSYNC is made
+// all the same, for a parent that scans for it. One that cannot be handed
+// over for distribution is asked again for by the failure chain, as for a
+// parent with a scheme, and that ask makes it again; each sync still
+// answers that nothing was sent.
+func TestAFailedCsyncHandoverIsAskedAgainWhenTheParentOffersNoScheme(t *testing.T) {
+	saved := delegationSyncFailureDelays
+	delegationSyncFailureDelays = append([]time.Duration{50 * time.Millisecond}, repeat(time.Hour, 7)...)
+	t.Cleanup(func() { delegationSyncFailureDelays = saved })
+	logs := zonesLog(t)
+	r := newNotifyRigWith(t, "noscheme.csync.example.", "", true, func(r *notifyRig) {
+		cacheDsync(t, r, "_dsync."+r.mpzd.GetParent())
+		r.noDataEngine = true
+	}, repeat(time.Minute, 4)...)
+	z := r.mpzd.ZoneName
+	r.parent.holdsNS("ns1."+z, r.oldNS)
+
+	r.ask()
+	waitLines(t, logs, "DEBUG", msgNothingSent, 2)
+	r.logged(t, 2, `msg="the zone's CSYNC could not be handed over for distribution" zone=`+z)
+	r.logged(t, 1, `msg="the delegation sync failed; asking again" zone=`+z+" failure=1 in=50ms")
+	r.logged(t, 1, `msg="the delegation sync failed; asking again" zone=`+z+" failure=2 in=1h0m0s")
+	if n := r.chains(); n != 1 {
+		t.Errorf("%d failure chains, want the one that asks again for the CSYNC", n)
+	}
+	r.quiet(t, 0, "to a parent that offers no scheme")
+}
+
 // A parent that takes UPDATE gets its UPDATE at once: it carries the change
 // itself, and waits for nobody. The CSYNC is made and distributed beside
 // it all the same.
