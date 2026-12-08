@@ -187,9 +187,12 @@ func sig0RowByID(kdb *tdns.KeyDB, zone ZoneName, state string, keyid uint16) *si
 // rollBook: the rolls a pass runs for, one at a time per zone, and their
 // goroutines. A leaf lock.
 type rollBook struct {
-	mu         sync.Mutex
-	running    map[ZoneName]bool
-	swept      map[ZoneName]time.Time // the last sweep of retired keys
+	mu      sync.Mutex
+	running map[ZoneName]bool
+	swept   map[ZoneName]time.Time // the last sweep of retired keys
+	// sweepOwed: the zones whose last sweep left a retired key to ask
+	// about or delete, which the tick sweeps again (rollsDue)
+	sweepOwed  map[ZoneName]bool
 	goroutines sync.WaitGroup
 }
 
@@ -207,6 +210,31 @@ func (b *rollBook) sweepDue(zone ZoneName, every time.Duration) bool {
 	}
 	b.swept[zone] = time.Now()
 	return true
+}
+
+// oweSweep notes whether the zone's retired keys are left to sweep again.
+func (b *rollBook) oweSweep(zone ZoneName, owed bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sweepOwed == nil {
+		b.sweepOwed = map[ZoneName]bool{}
+	}
+	if owed {
+		b.sweepOwed[canonZone(zone)] = true
+	} else {
+		delete(b.sweepOwed, canonZone(zone))
+	}
+}
+
+// sweepsOwed are the zones left to sweep again.
+func (b *rollBook) sweepsOwed() []ZoneName {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []ZoneName
+	for zone := range b.sweepOwed {
+		out = append(out, zone)
+	}
+	return out
 }
 
 func (b *rollBook) claim(zone ZoneName) bool {
@@ -616,8 +644,13 @@ func (conf *Config) rollOnce(ctx context.Context, zone ZoneName, cause syncCause
 
 // rollsDue runs a pass of every roll in the agent's keystores, its own and
 // each zone's (zoneKeyDB): the backstop, from the 30 s ticker, which carries
-// a roll waiting for its members and one whose retry is due.
+// a roll waiting for its members and one whose retry is due. It sweeps again
+// each zone whose last sweep left a retired key (sweepRetiredKeys), at most
+// every roll-retry.
 func (conf *Config) rollsDue(ctx context.Context) {
+	for _, zone := range conf.InternalMp.sig0Rolls.sweepsOwed() {
+		conf.sweepInBackground(ctx, zone)
+	}
 	seen := map[*tdns.KeyDB]bool{}
 	var kdbs []*tdns.KeyDB
 	add := func(kdb *tdns.KeyDB) {
@@ -679,8 +712,19 @@ func (conf *Config) rollPass(ctx context.Context, zone ZoneName, cause syncCause
 		if time.Now().Before(r.nextTry) {
 			return
 		}
+		rollBeforeKeySetup(zone)
 		var next string
 		_ = conf.keySetupLocked(zone, func() error {
+			// a freeze or a lead move while the pass waited for the lock
+			// holds the step too; the next pass takes it up. That narrows
+			// the window, and does not close it: a freeze is not taken
+			// under this lock
+			if lem := conf.InternalMp.LeaderElectionManager; lem == nil || !lem.IsLeader(zone) {
+				return nil
+			}
+			if cause != syncStep && len(conf.zoneFrozen(string(zone))) > 0 {
+				return nil
+			}
 			next, err = conf.rollStep(ctx, kdb, r)
 			return nil
 		})
@@ -724,6 +768,11 @@ func (conf *Config) rollPass(ctx context.Context, zone ZoneName, cause syncCause
 		lgAgent.Info("rolling the zone's SIG(0) key", "zone", zone, "phase", next, "old", r.oldKeyid, "new", r.newKeyid)
 	}
 }
+
+// rollBeforeKeySetup runs in a pass after its checks and before it waits for
+// the key-setup lock: the window a freeze or a lead move can land in. A test
+// puts one there.
+var rollBeforeKeySetup = func(zone ZoneName) {}
 
 // rollStep does the roll's next phase, under the zone's key-setup lock. It
 // returns the phase reached, "" while it waits, or an error for a retry.
@@ -823,8 +872,13 @@ func (conf *Config) publishRolledKEY(zone ZoneName, newKey *sig0Row) error {
 	}
 	distID := transport.GenerateDistributionID()
 	tm.rollKEYs.expect(zone, distID, expected)
+	var lead uint64
+	if lem := conf.InternalMp.LeaderElectionManager; lem != nil {
+		lead = lem.LeadStart(zone)
+	}
+	locations := publishLocations(zone)
 	// an agent the KEY is not queued for would never answer: the try fails
-	_, _, agentsErr, err := sendZoneKEY(tm, zone, newKey.key, distID)
+	_, _, agentsErr, err := sendZoneKEYAt(tm, zone, newKey.key, distID, locations)
 	if err == nil {
 		err = agentsErr
 	}
@@ -832,11 +886,44 @@ func (conf *Config) publishRolledKEY(zone ZoneName, newKey *sig0Row) error {
 		tm.rollKEYs.forget(zone)
 		return fmt.Errorf("the new KEY could not be sent: %w", err)
 	}
-	conf.noteKeySent(zone, newKey.keyid)
+	conf.noteKeySent(zone, newKey.keyid, lead, locations)
 	// the zone's key is published: an earlier publication that failed, or
 	// was held, no longer holds the zone. No set-up runs during the roll
 	conf.InternalMp.keyPolls.published(zone)
 	return nil
+}
+
+// rollKEYAgain sends the roll's new KEY again to a peer that answered its
+// distribution "not yet" and is in step now (resendInStep), and reports
+// whether n was the roll's. It goes as the roll sent it (publishRolledKEY),
+// the KEY with its publish instruction, under the distribution's own ID, so
+// that the peer's word on it is its word on the new KEY (rollKEYs). The
+// complete replace sent again in its place names the zone's KEY only while
+// the leader's own copy serves it alone, and a SUCCESS to one without it
+// counted as the peer having taken the new KEY: the old key could be
+// deleted at the parent before the peer had the new one. A roll whose new
+// key is no longer the rolling one sends nothing.
+func (conf *Config) rollKEYAgain(zone ZoneName, n *notYet) bool {
+	tm := conf.InternalMp.MPTransport
+	if st, ok := tm.rollKEYs.state(zone); !ok || st.distID != n.distID {
+		return false
+	}
+	tm.notYets.drop(zone, n.peer, n.distID)
+	var key *sig0Row
+	if kdb := conf.zoneKeyDB(zone); kdb != nil {
+		key, _, _ = rollingKey(kdb, zone)
+	}
+	if key == nil || key.key == nil {
+		lgEngine.Info("the roll's new KEY a peer answered \"not yet\" is no longer the rolling key: not sent again", "zone", zone, "peer", n.peer, "distrib", n.distID)
+		return true
+	}
+	if err := tm.EnqueueForSpecificAgent(zone, n.peer, zoneKEYUpdate(zone, key.key, publishLocations(zone)), n.distID); err != nil {
+		tm.notYets.add(n)
+		lgEngine.Warn("sending the roll's new KEY again to a peer now in step failed; the engine's tick tries again", "zone", zone, "peer", n.peer, "distrib", n.distID, "err", err)
+		return true
+	}
+	lgEngine.Info("sent the roll's new KEY again to a peer now in step", "zone", zone, "peer", n.peer, "distrib", n.distID, "keyid", key.keyid)
+	return true
 }
 
 // rollKEYAwaited is whom the booked KEY still waits for: none once every
@@ -1084,18 +1171,30 @@ func (conf *Config) sweepInBackground(ctx context.Context, zone ZoneName) {
 // that the parent may still trust (by what was last recorded of it) is asked
 // about, and deleted at the parent, signed with the zone's key. A key the
 // parent does not trust is not asked about again. At most every roll-retry
-// while one is left to ask about.
+// while one is left to ask about: a sweep that leaves one (an inquiry or a
+// delete that failed) is owed, and the tick sweeps again (rollsDue), with
+// these checks made again. One that finds none to sweep, or no sweep to
+// make here, owes none: the end of a set-up or a key poll sweeps then.
 func (conf *Config) sweepRetiredKeys(ctx context.Context, zone ZoneName) {
+	b := &conf.InternalMp.sig0Rolls
 	lem := conf.InternalMp.LeaderElectionManager
 	kdb := conf.zoneKeyDB(zone)
 	if lem == nil || !lem.IsLeader(zone) || kdb == nil {
+		b.oweSweep(zone, false)
 		return
 	}
 	if r, err := loadRoll(kdb, zone); err != nil || r != nil {
+		if r != nil {
+			b.oweSweep(zone, false)
+		}
 		return
 	}
 	zk, err := readZoneKey(kdb, zone)
-	if err != nil || zk.held == nil || zk.rolling || len(zk.active) != 1 || zk.held.parentState != edns0.KeyStateTrusted {
+	if err != nil {
+		return
+	}
+	if zk.held == nil || zk.rolling || len(zk.active) != 1 || zk.held.parentState != edns0.KeyStateTrusted {
+		b.oweSweep(zone, false)
 		return
 	}
 	retired, err := sig0Rows(kdb, zone, tdns.Sig0StateRetired)
@@ -1105,18 +1204,26 @@ func (conf *Config) sweepRetiredKeys(ctx context.Context, zone ZoneName) {
 	retired = slices.DeleteFunc(retired, func(old sig0Row) bool {
 		return old.key == nil || old.keyid == zk.held.keyid || (old.parentState != 0 && old.parentState != edns0.KeyStateTrusted)
 	})
-	if len(retired) == 0 || !conf.InternalMp.sig0Rolls.sweepDue(zone, rollRetryFor(conf.MpConfig())) {
+	if len(retired) == 0 {
+		b.oweSweep(zone, false)
 		return
 	}
+	if !b.sweepDue(zone, rollRetryFor(conf.MpConfig())) {
+		return
+	}
+	left := false
+	defer func() { b.oweSweep(zone, left) }()
 	for _, old := range retired {
 		state, err := conf.rollParentOf().keyState(ctx, zone, old.keyid)
 		if err != nil {
-			lgAgent.Warn("the parent could not be asked about a retired SIG(0) key of the zone", "zone", zone, "keyid", old.keyid, "err", err)
+			lgAgent.Warn("the parent could not be asked about a retired SIG(0) key of the zone, trying again", "zone", zone, "keyid", old.keyid, "err", err)
+			left = true
 			continue
 		}
 		if state == edns0.KeyStateTrusted {
 			if err := conf.deleteKeyAtParent(ctx, zone, old.key, zk.held); err != nil {
-				lgAgent.Warn("the parent still trusts a retired SIG(0) key of the zone, and its delete failed", "zone", zone, "keyid", old.keyid, "err", err)
+				lgAgent.Warn("the parent still trusts a retired SIG(0) key of the zone, and its delete failed, trying again", "zone", zone, "keyid", old.keyid, "err", err)
+				left = true
 				continue
 			}
 			lgAgent.Info("a retired SIG(0) key of the zone the parent still trusted is deleted there", "zone", zone, "keyid", old.keyid, "signer", zk.held.keyid)
@@ -1179,6 +1286,9 @@ func (conf *Config) dropOtherKEYs(ctx context.Context, zdr *ZoneDataRepo, zone Z
 	every := rollRetryFor(conf.MpConfig())
 	self := conf.localAgentID()
 	if self != "" && sameName(string(self), string(leader)) {
+		// a drop of its own KEY belongs to a lead it lost: leading, it
+		// holds that KEY again (noteKeySent forgets it too)
+		tm.keyPurges.forget(zone, self)
 		conf.dropLeftoverKEYs(ctx, zdr, ar, zone, self, every)
 		return
 	}
@@ -1208,7 +1318,8 @@ func (conf *Config) dropOtherKEYs(ctx context.Context, zdr *ZoneDataRepo, zone Z
 			tm.keyPurges.forget(zone, id)
 			continue
 		}
-		if tm.keyPurges.taken(zone, id) {
+		keys := keyRRIDs(od.RRtypes.GetOnlyRRSet(dns.TypeKEY).RRs)
+		if tm.keyPurges.taken(zone, id, keys) {
 			od.RRtypes.Delete(dns.TypeKEY)
 			zdr.removeTracking(zone, id, dns.TypeKEY)
 			tm.keyPurges.forget(zone, id)
@@ -1218,7 +1329,7 @@ func (conf *Config) dropOtherKEYs(ctx context.Context, zdr *ZoneDataRepo, zone Z
 		if !held {
 			continue
 		}
-		distID, due := tm.keyPurges.due(zone, id, every)
+		distID, due := tm.keyPurges.due(zone, id, keys, every)
 		if !due {
 			continue
 		}
@@ -1249,7 +1360,8 @@ func (conf *Config) dropOwnKEY(ctx context.Context, zdr *ZoneDataRepo, zone Zone
 		tm.keyPurges.forget(zone, self)
 		return
 	}
-	if tm.keyPurges.taken(zone, self) {
+	keys := keysBeside(zone, leaderKEY)
+	if tm.keyPurges.taken(zone, self, keys) {
 		if ar, ok := zdr.Repo.Get(zone); ok && ar != nil {
 			if od, ok := ar.Data.Get(self); ok && od != nil && od.RRtypes != nil {
 				od.RRtypes.Delete(dns.TypeKEY)
@@ -1262,7 +1374,7 @@ func (conf *Config) dropOwnKEY(ctx context.Context, zdr *ZoneDataRepo, zone Zone
 	if !w.trusted {
 		return
 	}
-	distID, due := tm.keyPurges.due(zone, self, every)
+	distID, due := tm.keyPurges.due(zone, self, keys, every)
 	if !due {
 		return
 	}
@@ -1302,7 +1414,8 @@ func (conf *Config) dropLeftoverKEYs(ctx context.Context, zdr *ZoneDataRepo, ar 
 	w := conf.keyTrustWord(ctx, zone, nil)
 	for _, id := range others {
 		od, _ := ar.Data.Get(id)
-		if tm.keyPurges.taken(zone, id) {
+		keys := keyRRIDs(od.RRtypes.GetOnlyRRSet(dns.TypeKEY).RRs)
+		if tm.keyPurges.taken(zone, id, keys) {
 			od.RRtypes.Delete(dns.TypeKEY)
 			zdr.removeTracking(zone, id, dns.TypeKEY)
 			tm.keyPurges.forget(zone, id)
@@ -1319,7 +1432,7 @@ func (conf *Config) dropLeftoverKEYs(ctx context.Context, zdr *ZoneDataRepo, ar 
 		if !w.trusted {
 			continue
 		}
-		distID, due := tm.keyPurges.due(zone, id, every)
+		distID, due := tm.keyPurges.due(zone, id, keys, every)
 		if !due {
 			continue
 		}
@@ -1482,6 +1595,23 @@ func publishesBeside(zone ZoneName, keys []dns.RR) bool {
 	})
 }
 
+// keysBeside are the key tags of the KEYs the apex of this agent's copy of
+// the zone publishes beside keys, in order: this agent's own, at a member
+// whose former lead's KEY stayed (dropOwnKEY).
+func keysBeside(zone ZoneName, keys []dns.RR) []uint16 {
+	var out []uint16
+	for _, k := range publishedKeys(zone) {
+		if !slices.ContainsFunc(keys, func(rr dns.RR) bool {
+			held, ok := rr.(*dns.KEY)
+			return ok && sameKey(held, k)
+		}) {
+			out = append(out, k.KeyTag())
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // retryKEYPurges: the tick's word on the KEYs held under another name than
 // the zone's leader's: those the combiner has dropped go from the data, and
 // the others are asked for again when due. On the engine's goroutine.
@@ -1550,7 +1680,8 @@ var sendKEYPurge = func(tm *MPTransportBridge, zone ZoneName, origin AgentId, di
 }
 
 // keyPurgeBook: the drops of KEYs held under another name this agent asked
-// its combiner for, and whether it has made them. A leaf lock.
+// its combiner for, of which KEY (its key tags), and whether it has made
+// them. A leaf lock.
 type keyPurgeBook struct {
 	mu   sync.Mutex
 	sent map[keyPurgeKey]*keyPurgeSent
@@ -1565,15 +1696,16 @@ type keyPurgeSent struct {
 	distID  string
 	at      time.Time
 	dropped bool
+	keys    []uint16 // the key tags of the KEY the drop was asked for
 }
 
 func purgeKey(zone ZoneName, origin AgentId) keyPurgeKey {
 	return keyPurgeKey{zone: canonZone(zone), origin: canonicalName(string(origin))}
 }
 
-// due books a new request for origin's drop, under a new distribution ID,
-// unless the combiner has made it or one went within every.
-func (b *keyPurgeBook) due(zone ZoneName, origin AgentId, every time.Duration) (string, bool) {
+// due books a new request for the drop of origin's KEY, keys, under a new
+// distribution ID, unless the combiner has made it or one went within every.
+func (b *keyPurgeBook) due(zone ZoneName, origin AgentId, keys []uint16, every time.Duration) (string, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.sent == nil {
@@ -1584,7 +1716,7 @@ func (b *keyPurgeBook) due(zone ZoneName, origin AgentId, every time.Duration) (
 		return "", false
 	}
 	distID := transport.GenerateDistributionID()
-	b.sent[k] = &keyPurgeSent{distID: distID, at: time.Now()}
+	b.sent[k] = &keyPurgeSent{distID: distID, at: time.Now(), keys: slices.Clone(keys)}
 	return distID, true
 }
 
@@ -1610,11 +1742,23 @@ func (b *keyPurgeBook) heard(distID, status, message string, notYet bool) {
 	}
 }
 
-func (b *keyPurgeBook) taken(zone ZoneName, origin AgentId) bool {
+// taken: the combiner has made the drop of origin's KEY keys. A drop it
+// made of another KEY, one origin held before this one reached this agent,
+// is forgotten, and this KEY is judged anew: else a newer KEY would go from
+// the data on the word on the older, while the combiner may hold it.
+func (b *keyPurgeBook) taken(zone ZoneName, origin AgentId, keys []uint16) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	s := b.sent[purgeKey(zone, origin)]
-	return s != nil && s.dropped
+	k := purgeKey(zone, origin)
+	s := b.sent[k]
+	if s == nil || !s.dropped {
+		return false
+	}
+	if !slices.Equal(s.keys, keys) {
+		delete(b.sent, k)
+		return false
+	}
+	return true
 }
 
 func (b *keyPurgeBook) forget(zone ZoneName, origin AgentId) {

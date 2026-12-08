@@ -475,7 +475,8 @@ func (tm *MPTransportBridge) noteNotYetAfter(zone ZoneName, peer AgentId, distID
 // a complete answer to a request for the zone's state has it but with no
 // catch_up, the leader's KEY with its publish instruction (#206), under the
 // distribution's own ID, so that the peer's answer settles what waits for
-// it there, a key's propagation included. A peer
+// it there, a key's propagation included. The leader's withdrawal and its
+// roll's new KEY go again as themselves (withdrawAgain, rollKEYAgain). A peer
 // ahead of this agent waits for its activation; past the peer, the peer
 // keeps it until it catches up (rule 6). Nothing goes once this agent's
 // provider no longer contributes to the zone. A zone whose answer cannot be
@@ -504,11 +505,15 @@ func (conf *Config) resendInStep(zdr *ZoneDataRepo, zone ZoneName) {
 		}
 	}
 	// a withdrawal this agent sent as the zone's leader goes again as
-	// itself, not as this agent's own records (plan S16)
+	// itself, not as this agent's own records (plan S16), and so does its
+	// roll's new KEY (plan S17a)
 	own := due[:0:0]
 	for _, n := range due {
 		if sw, ok := zdr.withdrawalSent(n.distID); ok {
 			conf.withdrawAgain(zone, n, sw)
+			continue
+		}
+		if conf.rollKEYAgain(zone, n) {
 			continue
 		}
 		own = append(own, n)
