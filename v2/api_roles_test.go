@@ -222,6 +222,10 @@ func TestMPRouteRoleClassification(t *testing.T) {
 //
 //   - the routes it found are the ones the builders mount (mountedRoutes), so
 //     the parse misses none;
+//   - each route in mpRouteRoles has one handler in every builder that
+//     mounts it, as the table is per route; a route of tdns's keeps tdns's
+//     roles whichever handler a daemon mounts on it (the agent's
+//     /zone/parentsync wraps tdns's handler, the signer's is tdns's own);
 //   - every command a handler knows is listed for its route, unless the route
 //     is admin for everything ("*": admin);
 //   - a non-admin "*" only on a route whose handler has no command at all;
@@ -335,30 +339,38 @@ func TestMPRouteRolesMatchTheHandlers(t *testing.T) {
 
 	ncmds := 0
 	for route, ms := range found {
-		m := ms[0]
 		table, mine := mpRouteRoles[route]
-		for _, o := range ms[1:] {
-			// the roles of tdns's own routes are tdns's (not in the table), so
-			// tdns-mp may wrap tdns's handler in one daemon and not in another
-			// (the agent's /zone/parentsync, S17a); a route tdns-mp declares
-			// has one handler for every builder
-			if mine && o.handler != m.handler {
-				t.Errorf("route %s: handler %s in %s, %s in %s; the role table is per route", route, m.handler, m.builder, o.handler, o.builder)
-			}
-		}
 		if !mine {
 			// tdns's route (TestMPRouteRolesCoverEveryMountedRoute says
 			// when it is not): tdns's own handler is tdns's test's business,
-			// a handler of tdns-mp's on it is this test's.
-			if m.external || !tdnsDeclares(route) {
+			// a handler of tdns-mp's on it is this test's. The roles are
+			// tdns's whichever handler serves, so daemons may mount
+			// different ones on it: check each handler of tdns-mp's.
+			var mpHandlers []string
+			seen := map[string]bool{}
+			for _, m := range ms {
+				if !m.external && !seen[m.handler] {
+					seen[m.handler] = true
+					mpHandlers = append(mpHandlers, m.handler)
+				}
+			}
+			if len(mpHandlers) == 0 || !tdnsDeclares(route) {
 				continue
 			}
-			for _, c := range handlerCommands(t, funcs, consts, m.handler) {
-				if tdns.RequiredApiRole(route, c) == tdns.RoleAdmin {
-					t.Errorf("route %s is tdns's, but command %q of tdns-mp's %s needs admin there over TCP: tdns does not list it", route, c, m.handler)
+			for _, h := range mpHandlers {
+				for _, c := range handlerCommands(t, funcs, consts, h) {
+					if tdns.RequiredApiRole(route, c) == tdns.RoleAdmin {
+						t.Errorf("route %s is tdns's, but command %q of tdns-mp's %s needs admin there over TCP: tdns does not list it", route, c, h)
+					}
 				}
 			}
 			continue
+		}
+		m := ms[0]
+		for _, o := range ms[1:] {
+			if o.handler != m.handler {
+				t.Errorf("route %s: handler %s in %s, %s in %s; the role table is per route", route, m.handler, m.builder, o.handler, o.builder)
+			}
 		}
 		if m.external {
 			t.Errorf("route %s is in mpRouteRoles, but its handler %s is not tdns-mp's, so this test cannot hold its commands to the table", route, m.handler)
