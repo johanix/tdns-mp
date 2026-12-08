@@ -76,7 +76,7 @@ const (
 // into signers= is none of these: it is refused by decision, whatever is
 // built (RefusedServerToSigner).
 const (
-	builtKinds   changeKind = kindRolesTaken | kindServerRole | kindSignerRole | kindNSmgmt | kindUpstream | kindPubkey
+	builtKinds   changeKind = kindRolesTaken | kindServerRole | kindSignerRole | kindNSmgmt | kindParentSync | kindUpstream | kindPubkey
 	carriedKinds changeKind = kindRolesTaken | kindServerRole | kindSignerRole | kindNSmgmt | kindParentSync | kindUpstream | kindPubkey
 )
 

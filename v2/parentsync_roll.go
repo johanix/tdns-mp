@@ -65,6 +65,10 @@ const (
 	rollPublished = "published"
 	rollActivated = "activated"
 	rollDone      = "done"
+	// the take-up's new key (plan S20, takeUpKey): made published at the
+	// step that takes the parent sync up, made active once it is served,
+	// then offered; the record goes when the step is no longer taken
+	rollTakeUp = "take-up"
 )
 
 // sig0Roll is one roll, as MPSig0Rolls holds it.
@@ -161,10 +165,10 @@ func rollZones(kdb *tdns.KeyDB) []ZoneName {
 // error: it says nothing of which key is the zone's.
 func rollingKey(kdb *tdns.KeyDB, zone ZoneName) (key *sig0Row, sent bool, err error) {
 	r, err := loadRoll(kdb, zone)
-	if err != nil || r == nil || (r.phase != rollAdded && r.phase != rollPublished) {
+	if err != nil || r == nil || (r.phase != rollAdded && r.phase != rollPublished && r.phase != rollTakeUp) {
 		return nil, false, err
 	}
-	return sig0RowByID(kdb, zone, tdns.Sig0StatePublished, r.newKeyid), r.phase == rollPublished, nil
+	return sig0RowByID(kdb, zone, tdns.Sig0StatePublished, r.newKeyid), r.phase == rollPublished || r.phase == rollTakeUp, nil
 }
 
 func sig0RowByID(kdb *tdns.KeyDB, zone ZoneName, state string, keyid uint16) *sig0Row {
@@ -479,6 +483,16 @@ func makeRolledKey(kdb *tdns.KeyDB, zone ZoneName, alg uint8) (oldKeyid, newKeyi
 	case zk.held.parentState != edns0.KeyStateTrusted:
 		return 0, 0, fmt.Errorf("this agent has no record that the parent trusts the SIG(0) key %d of zone %s", zk.held.keyid, zone)
 	}
+	newKeyid, err = makePublishedKey(kdb, zone, alg, "sig0-roll")
+	if err != nil {
+		return 0, 0, err
+	}
+	return zk.held.keyid, newKeyid, nil
+}
+
+// makePublishedKey makes a new SIG(0) key for the zone, kept published, not
+// active: tdns signs with the first active key.
+func makePublishedKey(kdb *tdns.KeyDB, zone ZoneName, alg uint8, creator string) (uint16, error) {
 	resp, err := sig0KeyMgmtRetried(kdb, tdns.KeystorePost{
 		Command:    "sig0-mgmt",
 		SubCommand: "generate",
@@ -486,7 +500,7 @@ func makeRolledKey(kdb *tdns.KeyDB, zone ZoneName, alg uint8) (oldKeyid, newKeyi
 		Keyname:    string(zone),
 		Algorithm:  alg,
 		State:      tdns.Sig0StatePublished,
-		Creator:    "sig0-roll",
+		Creator:    creator,
 	})
 	if err == nil && resp != nil && resp.Error {
 		err = fmt.Errorf("%s", resp.ErrorMsg)
@@ -495,9 +509,9 @@ func makeRolledKey(kdb *tdns.KeyDB, zone ZoneName, alg uint8) (oldKeyid, newKeyi
 		err = fmt.Errorf("the keystore returned no key")
 	}
 	if err != nil {
-		return 0, 0, fmt.Errorf("the new SIG(0) key of %s: %w", zone, err)
+		return 0, fmt.Errorf("the new SIG(0) key of %s: %w", zone, err)
 	}
-	return zk.held.keyid, resp.GeneratedSig0Key.KeyRR.KeyTag(), nil
+	return resp.GeneratedSig0Key.KeyRR.KeyTag(), nil
 }
 
 // oweRoll keeps the roll of the zone's key as owed, on disk, unless a roll is
@@ -679,8 +693,16 @@ func (conf *Config) rollPass(ctx context.Context, zone ZoneName, cause syncCause
 			// the roll ends here; with no leader known yet it waits
 			if lem != nil {
 				if leader, ok := lem.ZoneLeader(zone); ok && !sameName(string(leader), string(conf.localAgentID())) {
-					conf.endRollHere(kdb, r, leader)
+					conf.endRollHere(kdb, r, "another agent leads the zone, "+string(leader))
 				}
+			}
+			return
+		}
+		// the take-up's key is the step's to carry, and its record ends
+		// with the step
+		if r.phase == rollTakeUp {
+			if !conf.parentSyncTakenUp(string(zone)) {
+				conf.endRollHere(kdb, r, "the step that took the parent sync up is over")
 			}
 			return
 		}
@@ -879,8 +901,13 @@ func (conf *Config) publishRolledKEY(zone ZoneName, newKey *sig0Row) error {
 // complete replace sent again in its place names the zone's KEY only while
 // the leader's own copy serves it alone, and a SUCCESS to one without it
 // counted as the peer having taken the new KEY: the old key could be
-// deleted at the parent before the peer had the new one. A roll whose new
-// key is no longer the rolling one sends nothing.
+// deleted at the parent before the peer had the new one. The take-up books
+// its KEY here too (publishZoneKey), and a take-up's key kept under no roll
+// record, one made for the lead or since the hand-back (pickTakeUpKey), goes
+// again as the take-up's key (MPSig0TakeUp), which it kept before the KEY
+// went out. A roll whose new key is no longer the rolling one sends nothing,
+// nor does a take-up's key once the step that took the parent sync up is
+// no longer taken.
 func (conf *Config) rollKEYAgain(zone ZoneName, n *notYet) bool {
 	tm := conf.InternalMp.MPTransport
 	if st, ok := tm.rollKEYs.state(zone); !ok || st.distID != n.distID {
@@ -888,20 +915,57 @@ func (conf *Config) rollKEYAgain(zone ZoneName, n *notYet) bool {
 	}
 	tm.notYets.drop(zone, n.peer, n.distID)
 	var key *sig0Row
+	what := "the roll's new KEY"
 	if kdb := conf.zoneKeyDB(zone); kdb != nil {
 		key, _, _ = rollingKey(kdb, zone)
+		if key == nil && conf.parentSyncTakenUp(string(zone)) {
+			if keyid, _, ok := loadTakeUpKey(kdb, zone); ok {
+				what = "the take-up's KEY"
+				for _, state := range []string{tdns.Sig0StatePublished, tdns.Sig0StateActive} {
+					if key = sig0RowByID(kdb, zone, state, keyid); key != nil {
+						break
+					}
+				}
+			}
+		}
 	}
 	if key == nil || key.key == nil {
-		lgEngine.Info("the roll's new KEY a peer answered \"not yet\" is no longer the rolling key: not sent again", "zone", zone, "peer", n.peer, "distrib", n.distID)
+		lgEngine.Info("a KEY a peer answered \"not yet\" is neither the roll's new key nor the take-up's key now: not sent again", "zone", zone, "peer", n.peer, "distrib", n.distID)
 		return true
 	}
 	if err := tm.EnqueueForSpecificAgent(zone, n.peer, zoneKEYUpdate(zone, key.key, publishLocations(zone)), n.distID); err != nil {
 		tm.notYets.add(n)
-		lgEngine.Warn("sending the roll's new KEY again to a peer now in step failed; the engine's tick tries again", "zone", zone, "peer", n.peer, "distrib", n.distID, "err", err)
+		lgEngine.Warn("sending a KEY again to a peer now in step failed; the engine's tick tries again", "zone", zone, "peer", n.peer, "distrib", n.distID, "what", what, "err", err)
 		return true
 	}
-	lgEngine.Info("sent the roll's new KEY again to a peer now in step", "zone", zone, "peer", n.peer, "distrib", n.distID, "keyid", key.keyid)
+	lgEngine.Info("sent a KEY again to a peer now in step", "zone", zone, "peer", n.peer, "distrib", n.distID, "what", what, "keyid", key.keyid)
 	return true
+}
+
+// rollKEYAwaited is whom the booked KEY still waits for: none once every
+// recipient has taken it (SUCCESS or IGNORED), members with no role after
+// S12's time-out; an error names a recipient that gave any other final word.
+func (conf *Config) rollKEYAwaited(zone ZoneName, st rollKEY) ([]string, error) {
+	var awaited []string
+	for _, rcpt := range st.expected {
+		w, heard := st.heard[rcpt]
+		switch {
+		case !heard:
+			awaited = append(awaited, rcpt)
+		case w.status != "SUCCESS" && w.status != "IGNORED":
+			return nil, fmt.Errorf("%s did not take the new KEY (%s: %s)", rcpt, w.status, w.message)
+		}
+	}
+	if len(awaited) > 0 {
+		only, wait := nonVotingOnly(zone, awaited, st.since, time.Now(), noRoleTimeoutFor(conf.MpConfig()))
+		if !only || wait > 0 {
+			return awaited, nil
+		}
+		for _, a := range awaited {
+			lgEngine.Warn("a member with no role did not confirm in time, going on", "zone", zone, "member", a, "what", "the zone's new KEY")
+		}
+	}
+	return nil, nil
 }
 
 // rollMembers is step 4: once every recipient has confirmed the new KEY
@@ -925,25 +989,13 @@ func (conf *Config) rollMembers(kdb *tdns.KeyDB, r *sig0Roll) (string, error) {
 		}
 		return "", conf.publishRolledKEY(zone, newKey)
 	}
-	var awaited []string
-	for _, rcpt := range st.expected {
-		w, heard := st.heard[rcpt]
-		switch {
-		case !heard:
-			awaited = append(awaited, rcpt)
-		case w.status != "SUCCESS" && w.status != "IGNORED":
-			tm.rollKEYs.forget(zone)
-			return "", fmt.Errorf("%s did not take the new KEY (%s: %s)", rcpt, w.status, w.message)
-		}
+	awaited, err := conf.rollKEYAwaited(zone, st)
+	if err != nil {
+		tm.rollKEYs.forget(zone)
+		return "", err
 	}
 	if len(awaited) > 0 {
-		only, wait := nonVotingOnly(zone, awaited, st.since, time.Now(), noRoleTimeoutFor(conf.MpConfig()))
-		if !only || wait > 0 {
-			return "", nil
-		}
-		for _, a := range awaited {
-			lgEngine.Warn("a member with no role did not confirm in time, going on", "zone", zone, "member", a, "what", "the zone's new KEY")
-		}
+		return "", nil
 	}
 	if err := activateRolledKey(kdb, zone, r.newKeyid, r.oldKeyid); err != nil {
 		return "", fmt.Errorf("making key %d active and retiring key %d: %w", r.newKeyid, r.oldKeyid, err)
@@ -989,27 +1041,45 @@ func activateRolledKey(kdb *tdns.KeyDB, zone ZoneName, newKeyid, oldKeyid uint16
 // owner): when the zone publishes the new KEY the new key is made active and
 // the old one retired, as an import would; otherwise a new key made here
 // alone is deleted, and one the parent took is retired: the parent trusts
-// it until this agent, leading, deletes it there (sweepRetiredKeys).
-func (conf *Config) endRollHere(kdb *tdns.KeyDB, r *sig0Roll, leader AgentId) {
+// it until this agent, leading, deletes it there (sweepRetiredKeys). The hand-over
+// of the parent sync to the owner ends a roll at the leader itself the same way,
+// and then deletes what the parent still trusts (deleteAgentsKey); why says which.
+func (conf *Config) endRollHere(kdb *tdns.KeyDB, r *sig0Roll, why string) {
 	zone := r.zone
 	var err error
 	_ = conf.keySetupLocked(zone, func() error {
-		newKey := sig0RowByID(kdb, zone, tdns.Sig0StatePublished, r.newKeyid)
-		pub := publishedKeys(zone)
-		switch {
-		case newKey == nil:
-		case len(pub) == 1 && sameKey(pub[0], newKey.key):
-			err = activateRolledKey(kdb, zone, r.newKeyid, r.oldKeyid)
-		case r.phase == rollMade:
-			err = sig0KeyChange(kdb, tdns.KeystorePost{Command: "sig0-mgmt", SubCommand: "delete", Zone: string(zone), Keyname: string(zone), Keyid: r.newKeyid})
-		default:
-			err = sig0KeyChange(kdb, tdns.KeystorePost{Command: "sig0-mgmt", SubCommand: "setstate", Keyname: dns.Fqdn(string(zone)), Keyid: r.newKeyid, State: tdns.Sig0StateRetired})
-		}
-		if err == nil {
-			err = deleteRoll(kdb, zone)
-		}
+		err = endRollLocked(kdb, r)
 		return nil
 	})
+	conf.rollEnded(r, why, err)
+}
+
+// endRollLocked is endRollHere's work in the keystore, under the zone's
+// key-setup lock. A take-up's new key, never offered before it is active,
+// goes as a roll's new key not yet added does.
+func endRollLocked(kdb *tdns.KeyDB, r *sig0Roll) error {
+	zone := r.zone
+	var err error
+	newKey := sig0RowByID(kdb, zone, tdns.Sig0StatePublished, r.newKeyid)
+	pub := publishedKeys(zone)
+	switch {
+	case newKey == nil:
+	case len(pub) == 1 && sameKey(pub[0], newKey.key):
+		err = activateRolledKey(kdb, zone, r.newKeyid, r.oldKeyid)
+	case r.phase == rollMade || r.phase == rollTakeUp:
+		err = sig0KeyChange(kdb, tdns.KeystorePost{Command: "sig0-mgmt", SubCommand: "delete", Zone: string(zone), Keyname: string(zone), Keyid: r.newKeyid})
+	default:
+		err = sig0KeyChange(kdb, tdns.KeystorePost{Command: "sig0-mgmt", SubCommand: "setstate", Keyname: dns.Fqdn(string(zone)), Keyid: r.newKeyid, State: tdns.Sig0StateRetired})
+	}
+	if err == nil {
+		err = deleteRoll(kdb, zone)
+	}
+	return err
+}
+
+// rollEnded logs a roll ended here and forgets its KEY's booking.
+func (conf *Config) rollEnded(r *sig0Roll, why string, err error) {
+	zone := r.zone
 	if err != nil {
 		lgAgent.Error("the roll of the zone's SIG(0) key could not be ended here", "zone", zone, "phase", r.phase, "err", err)
 		return
@@ -1017,8 +1087,80 @@ func (conf *Config) endRollHere(kdb *tdns.KeyDB, r *sig0Roll, leader AgentId) {
 	if tm := conf.InternalMp.MPTransport; tm != nil {
 		tm.rollKEYs.forget(zone)
 	}
-	lgAgent.Info("the roll of the zone's SIG(0) key ends here: another agent leads the zone", "zone", zone, "phase", r.phase,
-		"old", r.oldKeyid, "new", r.newKeyid, "leader", leader)
+	lgAgent.Info("the roll of the zone's SIG(0) key ends here: "+why, "zone", zone, "phase", r.phase,
+		"old", r.oldKeyid, "new", r.newKeyid)
+	// An abandoned take-up's key is gone here, and its KEY, under this
+	// agent's name, goes from every agent's combiner, not only from this
+	// agent's own (plan S20)
+	if r.phase == rollTakeUp && conf.keyGone(zone, r.newKeyid) {
+		conf.takeKEYBack(zone)
+	}
+}
+
+// keyGone: this agent's keystore holds keyid neither published nor active.
+func (conf *Config) keyGone(zone ZoneName, keyid uint16) bool {
+	kdb := conf.zoneKeyDB(zone)
+	return kdb != nil && sig0RowByID(kdb, zone, tdns.Sig0StatePublished, keyid) == nil &&
+		sig0RowByID(kdb, zone, tdns.Sig0StateActive, keyid) == nil
+}
+
+// takeKEYBack takes this agent's own KEY back at its combiner and every
+// agent's (keyTakeBack).
+func (conf *Config) takeKEYBack(zone ZoneName) {
+	tm := conf.InternalMp.MPTransport
+	if tm == nil {
+		return
+	}
+	if err := sendKEYTakeBack(tm, zone); err != nil {
+		lgAgent.Warn("the abandoned take-up's KEY could not be taken back at every agent", "zone", zone, "err", err)
+		return
+	}
+	lgAgent.Info("the abandoned take-up's KEY is taken back at this agent's combiner and every agent's", "zone", zone)
+}
+
+// keyTakeBack is the take-back of the sender's own KEY, sendZoneKEY's
+// undoing: an empty replace, and a publish instruction with no location,
+// which takes the KEY's instruction back with it. Every agent takes it from
+// its sender, whoever leads (keyTakenBack).
+func keyTakeBack(zone ZoneName) *ZoneUpdate {
+	return &ZoneUpdate{
+		Zone:       zone,
+		Operations: []core.RROperation{{Operation: "replace", RRtype: "KEY"}},
+		Publish:    &core.PublishInstruction{},
+	}
+}
+
+// sendKEYTakeBack sends the take-back to this agent's combiner and to the
+// zone's agents, as sendZoneKEY sends the KEY; a test stands in for it.
+var sendKEYTakeBack = func(tm *MPTransportBridge, zone ZoneName) error {
+	distID, err := tm.EnqueueForCombiner(zone, keyTakeBack(zone), "")
+	if err != nil {
+		return err
+	}
+	return tm.EnqueueForZoneAgents(zone, keyTakeBack(zone), distID)
+}
+
+// keyTakenBack: u is its sender's take-back of its own KEY (keyTakeBack):
+// every CSYNC or KEY it carries is an empty replace of KEY, and its publish
+// instruction, if any, publishes nothing.
+func keyTakenBack(u *SynchedDataUpdate) bool {
+	if u == nil || u.Update == nil || u.DeliveredBy == "" || !sameName(string(u.DeliveredBy), string(u.AgentId)) {
+		return false
+	}
+	if p := u.Update.Publish; p != nil && (len(p.KEYRRs) > 0 || len(p.CDSRRs) > 0 || len(p.Locations) > 0) {
+		return false
+	}
+	takenBack := false
+	for _, op := range u.Update.Operations {
+		if !leaderOnlyOp(op) {
+			continue
+		}
+		if !strings.EqualFold(op.RRtype, dns.TypeToString[dns.TypeKEY]) || op.Operation != "replace" || len(op.Records) > 0 { // not-a-name: an RR type
+			return false
+		}
+		takenBack = true
+	}
+	return takenBack
 }
 
 func sig0KeyChange(kdb *tdns.KeyDB, kp tdns.KeystorePost) error {
@@ -1113,6 +1255,9 @@ func (conf *Config) rollLine(kdb *tdns.KeyDB, zone ZoneName) string {
 	r, err := loadRoll(kdb, zone)
 	if err != nil || r == nil {
 		return ""
+	}
+	if r.phase == rollTakeUp {
+		return fmt.Sprintf("taking the parent sync up: new key %d in place of key %d", r.newKeyid, r.oldKeyid)
 	}
 	// since when it is owed: the zone's debt, which may be older than this
 	// agent's roll (an earlier leader's)

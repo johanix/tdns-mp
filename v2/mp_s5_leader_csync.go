@@ -225,7 +225,7 @@ func (conf *Config) distributeCsync(ctx context.Context, zone string, csync *dns
 				Records:   []string{csync.String()},
 			}},
 		},
-		Step:     conf.InternalMp.reconciles.asksSync(canonicalName(zone)),
+		Step:     conf.InternalMp.reconciles.asksSync(canonicalName(zone)) || conf.parentSyncTakenUp(zone),
 		Response: answer,
 	}
 	var stopped <-chan struct{}
@@ -553,6 +553,11 @@ func (conf *Config) refuseCsyncNotFromLeader(u *SynchedDataUpdate, msgQs *MsgQs)
 	}
 	same := func(a, b AgentId) bool { return sameName(string(a), string(b)) }
 	if known && same(sender, leader) && same(u.AgentId, leader) {
+		return ""
+	}
+	// a sender's take-back of its own KEY, whoever leads: an abandoned
+	// take-up's (plan S20)
+	if keyTakenBack(u) {
 		return ""
 	}
 	u.Update.Publish = nil

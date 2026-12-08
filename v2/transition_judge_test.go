@@ -263,9 +263,7 @@ func TestAServerThatDropsItsUpstreamAsItMovesIntoSignersIsRefusedOnce(t *testing
 
 func TestAKindWithoutItsStepsIsRefused(t *testing.T) {
 	from := jAt(t, 41, jServers2, jAlpha, jBeta, jCharlie)
-	for _, c := range []struct{ param, reason string }{
-		{jServers2 + ` parentsync="agent"`, "changes parentsync"},
-	} {
+	for _, c := range []struct{ param, reason string }{} {
 		to := jAt(t, 42, c.param, jAlpha, jBeta, jCharlie)
 		wantRefusals(t, c.reason, judgeTransition(from, to), Refusal{RefusedNotBuilt, c.reason + ": not built yet"})
 		wantRefusals(t, c.reason+", once built", judge(from, to, allKinds, allKinds))
