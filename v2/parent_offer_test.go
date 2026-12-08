@@ -509,6 +509,32 @@ func TestTheIdentitySyncWaitsQuietlyForAParentScheme(t *testing.T) {
 	}
 }
 
+// The auditor's syncher is tdns's: for a parent that dropped its last
+// scheme between the identity sync's look and the syncher's own, it warns
+// in its own notices and answers NothingSent. The identity sync notes that
+// answer, so its next looks at the parent, which still offers nothing, do
+// not warn a second time.
+func TestTheIdentitySyncDoesNotWarnAgainAfterNothingSent(t *testing.T) {
+	logs := zonesLog(t)
+	pace := identitySyncPace{fast: identitySync.fast, interval: time.Millisecond, max: 8 * time.Millisecond,
+		remind: time.Hour, recheck: time.Millisecond}
+	var looks atomic.Int32
+	offer := func(context.Context, *tdns.ZoneData) (parentOffer, error) {
+		if looks.Add(1) == 1 {
+			return parentOffer{parent: "example.", found: "will try NOTIFY", usable: true, schemes: "NOTIFY"}, nil
+		}
+		return parentOffer{parent: "example.", found: "no usable scheme; all skipped (parent example. publishes no DSYNC records)",
+			schemes: "no DSYNC records"}, nil
+	}
+	r := newIdentitySyncRigWith(t, "agent.nothingsent.example.", pace, []string{"notify"}, offer)
+	r.next(t).Response <- tdns.DelegationSyncStatus{Parent: "example.", NothingSent: true,
+		Msg: "the parent offers no scheme this zone can use"}
+	waitLines(t, logs, "DEBUG", msgStillNoScheme, 3)
+	if n := logLines(t, logs, "WARN", msgNoScheme); n != 0 {
+		t.Errorf("the no-scheme warning was logged %d times after the syncher's NothingSent, want none\n%s", n, logs)
+	}
+}
+
 // The identity zone's SIG(0) setup is queued only when the parent
 // advertises the UPDATE target the bootstrap goes to. A parent with other
 // schemes and no UPDATE gets one warning, and the sync goes on through the

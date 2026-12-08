@@ -42,7 +42,8 @@ func TestHostPrefix(t *testing.T) {
 }
 
 // The identity zone needs its SIG(0) key only as a parentsync child that may
-// reach its parent by UPDATE; the scheme name is matched case-insensitively.
+// reach its parent by UPDATE; the scheme name is matched case-insensitively
+// and trimmed, as the tdns planner matches it.
 func TestIdentityZoneUsesUpdate(t *testing.T) {
 	parentsync := map[tdns.ZoneOption]bool{tdns.OptParentSync: true}
 	for _, tc := range []struct {
@@ -53,6 +54,7 @@ func TestIdentityZoneUsesUpdate(t *testing.T) {
 	}{
 		{"parentsync, update", parentsync, []string{"update"}, true},
 		{"parentsync, notify and UPDATE", parentsync, []string{"notify", "UPDATE"}, true},
+		{"parentsync, padded UPDATE", parentsync, []string{" UPDATE "}, true},
 		{"parentsync, notify only", parentsync, []string{"notify"}, false},
 		{"parentsync, no schemes", parentsync, nil, false},
 		{"no parentsync, update", nil, []string{"update"}, false},

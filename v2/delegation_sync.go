@@ -502,8 +502,13 @@ func (hdb *HsyncDB) syncDelegation(ctx context.Context, conf *Config, notifyq ch
 	}
 	// Nothing goes to a parent that offers no scheme this zone can use. The
 	// CSYNC above is made all the same: it is in the zone for a parent that
-	// scans for it, whether or not it publishes DSYNC.
+	// scans for it, whether or not it publishes DSYNC. One that could not be
+	// distributed is asked again for by the failure chain, as below, while
+	// the parent is still sent nothing.
 	if err := conf.noUsableScheme(runCtx, hdb, ds); err != nil {
+		if csyncErr != nil && runCtx.Err() == nil && !ownerSyncsDelegation(ds.ZoneData) {
+			conf.delegationSyncFailed(ctx, ds.ZoneName, csyncErr)
+		}
 		return "", 0, tdns.UpdateResult{}, false, err
 	}
 	// Room for more than the two NOTIFYs a sync sends (CSYNC, CDS): the sync
@@ -525,8 +530,15 @@ func (hdb *HsyncDB) syncDelegation(ctx context.Context, conf *Config, notifyq ch
 		// asks for all it needs first and sends last. Should that change,
 		// what a failed sync handed over is not sent on. A parent that has
 		// dropped its last usable scheme since the look above is sent
-		// nothing, as one that offered none then.
-		return msg, rcode, ur, false, conf.planOffersNothing(ds, err)
+		// nothing, as one that offered none then, and a CSYNC that could
+		// not be distributed is asked again for by the failure chain, as
+		// at the look.
+		err = conf.planOffersNothing(ds, err)
+		var none errNoUsableScheme
+		if errors.As(err, &none) && csyncErr != nil && runCtx.Err() == nil && !ownerSyncsDelegation(ds.ZoneData) {
+			conf.delegationSyncFailed(ctx, ds.ZoneName, csyncErr)
+		}
+		return msg, rcode, ur, false, err
 	}
 	if ownerSyncsDelegation(ds.ZoneData) {
 		// The zone's owner took the sync over while this sync ran: its
