@@ -67,6 +67,9 @@ type MPTransportBridge struct {
 
 	// combinerID is the AgentId of the combiner (from config), used by EnqueueForCombiner.
 	combinerID AgentId
+	// combinerConfigured: the agent's config names a combiner; combinerID
+	// has a default either way (ownCombiner).
+	combinerConfigured bool
 
 	// signerID is the identity of the local signer (tdns-auth) for KEYSTATE signaling.
 	signerID string
@@ -261,6 +264,11 @@ type MPTransportBridgeConfig struct {
 	// CombinerID is the identity of the combiner for this agent (from config).
 	// Used by EnqueueForCombiner to know which AgentRegistry entry is the combiner.
 	CombinerID string
+	// CombinerConfigured says whether the agent's config names a combiner
+	// (multi-provider.combiner). CombinerID is "combiner" when the config
+	// gives no identity, whether or not it names a combiner: only a
+	// configured one is the agent's own (hasLocalDaemons, isLocalDaemon).
+	CombinerConfigured bool
 
 	// SignerID is the identity of the local signer for KEYSTATE signaling (Phase 6).
 	SignerID string
@@ -326,6 +334,7 @@ func NewMPTransportBridge(cfg *MPTransportBridgeConfig) (*MPTransportBridge, err
 		msgQs:                     cfg.MsgQs,
 		SupportedMechanisms:       supportedMechanisms,
 		combinerID:                AgentId(cfg.CombinerID),
+		combinerConfigured:        cfg.CombinerConfigured,
 		signerID:                  cfg.SignerID,
 		signerAddress:             cfg.SignerAddress,
 		pendingDnskeyPropagations: make(map[string]*PendingDnskeyPropagation),
@@ -752,7 +761,18 @@ func NewMPTransportBridge(cfg *MPTransportBridgeConfig) (*MPTransportBridge, err
 // hasLocalDaemons says whether this is an agent with a signer or combiner of
 // its own.
 func (tm *MPTransportBridge) hasLocalDaemons() bool {
-	return (tm.role == "" || tm.role == roleAgent) && (tm.combinerID != "" || tm.signerID != "")
+	return (tm.role == "" || tm.role == roleAgent) && (tm.ownCombiner() != "" || tm.signerID != "")
+}
+
+// ownCombiner is the identity of this agent's own combiner: "" when its
+// config names none, though combinerID is then the default "combiner". That
+// default is no daemon of this agent's, and a peer of that name is not heard
+// over DNS for it.
+func (tm *MPTransportBridge) ownCombiner() string {
+	if !tm.combinerConfigured {
+		return ""
+	}
+	return string(tm.combinerID)
 }
 
 // isLocalDaemon says whether id is this agent's own signer or combiner.
@@ -761,7 +781,8 @@ func (tm *MPTransportBridge) isLocalDaemon(id string) bool {
 		return false
 	}
 	id = dns.Fqdn(id)
-	return (tm.combinerID != "" && core.EqualNames(id, dns.Fqdn(string(tm.combinerID)))) ||
+	combiner := tm.ownCombiner()
+	return (combiner != "" && core.EqualNames(id, dns.Fqdn(combiner))) ||
 		(tm.signerID != "" && core.EqualNames(id, dns.Fqdn(tm.signerID)))
 }
 

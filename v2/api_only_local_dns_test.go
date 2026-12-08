@@ -36,6 +36,23 @@ const (
 // localDNSOtherID.
 func localDNSAgent(t *testing.T, signerAddr string, mechanisms ...string) *peerEnv {
 	t.Helper()
+	return localDNSAgentWith(t, localDNSSignerID, signerAddr, localDNSCombinerID, true, mechanisms...)
+}
+
+// localDNSAgentWith is localDNSAgent with the signer and combiner given:
+// signerID "" is a config that names no signer, and combinerConfigured
+// false one that names no combiner, where combinerID is what initMPAgent
+// then sets, the default "combiner". It authorizes the signer and combiner
+// its config names, as initMPAgent does, and the other agent.
+func localDNSAgentWith(t *testing.T, signerID, signerAddr, combinerID string, combinerConfigured bool, mechanisms ...string) *peerEnv {
+	t.Helper()
+	authorized := []string{localDNSOtherID}
+	if signerID != "" {
+		authorized = append(authorized, signerID)
+	}
+	if combinerConfigured {
+		authorized = append(authorized, combinerID)
+	}
 	mp := &MultiProviderConf{Identity: localDNSAgentID}
 	registry := &AgentRegistry{
 		S: core.NewStringer[AgentId, *Agent](), LocalAgent: mp,
@@ -55,8 +72,8 @@ func localDNSAgent(t *testing.T, signerAddr string, mechanisms ...string) *peerE
 		Role: roleAgent, LocalID: localDNSAgentID, ControlZone: localDNSAgentID,
 		APITimeout: 2 * time.Second, DNSTimeout: 2 * time.Second,
 		AgentRegistry: registry, MsgQs: msgQs, ChunkMode: "edns0", SupportedMechanisms: mechanisms,
-		CombinerID: localDNSCombinerID, SignerID: localDNSSignerID, SignerAddress: signerAddr,
-		AuthorizedPeers: func() []string { return []string{localDNSSignerID, localDNSCombinerID, localDNSOtherID} },
+		CombinerID: combinerID, CombinerConfigured: combinerConfigured, SignerID: signerID, SignerAddress: signerAddr,
+		AuthorizedPeers: func() []string { return authorized },
 		GetZone:         tdns.Zones.Get, GetZoneNames: tdns.Zones.Keys,
 	})
 	if err != nil {
@@ -111,7 +128,8 @@ func serveDNSOn(t *testing.T, handle dns.HandlerFunc) string {
 
 // An agent without the DNS mechanism has the DNS transport for its own
 // signer and combiner, and DNS goes to them and to no one else. With the
-// mechanism, DNS goes to any peer.
+// mechanism, DNS goes to any peer. A combiner its config does not name is
+// not its own, though it has a default name.
 func TestAnAgentWithoutDNSHasItForItsOwnSignerAndCombinerOnly(t *testing.T) {
 	apiOnly := localDNSAgent(t, "127.0.0.1:53", "api")
 	if apiOnly.Bridge.DNSTransport == nil {
@@ -135,6 +153,45 @@ func TestAnAgentWithoutDNSHasItForItsOwnSignerAndCombinerOnly(t *testing.T) {
 			t.Errorf("api+dns agent: dnsWith(%q) = %v, want %v", tc.peer, got, tc.both)
 		}
 	}
+
+	// An agent's config may name no combiner. initMPAgent then still sets
+	// combinerID to the default "combiner", and that name is no daemon of
+	// the agent's: no DNS to or from a peer of that name, and no DNS
+	// transport for it. A configured combiner with no identity has that name
+	// and is the agent's own.
+	noCombiner := localDNSAgentWith(t, localDNSSignerID, "127.0.0.1:53", "combiner", false, "api")
+	if noCombiner.Bridge.DNSTransport == nil {
+		t.Error("an api-only agent with a signer and no combiner has no DNS transport")
+	}
+	neither := localDNSAgentWith(t, "", "", "combiner", false, "api")
+	if neither.Bridge.DNSTransport != nil {
+		t.Error("an api-only agent with neither a signer nor a combiner has a DNS transport")
+	}
+	defaultName := localDNSAgentWith(t, "", "", "combiner", true, "api")
+	if defaultName.Bridge.DNSTransport == nil {
+		t.Error("an api-only agent whose combiner is configured with no identity has no DNS transport")
+	}
+	noCombinerBoth := localDNSAgentWith(t, localDNSSignerID, "127.0.0.1:53", "combiner", false, "api", "dns")
+	for _, tc := range []struct {
+		name  string
+		agent *peerEnv
+		peer  string
+		want  bool
+	}{
+		{"api-only, no combiner", noCombiner, "combiner.", false},
+		{"api-only, no combiner", noCombiner, "COMBINER", false},
+		{"api-only, no combiner", noCombiner, localDNSSignerID, true},
+		{"api-only, neither", neither, "combiner.", false},
+		{"api-only, neither", neither, localDNSSignerID, false},
+		{"api-only, combiner with no identity", defaultName, "combiner.", true},
+		{"api-only, combiner with no identity", defaultName, "COMBINER", true},
+		{"api+dns, no combiner", noCombinerBoth, "combiner.", true},
+	} {
+		if got := tc.agent.Bridge.dnsWith(tc.peer); got != tc.want {
+			t.Errorf("%s: dnsWith(%q) = %v, want %v", tc.name, tc.peer, got, tc.want)
+		}
+	}
+
 	if got := chunkNotifySender("6981284f." + localDNSSignerID); got != localDNSSignerID {
 		t.Errorf("chunkNotifySender = %q, want %q", got, localDNSSignerID)
 	}
