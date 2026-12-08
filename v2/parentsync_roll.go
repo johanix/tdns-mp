@@ -901,8 +901,11 @@ func (conf *Config) publishRolledKEY(zone ZoneName, newKey *sig0Row) error {
 // complete replace sent again in its place names the zone's KEY only while
 // the leader's own copy serves it alone, and a SUCCESS to one without it
 // counted as the peer having taken the new KEY: the old key could be
-// deleted at the parent before the peer had the new one. A roll whose new
-// key is no longer the rolling one sends nothing.
+// deleted at the parent before the peer had the new one. The take-up books
+// its KEY here too (publishZoneKey), and a take-up's key kept under no roll
+// record, one made for the lead or since the hand-back (pickTakeUpKey), goes
+// again as the take-up's key (MPSig0TakeUp), which it kept before the KEY
+// went out. A roll whose new key is no longer the rolling one sends nothing.
 func (conf *Config) rollKEYAgain(zone ZoneName, n *notYet) bool {
 	tm := conf.InternalMp.MPTransport
 	if st, ok := tm.rollKEYs.state(zone); !ok || st.distID != n.distID {
@@ -912,6 +915,15 @@ func (conf *Config) rollKEYAgain(zone ZoneName, n *notYet) bool {
 	var key *sig0Row
 	if kdb := conf.zoneKeyDB(zone); kdb != nil {
 		key, _, _ = rollingKey(kdb, zone)
+		if key == nil && conf.parentSyncTakenUp(string(zone)) {
+			if keyid, _, ok := loadTakeUpKey(kdb, zone); ok {
+				for _, state := range []string{tdns.Sig0StatePublished, tdns.Sig0StateActive} {
+					if key = sig0RowByID(kdb, zone, state, keyid); key != nil {
+						break
+					}
+				}
+			}
+		}
 	}
 	if key == nil || key.key == nil {
 		lgEngine.Info("the roll's new KEY a peer answered \"not yet\" is no longer the rolling key: not sent again", "zone", zone, "peer", n.peer, "distrib", n.distID)

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -466,6 +467,114 @@ func TestANotYetOnTheRollsKEYSendsTheKEYAgain(t *testing.T) {
 	r.pass(t, syncOther)
 	if got := r.active(t); !slices.Equal(got, []uint16{k2}) {
 		t.Errorf("active keys once the member took the KEY: %v, want %d alone", got, k2)
+	}
+}
+
+// The take-up books its KEY as a roll books its new one, and a take-up's key
+// kept under no roll record, one made for the lead (the zone had none) or
+// one a former leader made in this take-up (pickTakeUpKey), is sent again as
+// itself to a member that answered "not yet", under the take-up's
+// distribution ID, also while the leader's own copy serves no KEY: the step
+// waits for that member's word on it, with no time-out for a voting member.
+// Before, the roll's resend found no roll record and sent nothing (#341's
+// rollKEYAgain vs S20's take-up).
+func TestANotYetOnATakeUpsKEYWithNoRollRecordSendsTheKEYAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name, zone string
+		take       func(t *testing.T, r *rollRig) uint16 // the take-up's key
+	}{
+		{"a key made for the lead", "made.notyet.takeup.example.", func(t *testing.T, r *rollRig) uint16 {
+			r.dropKey(t, r.old.keyid)
+			r.decide(map[AgentId]keyReply{r.them: {outcome: keyNone}})
+			active := r.active(t)
+			if len(active) != 1 {
+				t.Fatalf("the key made: active %v, want one", active)
+			}
+			return active[0]
+		}},
+		{"a key a former leader made in this take-up", "kept.notyet.takeup.example.", func(t *testing.T, r *rollRig) uint16 {
+			k := r.madeElsewhere(t)
+			r.publish(t, k)
+			r.decide(map[AgentId]keyReply{r.them: takeUpAnswer(k, strconv.FormatUint(uint64(r.takeUpSerial(t)), 10))})
+			return k.keyid
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := takeUpRig(t, tc.zone)
+			zone := string(r.zone)
+			toPeer := make(chan *transport.OutgoingMessage, 8)
+			self := r.notifyRig.us
+			if _, known := self.Registry.S.Get(r.them); !known {
+				self.Registry.S.Set(r.them, NewAgent(r.them))
+			}
+			self.Bridge.PeerRegistry.GetOrCreate(string(r.them)).SetMechanismState("DNS", transport.PeerStateOperational, "test")
+			self.Bridge.TransportManager.StartReliableQueue(r.ctx, func(_ context.Context, m *transport.OutgoingMessage) error {
+				if m.RecipientID == string(r.them) {
+					toPeer <- m
+				}
+				return nil
+			})
+			keyid := tc.take(t, r)
+			if ro := r.roll(t); ro != nil {
+				t.Fatalf("the take-up's key has a roll record: %+v", ro)
+			}
+			tm := r.conf.InternalMp.MPTransport
+			st, ok := tm.rollKEYs.state(r.zone)
+			if !ok || !slices.Contains(st.expected, canonicalName(string(r.them))) {
+				t.Fatalf("the take-up's KEY's recipients: %+v (booked %v)", st, ok)
+			}
+			want := []string{r.row(t, tdns.Sig0StateActive, keyid).key.String()}
+			keyOps := func(m *transport.OutgoingMessage) []string {
+				u, _ := m.Payload.(*ZoneUpdate)
+				if u == nil {
+					return nil
+				}
+				for _, op := range u.Operations {
+					if op.RRtype == "KEY" && op.Operation == "replace" {
+						return op.Records
+					}
+				}
+				return nil
+			}
+			first, ok := recvWithin(toPeer, 5*time.Second)
+			if !ok || first.DistributionID != st.distID || !slices.Equal(keyOps(first), want) {
+				t.Fatalf("the take-up's KEY to the member: %+v, want %v under %s", first, want, st.distID)
+			}
+			// the member is at newer instructions: its refusal is no final word
+			refusal := confirmIn(st.distID, string(r.them), transport.ConfirmRejected, zone, nil, nil, nil, nil, false, "")
+			refusal.Message = staleInstructions + ": made under older instructions"
+			tm.ChunkHandler.OnConfirmationReceived(refusal)
+			if heard, _ := tm.rollKEYs.state(r.zone); len(heard.heard) != 0 {
+				t.Fatalf("a word not final was heard: %+v", heard.heard)
+			}
+			r.publish(t) // the leader's copy serves no KEY: a complete replace would name none
+			zdr, _ := NewZoneDataRepo()
+			zdr.markOwnState(r.zone, true, "") // a complete answer can be made
+			r.mpzd.Lock()
+			if r.mpzd.MP.MPdata == nil {
+				r.mpzd.MP.MPdata = &MPdata{}
+			}
+			r.mpzd.MP.MPdata.WeAreProvider = true
+			r.mpzd.Unlock()
+			if why := r.conf.catchUpIncomplete(zdr, r.zone, r.conf.localAgentID()); why != "" {
+				t.Fatalf("the rig's complete answer: %s", why)
+			}
+			r.conf.resendInStep(zdr, r.zone)
+			again, ok := recvWithin(toPeer, 5*time.Second)
+			if !ok {
+				t.Fatalf("nothing went to the member again\n%s", r.log)
+			}
+			u, _ := again.Payload.(*ZoneUpdate)
+			if again.DistributionID != st.distID || !slices.Equal(keyOps(again), want) || u == nil || u.Publish == nil ||
+				!slices.Equal(u.Publish.KEYRRs, want) {
+				t.Fatalf("sent to the member again: distrib %s (the take-up's %s), payload %+v, want KEY %v", again.DistributionID, st.distID, again.Payload, want)
+			}
+			// its word on that is its word on the take-up's KEY
+			tm.ChunkHandler.OnConfirmationReceived(confirmIn(st.distID, string(r.them), transport.ConfirmSuccess, zone, want, nil, nil, nil, false, ""))
+			if w := r.conf.takeUpWait(zone); strings.Contains(w, canonicalName(string(r.them))) {
+				t.Errorf("the member took the KEY sent again, and the step waits for %q", w)
+			}
+		})
 	}
 }
 
