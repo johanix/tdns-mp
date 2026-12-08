@@ -183,6 +183,9 @@ type CombinerSyncResponse struct {
 	IgnoredRecords []string
 	Timestamp      time.Time
 	DataChanged    bool
+	// keyOrder: the order guard's decision on the request's KEY replace,
+	// which its publish instruction takes too (combinerProcessOperations)
+	keyOrder keyOrder
 }
 
 type RejectedItem struct {

@@ -1461,6 +1461,142 @@ func TestAPurgeOlderThanTheLastKEYTakesNothingBack(t *testing.T) {
 	}
 }
 
+// purgeRig: a real combiner that holds the leader's KEY and its instruction,
+// with the order guard kept on disk, and the leader's purges sent to it.
+type purgeRig struct {
+	mpzd  *MPZoneData
+	hdb   *HsyncDB
+	zone  string
+	local map[string]bool
+	at    time.Time
+}
+
+func newPurgeRig(t *testing.T, zone string) *purgeRig {
+	t.Helper()
+	mpzd, hdb := csyncCombinerZone(t, zone, true, true)
+	r := &purgeRig{mpzd: mpzd, hdb: hdb, zone: mpzd.ZoneName, local: map[string]bool{csyncOurAgent: true}, at: time.Now()}
+	loadCombinerReplaceOrigins(hdb)
+	t.Cleanup(func() { forgetCombinerOrigins(r.zone) })
+	r.sendKEY(t, 0)
+	return r
+}
+
+// sendKEY is the leader's KEY with its instruction, sent after the first by
+// after.
+func (r *purgeRig) sendKEY(t *testing.T, after time.Duration) {
+	t.Helper()
+	key := testSig0Key(t, newMPTestKeyDB(t), r.zone).key
+	resp := CombinerProcessUpdate(&CombinerSyncRequest{SenderID: csyncLeaderA, DeliveredBy: csyncOurAgent, Zone: r.zone,
+		Operations:     []core.RROperation{{Operation: "replace", RRtype: "KEY", Records: []string{key.String()}}},
+		Publish:        &core.PublishInstruction{KEYRRs: []string{key.String()}, Locations: []string{"at-apex"}},
+		DistributionID: nextDistributionID(), Timestamp: r.at.Add(after)}, nil, r.local, r.hdb, nil)
+	if resp.Status != "ok" {
+		t.Fatalf("the KEY: %s: %s (%v)", resp.Status, resp.Message, resp.RejectedItems)
+	}
+}
+
+// purge is the leader's purge, sent after the KEY by after.
+func (r *purgeRig) purge(after time.Duration) *CombinerSyncResponse {
+	zu := keyPurge(ZoneName(r.zone), csyncLeaderA)
+	return CombinerProcessUpdate(&CombinerSyncRequest{SenderID: string(zu.AgentId), DeliveredBy: csyncOurAgent, Zone: r.zone,
+		Operations: zu.Operations, Publish: zu.Publish, Removal: zu.Withdraw != nil,
+		DistributionID: nextDistributionID(), Timestamp: r.at.Add(after)}, nil, r.local, r.hdb, nil)
+}
+
+func (r *purgeRig) holds() int {
+	return len(r.mpzd.MP.AgentContributions[csyncLeaderA][r.zone][dns.TypeKEY].RRs)
+}
+
+func (r *purgeRig) stored(t *testing.T) *StoredPublishInstruction {
+	t.Helper()
+	s, err := GetPublishInstruction(r.hdb, r.zone, csyncLeaderA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func (r *purgeRig) exec(t *testing.T, stmts ...string) {
+	t.Helper()
+	for _, s := range stmts {
+		if _, err := r.hdb.DB.Exec(s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+}
+
+// A purge whose instruction cannot be deleted is not told as done: kept, the
+// instruction would put the KEY back at a reapply. The agent asks again, and
+// the retry, newer than the first, takes the instruction (CodeRabbit at
+// 604aecc0, outside the diff).
+func TestAPurgeWhoseInstructionStaysIsNotTakenAsDone(t *testing.T) {
+	r := newPurgeRig(t, "roll.purgekeeps.combiner.example.")
+	r.exec(t, `CREATE TRIGGER keep_instruction BEFORE DELETE ON CombinerPublishInstructions BEGIN SELECT RAISE(ABORT, 'held'); END`)
+	if resp := r.purge(time.Minute); resp.Status != "error" {
+		t.Errorf("a purge whose instruction stays: %s: %s", resp.Status, resp.Message)
+	}
+	if r.stored(t) == nil {
+		t.Fatal("the instruction went though its delete failed")
+	}
+	r.exec(t, `DROP TRIGGER keep_instruction`)
+	if resp := r.purge(2 * time.Minute); resp.Status != "ok" {
+		t.Fatalf("the purge asked again: %s: %s", resp.Status, resp.Message)
+	}
+	if r.holds() != 0 || r.stored(t) != nil {
+		t.Errorf("after the purge asked again: %d KEYs held, instruction %+v", r.holds(), r.stored(t))
+	}
+}
+
+// A purge is one order decision, the KEY's drop and the instruction's: the
+// guard is written once for the two. A guard that is not written refuses
+// both, and a confirmation covers both (CodeRabbit at 604aecc0). Judged
+// twice, a second write that failed left the instruction stored, and the
+// purge was told as done.
+func TestAPurgeIsOneOrderDecision(t *testing.T) {
+	r := newPurgeRig(t, "roll.purgeonce.combiner.example.")
+	r.exec(t, `CREATE TABLE guard_writes (n INTEGER)`,
+		`CREATE TRIGGER guard_inserted AFTER INSERT ON CombinerReplaceOrigin BEGIN INSERT INTO guard_writes VALUES (1); END`,
+		`CREATE TRIGGER guard_updated AFTER UPDATE ON CombinerReplaceOrigin BEGIN INSERT INTO guard_writes VALUES (1); END`)
+	writes := func() int {
+		t.Helper()
+		var n int
+		if err := r.hdb.DB.QueryRow(`SELECT count(*) FROM guard_writes`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// a guard that cannot be written: nothing is taken, and the purge fails
+	r.exec(t, `CREATE TRIGGER guard_full BEFORE UPDATE ON CombinerReplaceOrigin BEGIN SELECT RAISE(ABORT, 'full'); END`)
+	if resp := r.purge(time.Minute); resp.Status != "error" {
+		t.Errorf("a purge whose guard cannot be written: %s: %s", resp.Status, resp.Message)
+	}
+	if r.holds() != 1 || r.stored(t) == nil {
+		t.Errorf("after a purge whose guard cannot be written: %d KEYs held, instruction %+v", r.holds(), r.stored(t))
+	}
+
+	// a guard that takes one write: the purge's, which drops both
+	r.exec(t, `DROP TRIGGER guard_full`, `DELETE FROM guard_writes`,
+		`CREATE TRIGGER guard_once BEFORE UPDATE ON CombinerReplaceOrigin WHEN (SELECT count(*) FROM guard_writes) > 0 BEGIN SELECT RAISE(ABORT, 'full'); END`)
+	resp := r.purge(2 * time.Minute)
+	if resp.Status != "ok" {
+		t.Errorf("the purge: %s: %s", resp.Status, resp.Message)
+	}
+	if resp.Status == "ok" && (r.holds() != 0 || r.stored(t) != nil) {
+		t.Errorf("a purge told as done: %d KEYs held, instruction %+v", r.holds(), r.stored(t))
+	}
+
+	// a KEY with its instruction is one decision too
+	r.exec(t, `DROP TRIGGER guard_once`, `DELETE FROM guard_writes`)
+	r.sendKEY(t, 3*time.Minute)
+	if n := writes(); n != 1 {
+		t.Errorf("a KEY with its instruction wrote the guard %d times, want once", n)
+	}
+	if r.holds() != 1 || r.stored(t) == nil {
+		t.Errorf("after a KEY with its instruction: %d KEYs held, instruction %+v", r.holds(), r.stored(t))
+	}
+}
+
 // An older KEY that comes with its instruction after a newer one, as the
 // queue can deliver it, does not put the older KEY back: its replace is
 // refused as stale, and so is its instruction, which would otherwise apply

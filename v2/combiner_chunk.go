@@ -14,6 +14,7 @@ package tdnsmp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -460,7 +461,12 @@ func CombinerProcessUpdate(req *CombinerSyncRequest, protectedNamespaces []strin
 		resp = mpzd.combinerProcessOperations(req, zonename, protectedNamespaces, localAgents, policy)
 		if resp.Status != "error" {
 			if req.Publish != nil {
-				mpzd.combinerApplyPublishInstruction(req, hdb)
+				if err := mpzd.combinerApplyPublishInstruction(req, hdb, resp.keyOrder); err != nil {
+					// a part not made is not told as done: the sender
+					// asks again (a KEY's drop, keyPurge)
+					resp.Status = "error"
+					resp.Message = fmt.Sprintf("%s; the publish instruction failed: %v", resp.Message, err)
+				}
 			}
 			mpzd.combinerResyncSignalKeys(req.SenderID, zonename, hdb)
 			if resp.DataChanged {
@@ -474,8 +480,13 @@ func CombinerProcessUpdate(req *CombinerSyncRequest, protectedNamespaces []strin
 	}
 
 	if req.Publish != nil {
-		mpzd.combinerApplyPublishInstruction(req, hdb)
+		err := mpzd.combinerApplyPublishInstruction(req, hdb, keyOrderNone)
 		mpzd.combinerResyncSignalKeys(req.SenderID, zonename, hdb)
+		if err != nil {
+			resp.Status = "error"
+			resp.Message = fmt.Sprintf("publish instruction for zone %q failed: %v", req.Zone, err)
+			return resp
+		}
 		resp.Status = "ok"
 		resp.Message = fmt.Sprintf("publish instruction applied for zone %q (no data operations)", req.Zone)
 		return resp
@@ -566,10 +577,38 @@ func sendDelegationStatusUpdate(tm *MPTransportBridge, agentID, zonename, subtyp
 	}
 }
 
-// combinerApplyPublishInstruction processes a PublishInstruction from an agent.
-func (mpzd *MPZoneData) combinerApplyPublishInstruction(req *CombinerSyncRequest, hdb *HsyncDB) {
+// keyOrder is the order guard's decision on the KEY replace a request carries
+// from its sender (combinerProcessOperations). The publish instruction that
+// comes with it takes the same decision, so that the guard is written once
+// for the two and a confirmation covers both (combinerApplyPublishInstruction):
+// judged twice, a second write that failed after the first had taken the
+// KEY away kept the instruction, and the request was told as done
+// (CodeRabbit at 604aecc0).
+type keyOrder uint8
+
+const (
+	keyOrderNone    keyOrder = iota // the request has no KEY replace judged
+	keyOrderTaken                   // the guard took it, and it was applied
+	keyOrderRefused                 // stale, not saved in the guard, or not applied
+)
+
+// note is the decision on a replace of rrtype: a KEY replace refused stands
+// over one taken.
+func (o *keyOrder) note(rrtype uint16, d keyOrder) {
+	if rrtype == dns.TypeKEY && d > *o {
+		*o = d
+	}
+}
+
+// combinerApplyPublishInstruction processes a PublishInstruction from an
+// agent, under order, the decision on the KEY replace that came with it. An
+// error is a part not made that the sender must ask for again: an
+// instruction with no location (a KEY's drop, keyPurge) that did not take
+// the KEY or the stored instruction back, or the guard of an instruction
+// that came with no KEY replace, not saved.
+func (mpzd *MPZoneData) combinerApplyPublishInstruction(req *CombinerSyncRequest, hdb *HsyncDB, order keyOrder) error {
 	if req.Publish == nil {
-		return
+		return nil
 	}
 	instr := req.Publish
 	zone := req.Zone
@@ -579,17 +618,25 @@ func (mpzd *MPZoneData) combinerApplyPublishInstruction(req *CombinerSyncRequest
 	// replace that came with it was not: it would put an older KEY back, or
 	// take the newer one away, and be kept in the newer one's place
 	// An instruction whose place in that order cannot be saved is not
-	// applied either, as such a REPLACE is not (S16).
-	stale, newest, _, gerr := staleCombinerReplace(req, zone, dns.TypeKEY)
-	if gerr != nil {
-		lgCombiner.Error("publish instruction refused: its order guard could not be saved", "zone", zone, "sender", senderID, "err", gerr)
-		return
-	}
-	if stale {
-		lgCombiner.Warn("ignored a stale publish instruction: older than the KEY applied", "zone", zone, "sender", senderID,
-			"this", req.Timestamp.UTC().Format(time.RFC3339Nano), "thisDistrib", req.DistributionID,
-			"applied", newest.Time.UTC().Format(time.RFC3339Nano), "appliedDistrib", newest.DistID)
-		return
+	// applied either, as such a REPLACE is not (S16). With a KEY replace
+	// the instruction takes the replace's decision; alone it is judged
+	// here.
+	switch order {
+	case keyOrderRefused:
+		lgCombiner.Warn("publish instruction not applied: the KEY replace it came with was not", "zone", zone, "sender", senderID, "distrib", req.DistributionID)
+		return nil
+	case keyOrderNone:
+		stale, newest, _, gerr := staleCombinerReplace(req, zone, dns.TypeKEY)
+		if gerr != nil {
+			lgCombiner.Error("publish instruction refused: its order guard could not be saved", "zone", zone, "sender", senderID, "err", gerr)
+			return gerr
+		}
+		if stale {
+			lgCombiner.Warn("ignored a stale publish instruction: older than the KEY applied", "zone", zone, "sender", senderID,
+				"this", req.Timestamp.UTC().Format(time.RFC3339Nano), "thisDistrib", req.DistributionID,
+				"applied", newest.Time.UTC().Format(time.RFC3339Nano), "appliedDistrib", newest.DistID)
+			return nil
+		}
 	}
 
 	var storedInstr *StoredPublishInstruction
@@ -598,8 +645,13 @@ func (mpzd *MPZoneData) combinerApplyPublishInstruction(req *CombinerSyncRequest
 	}
 
 	if len(instr.Locations) == 0 {
+		// what is not taken back fails the request: a stored instruction
+		// would publish the KEY again at a reapply. The retry is newer, so
+		// the guard takes it, and it comes here again
+		var failed []error
 		if _, _, _, err := mpzd.replaceAndPublish(senderID, zone, dns.TypeKEY, nil); err != nil {
 			lgCombiner.Error("publish instruction: retracting the at-apex KEY failed", "zone", zone, "sender", senderID, "err", err)
+			failed = append(failed, fmt.Errorf("retracting the at-apex KEY: %w", err))
 		}
 		if storedInstr != nil {
 			for _, ns := range storedInstr.PublishedNS {
@@ -607,10 +659,16 @@ func (mpzd *MPZoneData) combinerApplyPublishInstruction(req *CombinerSyncRequest
 			}
 		}
 		if hdb != nil {
-			DeletePublishInstruction(hdb, zone, senderID)
+			if err := DeletePublishInstruction(hdb, zone, senderID); err != nil {
+				lgCombiner.Error("publish instruction: deleting the stored instruction failed", "zone", zone, "sender", senderID, "err", err)
+				failed = append(failed, err)
+			}
+		}
+		if err := errors.Join(failed...); err != nil {
+			return err
 		}
 		lgCombiner.Info("publish instruction retracted", "zone", zone, "sender", senderID)
-		return
+		return nil
 	}
 
 	locSet := make(map[string]bool)
@@ -668,6 +726,7 @@ func (mpzd *MPZoneData) combinerApplyPublishInstruction(req *CombinerSyncRequest
 	}
 
 	lgCombiner.Info("publish instruction applied", "zone", zone, "sender", senderID, "locations", instr.Locations, "publishedNS", publishedNS)
+	return nil
 }
 
 // combinerResyncSignalKeys is called when NS records change for an agent.
@@ -1235,6 +1294,7 @@ func (mpzd *MPZoneData) combinerProcessOperations(req *CombinerSyncRequest, zone
 	var rejectedItems []RejectedItem
 	var ignoredRecords []string
 	dataChanged := false
+	var order keyOrder // the guard's decision on a KEY replace
 
 	isProvider := req.ZoneClass == "provider"
 	allowedRRtypes := AllowedLocalRRtypes
@@ -1347,6 +1407,7 @@ func (mpzd *MPZoneData) combinerProcessOperations(req *CombinerSyncRequest, zone
 			if gerr != nil {
 				// refused as a failed REPLACE is, so that the sender
 				// sends it again
+				order.note(rrtype, keyOrderRefused)
 				lgCombiner.Error("REPLACE refused: its order guard could not be saved", "zone", zonename, "sender", req.SenderID, "rrtype", op.RRtype, "err", gerr)
 				rejectedItems = append(rejectedItems, RejectedItem{
 					Record: fmt.Sprintf("(replace %s)", op.RRtype),
@@ -1355,6 +1416,7 @@ func (mpzd *MPZoneData) combinerProcessOperations(req *CombinerSyncRequest, zone
 				continue
 			}
 			if stale {
+				order.note(rrtype, keyOrderRefused)
 				lgCombiner.Warn("ignored a stale REPLACE: older than the one applied",
 					"zone", zonename, "sender", req.SenderID, "rrtype", op.RRtype,
 					"this", req.Timestamp.UTC().Format(time.RFC3339Nano), "thisDistrib", req.DistributionID,
@@ -1397,6 +1459,7 @@ func (mpzd *MPZoneData) combinerProcessOperations(req *CombinerSyncRequest, zone
 								// refused as a failed REPLACE is, so that
 								// the sender sends it again
 								unclaim()
+								order.note(rrtype, keyOrderRefused)
 								lgCombiner.Error("removing the sender's own contribution failed", "zone", zonename, "sender", req.SenderID, "rrtype", op.RRtype, "err", derr)
 								rejectedItems = append(rejectedItems, RejectedItem{
 									Record: fmt.Sprintf("(replace %s)", op.RRtype),
@@ -1416,6 +1479,7 @@ func (mpzd *MPZoneData) combinerProcessOperations(req *CombinerSyncRequest, zone
 							for _, rr := range parsedRRs {
 								appliedRecords = append(appliedRecords, rr.String())
 							}
+							order.note(rrtype, keyOrderTaken)
 							continue
 						}
 						if !existingIsLocal && senderIsLocal {
@@ -1447,6 +1511,7 @@ func (mpzd *MPZoneData) combinerProcessOperations(req *CombinerSyncRequest, zone
 			applied, removed, changed, err := mpzd.ReplaceCombinerDataByRRtype(req.SenderID, zonename, rrtype, parsedRRs)
 			if err != nil {
 				unclaim()
+				order.note(rrtype, keyOrderRefused)
 				lgCombiner.Error("REPLACE operation failed", "err", err)
 				rejectedItems = append(rejectedItems, RejectedItem{
 					Record: fmt.Sprintf("(replace %s)", op.RRtype),
@@ -1454,6 +1519,7 @@ func (mpzd *MPZoneData) combinerProcessOperations(req *CombinerSyncRequest, zone
 				})
 				continue
 			}
+			order.note(rrtype, keyOrderTaken)
 			for _, older := range supersededCsyncs {
 				_, gone, dropped, derr := mpzd.ReplaceCombinerDataByRRtype(older, zonename, rrtype, nil)
 				if derr != nil {
@@ -1558,6 +1624,7 @@ func (mpzd *MPZoneData) combinerProcessOperations(req *CombinerSyncRequest, zone
 	resp.RemovedRecords = removedRecords
 	resp.RejectedItems = rejectedItems
 	resp.IgnoredRecords = ignoredRecords
+	resp.keyOrder = order
 
 	totalActions := len(appliedRecords) + len(removedRecords)
 	totalIgnored := len(ignoredRecords)
