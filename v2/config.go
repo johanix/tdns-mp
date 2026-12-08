@@ -121,7 +121,8 @@ func (conf *Config) registerRefreshCallbacks(zd *MPZoneData) {
 // pruneInstructions drops the serials of every zone that has left the
 // configuration (Prune), and the restart rule's wait for it, which Prune,
 // the store's, cannot reach: a zone added again in the same run waits
-// afresh, not on the time of a wait from before it left.
+// afresh, not on the time of a wait from before it left, nor on one that a
+// rule which read the zone before the prune puts back (restartWaitPruned).
 func (conf *Config) pruneInstructions() {
 	var left []string
 	conf.InternalMp.Instructions.Prune(func(zone string) bool {
@@ -132,7 +133,7 @@ func (conf *Config) pruneInstructions() {
 		return false
 	})
 	for _, zone := range left {
-		conf.InternalMp.thaws.restartWaitDone(zone)
+		conf.InternalMp.thaws.restartWaitPruned(zone)
 	}
 }
 

@@ -276,6 +276,53 @@ func TestAZoneAddedAgainWaitsAfresh(t *testing.T) {
 	}
 }
 
+// A zone pruned while the restart rule looks at it, between rolesHeld and
+// restartWaitSince, as a status request can be (CodeRabbit on #381): the
+// rule puts no wait back with the time it was asked at, so the zone added
+// again waits afresh, and does not take the newest a leaving timeout after
+// that time.
+func TestAPruneWhileTheRuleLooksPutsNoWaitBack(t *testing.T) {
+	p := newThawRig(t, "racing.restart.example.", "")
+	p.noRecord(p.n, freezeAt(t, 92, "none", "", ""))
+	zd, ok := tdns.Zones.Get(p.zone)
+	if !ok {
+		t.Fatal("the zone is not among tdns's zones")
+	}
+	pruned := false
+	restartWaitHook = func(zone string) {
+		if pruned || !core.EqualNames(zone, p.zone) {
+			return
+		}
+		pruned = true
+		was := zd.Options[tdns.OptMultiProvider]
+		zd.Options[tdns.OptMultiProvider] = false // the zone left the configuration
+		p.conf.pruneInstructions()
+		zd.Options[tdns.OptMultiProvider] = was
+	}
+	t.Cleanup(func() { restartWaitHook = nil })
+	asked := time.Now()
+	p.conf.restartView(p.zone, asked)
+	if !pruned {
+		t.Fatal("precondition: the rule did not reach the wait")
+	}
+	if p.store.keeps(p.zone) {
+		t.Fatal("the serials of a zone that left the configuration are kept")
+	}
+	b := &p.conf.InternalMp.thaws
+	b.mu.Lock()
+	since, kept := b.restartWaits[canonicalName(p.zone)]
+	b.mu.Unlock()
+	if kept {
+		t.Errorf("a wait put back for a pruned zone, since %s", since.Format(time.TimeOnly))
+	}
+	p.store.Note(p.zone, p.n, nil)
+	p.store.Note(p.zone, freezeAt(t, 92, "none", "", ""), nil)
+	later := asked.Add(leavingTimeoutFor(p.conf.MpConfig()) + time.Second)
+	if v, _ := p.conf.restartView(p.zone, later); v.take != nil || len(v.waits) == 0 {
+		t.Errorf("added again, a leaving timeout after the status request: take %v, waits %q", v.take, v.waits)
+	}
+}
+
 // With no voting member under the newest serial, the other voting members'
 // word counts like the leader's before the newest is taken (the project
 // owner, 2026-12-08, on merging #360 into #381). Held: 41, under which a and
