@@ -239,6 +239,9 @@ type notifyRig struct {
 	ksk     KeyInventoryItem // the zone's KSK, as its signer reports it
 	ds      dns.RR           // the DS of that key
 	oldNS   string           // a nameserver the zone no longer lists
+	// noDataEngine, set by a setup, leaves a signed zone's leader without
+	// its data engine: the CSYNC it makes cannot be handed over
+	noDataEngine bool
 }
 
 // newNotifyRig starts the rig for a zone whose parent advertises the given
@@ -380,7 +383,7 @@ func newNotifyRigWith(t *testing.T, zone, scheme string, signed bool, setup func
 	ctx := r.ctx
 	ensureDSEngineQueue(zd.KeyDB)
 	var engines sync.WaitGroup
-	if signed {
+	if signed && !r.noDataEngine {
 		r.startDataEngine(t, ctx, &engines)
 	}
 	engines.Add(2)
