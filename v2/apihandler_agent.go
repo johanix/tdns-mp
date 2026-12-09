@@ -52,6 +52,19 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 			}
 		}()
 
+		// Before the zone lookup, so that the refusal is the same whether
+		// the zone is configured or not.
+		if amp.Command == "send-rfi" {
+			id, known := tdns.ApiIdentityFrom(r.Context())
+			if why := sig0KeyRfiRefusal(id, known, &amp); why != "" {
+				lgApi.Info("agent send-rfi refused: the zone's SIG(0) key needs admin", "client", id.Name, "role", id.Role, "zone", amp.Zone)
+				status = http.StatusForbidden
+				resp.Error = true
+				resp.ErrorMsg = why
+				return
+			}
+		}
+
 		var zd *MPZoneData
 		var exist bool
 		noZoneCommands := map[string]bool{
@@ -72,7 +85,7 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 
 		switch amp.Command {
 		case "config":
-			tmp := tdns.SanitizeForJSON(mpConfWithoutKeys(mp))
+			tmp := tdns.SanitizeForJSON(conf.InternalMp.mpReport.Load())
 			if p, ok := tmp.(*MultiProviderConf); ok && p != nil {
 				resp.AgentConfig = *p
 			}
@@ -534,14 +547,7 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 			resp.Status = "ok"
 
 		case "send-rfi":
-			id, known := tdns.ApiIdentityFrom(r.Context())
-			if why := sig0KeyRfiRefusal(id, known, &amp); why != "" {
-				lgApi.Info("agent send-rfi refused: the zone's SIG(0) key needs admin", "client", id.Name, "role", id.Role, "zone", amp.Zone)
-				status = http.StatusForbidden
-				resp.Error = true
-				resp.ErrorMsg = why
-				return
-			}
+			// CONFIG sig0key was refused to a non-admin above.
 			switch amp.MessageType {
 			case AgentMsgRfi:
 				conf.InternalMp.MsgQs.Command <- &AgentMgmtPostPlus{
@@ -884,6 +890,8 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 // Api.KeyData), which SetupAgent reads from their files into the live
 // config. config and dump-agentregistry are reports, read-only over TCP, and
 // key material is admin in tdns. mp itself is not changed; nil stays nil.
+// SetMpConfig makes the copy before the config is shared (mpReport), as
+// SetupAgent writes the live config while the API already serves.
 func mpConfWithoutKeys(mp *MultiProviderConf) *MultiProviderConf {
 	if mp == nil {
 		return nil
@@ -988,11 +996,11 @@ func (conf *Config) APIagentDebug() func(w http.ResponseWriter, r *http.Request)
 					regs[key] = ar.agentInfo(agent)
 				}
 			}
-			// A report, read-only: the live config without the agent API's
+			// A report, read-only: the config without the agent API's
 			// certificate and private key, as config gives it.
 			resp.AgentRegistry = &AgentRegistryDump{
 				Agents:     regs,
-				LocalAgent: mpConfWithoutKeys(ar.LocalAgent),
+				LocalAgent: ar.localAgentReport,
 			}
 
 		case "dump-zonedatarepo":

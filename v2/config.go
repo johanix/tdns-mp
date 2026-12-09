@@ -43,6 +43,7 @@ func (conf *Config) MpConfig() *MultiProviderConf {
 // the refresh callbacks read MpConfig() concurrently; the atomic pointer
 // is what keeps that from being a data race.
 func (conf *Config) SetMpConfig(mp *MultiProviderConf) {
+	conf.InternalMp.mpReport.Store(mpConfWithoutKeys(mp))
 	conf.InternalMp.mpConfig.Store(mp)
 	wiredMpConfig.Store(mp)
 }
@@ -387,6 +388,11 @@ type InternalMpConf struct {
 	// conf.MpConfig(); an atomic pointer because reloads store it while
 	// runtime goroutines read it.
 	mpConfig atomic.Pointer[MultiProviderConf]
+	// mpReport is mpConfig as the config report gives it, copied by
+	// SetMpConfig before mpConfig is stored: the report never reads the
+	// live config, into which SetupAgent writes the agent API's
+	// certificate and private key while the API already serves.
+	mpReport atomic.Pointer[MultiProviderConf]
 
 	// delegationSyncChains: the zones whose last delegation sync failed, or
 	// went to the parent as a NOTIFY, and how often, for the asks that
