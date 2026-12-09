@@ -1794,11 +1794,10 @@ func (mpzd *MPZoneData) PostRefresh(tm *MPTransportBridge, msgQs *MsgQs) {
 		}
 	}
 	// A refresh can change the apex the _dsboot names carry, and the
-	// nameservers they sit under.
+	// nameservers they sit under. The sync runs on the combiner's message
+	// loop, one at a time with its updates and hand-overs.
 	if tdns.Globals.App.Type == AppTypeMPCombiner {
-		if err := mpzd.syncDsbootNames(); err != nil {
-			lg.Error("the zone's _dsboot names could not follow the refresh; tried again every minute", "zone", mpzd.ZoneName, "err", err)
-		}
+		mpzd.postDsbootSync("the refresh")
 	}
 
 	// Delegation sync notification

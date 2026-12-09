@@ -64,6 +64,9 @@ func CombinerMsgHandler(ctx context.Context, conf *Config, msgQs *MsgQs,
 		case <-dsbootRetry.C:
 			syncOwedDsbootNames()
 
+		case <-dsbootPostedQ:
+			syncPostedDsbootNames()
+
 		case report := <-msgQs.Beat:
 			if report == nil {
 				continue

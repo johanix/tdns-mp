@@ -332,10 +332,13 @@ func (mpzd *MPZoneData) combineInput(conf *MultiProviderConf) *combineInput {
 	in.providerRRtypes = GetProviderZoneRRtypes(mpzd.ZoneName)
 	in.isProvider = in.providerRRtypes != nil
 	in.policy = mpzd.getEditPolicy()
+	// a provider zone's _dsboot names wait for the message loop's publish of
+	// them after its first load (MPState.dsbootHeldBack)
+	heldBack := in.isProvider && mpzd.MP.dsbootHeldBack.Load()
 	if mpzd.MP.CombinerData != nil {
 		in.contributions = make(map[string]map[uint16]core.RRset)
 		for item := range mpzd.MP.CombinerData.IterBuffered() {
-			if item.Val.RRtypes == nil {
+			if item.Val.RRtypes == nil || heldBack && strings.HasPrefix(item.Key, "_dsboot.") {
 				continue
 			}
 			m := make(map[uint16]core.RRset)

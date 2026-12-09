@@ -37,8 +37,14 @@ type actingStore struct {
 	hdb   *HsyncDB // nil: in memory only
 	zones map[string]*heldHandover
 	owed  map[string]bool // zones whose combine by the hand-over held failed
-	// zones whose _dsboot names the last sync left behind, by key: their names
+	// zones whose _dsboot names the last sync left behind, and provider zones
+	// whose first load did not publish the names they hold, by key: their
+	// names
 	dsbootOwed map[string]string
+	// zones whose _dsboot names a first load or a refresh asks the
+	// combiner's message loop to bring to what they owe (postDsboot), by
+	// key; taken when the loop runs them
+	dsbootPosted map[string]postedDsboot
 	// zones whose agent handed no instructions since the last hand-over of
 	// some, by key: their _dsboot names go (handedNone). Kept on hdb too
 	// (CombinerHandedNone), so that after a restart they still go, at the
@@ -238,6 +244,40 @@ func (s *actingStore) zonesOwingDsboot() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Sorted(maps.Values(s.dsbootOwed))
+}
+
+// postDsboot keeps the zone for the message loop's next run of the posted
+// syncs (syncPostedDsbootNames). A zone posted again before that run goes
+// once, with what the later post follows.
+func (s *actingStore) postDsboot(zone, after string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dsbootPosted == nil {
+		s.dsbootPosted = map[string]postedDsboot{}
+	}
+	s.dsbootPosted[handoverKey(zone)] = postedDsboot{zone: zone, after: after}
+}
+
+// takePostedDsboot is the zones posted since the last take, by key, and
+// empties the list: a zone posted while the loop runs them is kept for its
+// next run.
+func (s *actingStore) takePostedDsboot() []postedDsboot {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	posted := s.dsbootPosted
+	s.dsbootPosted = nil
+	keys := slices.Sorted(maps.Keys(posted))
+	out := make([]postedDsboot, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, posted[k])
+	}
+	return out
 }
 
 // take stores a hand-over from the agent by: refused when its records do not
@@ -473,9 +513,13 @@ func (mpzd *MPZoneData) actByHandover(mp *MultiProviderConf, pubkeyBefore bool) 
 		}
 	}
 	// after the combine: the names carry the apex as it now reads. Failed,
-	// it is said as a failed combine is, and the agent hands it again.
-	if err := mpzd.syncDsbootNames(); err != nil && combineErr == nil {
-		combineErr = err
+	// it is said as a failed combine is, and the agent hands it again;
+	// logged also when the combine failed first and is what is said.
+	if err := mpzd.syncDsbootNames(); err != nil {
+		lgCombiner.Error("the zone's _dsboot names could not follow the hand-over; tried again in a minute", "zone", mpzd.ZoneName, "err", err)
+		if combineErr == nil {
+			combineErr = err
+		}
 	}
 	return combineErr
 }

@@ -119,18 +119,19 @@ func serverRoleStatus(conf *Config, zone string, step heldStep, now time.Time) s
 	}
 	line := fmt.Sprintf("waiting for %s's nameservers to serve the zone from its upstream at serial %d or later", id, copySerial(zone))
 	if self && now.Sub(step.at) >= transferHelpAfter {
-		line += operatorMustPoint(conf, mp, zone, id)
+		line += operatorMustPoint(conf, mp, in, zone, id)
 	}
 	return line
 }
 
 // operatorMustPoint is what the provider id's status adds for its operator:
-// what to point where, for the zone's transfer from its upstream. An
-// upstream that id's record names is asked for its XFR addresses (CONFIG
-// upstream), and the hint names them once it has, or why it named none. mp
-// is the config the caller read, never nil.
-func operatorMustPoint(conf *Config, mp *MultiProviderConf, zone, id string) string {
-	in := instructionsFor(ZoneName(zone))
+// what to point where, for the zone's transfer from its upstream, by the
+// reading in that the rest of the status is made from. Looked up again, one
+// status line could mix two readings of the zone (cubic on #365). An
+// upstream that id's record in in names is asked for its XFR addresses
+// (CONFIG upstream), and the hint names them once it has, or why it named
+// none. mp is the config the caller read, never nil.
+func operatorMustPoint(conf *Config, mp *MultiProviderConf, in *Instructions, zone, id string) string {
 	at := strings.Join(upstreamOf(in, id), " or ")
 	if label, ok := in.labelOf(id); ok {
 		if r, _ := in.record(label); r.Upstream != "" && in.identityOf(r.Upstream) != "" {

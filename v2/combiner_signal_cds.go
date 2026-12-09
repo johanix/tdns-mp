@@ -14,11 +14,13 @@
 package tdnsmp
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	core "github.com/johanix/tdns/v2/core"
@@ -30,6 +32,20 @@ var dsbootTypes = []uint16{dns.TypeCDS, dns.TypeCDNSKEY}
 
 // dsbootRetryInterval is how often a failed sync of the names goes again.
 var dsbootRetryInterval = time.Minute
+
+// dsbootPostedQ wakes the combiner's message loop for the syncs a first
+// load or a refresh posted (postDsboot). One wake-up waits at most: the
+// loop takes every zone posted when it wakes, so a post that finds one
+// waiting needs no other. Posted before the loop starts, they wait for it.
+var dsbootPostedQ = make(chan struct{}, 1)
+
+// dsbootSyncRead, when set, is called by syncDsbootNames between its read of
+// the zone and its writes to the provider zones (a test's hook).
+var dsbootSyncRead atomic.Pointer[func(zone string)]
+
+// postedDsboot is a zone posted to the message loop, and what its names
+// follow, for the log.
+type postedDsboot struct{ zone, after string }
 
 // dsbootOwnerPrefix is what every _dsboot name of the zone starts with.
 func dsbootOwnerPrefix(zone string) string {
@@ -90,9 +106,20 @@ func (mpzd *MPZoneData) dsbootWanted(by string) map[string]map[uint16][]dns.RR {
 // again every minute (syncOwedDsbootNames): an update's data is held and
 // served whatever its names do, so no word of the agent's asks for them
 // again, and the next update or hand-over may be long in coming.
+//
+// It runs on the combiner's message loop, one at a time: its read of the
+// zone and its writes to the provider zones are separate steps, under no
+// one lock. A first load and a refresh post theirs to the loop
+// (postDsbootSync); run where they were made, one that read the zone before
+// an update or a hand-over on the loop and wrote after it served the older
+// CDS, or one the hand-over had withdrawn, and as neither failed nothing
+// tried again (CodeRabbit on #365).
 func (mpzd *MPZoneData) syncDsbootNames() (err error) {
+	if GetProviderZoneRRtypes(mpzd.ZoneName) != nil {
+		return nil // what it owes is its first load's publish (publishHeldDsbootNames)
+	}
 	defer func() { actingHeld.Load().oweDsboot(mpzd.ZoneName, err != nil) }()
-	if GetProviderZoneRRtypes(mpzd.ZoneName) != nil || !mpzd.HasPublishedData() {
+	if !mpzd.HasPublishedData() {
 		return nil
 	}
 	store := actingHeld.Load()
@@ -103,6 +130,9 @@ func (mpzd *MPZoneData) syncDsbootNames() (err error) {
 		want = mpzd.dsbootWanted(held.by)
 	case !store.handedNone(mpzd.ZoneName):
 		return nil
+	}
+	if read := dsbootSyncRead.Load(); read != nil {
+		(*read)(mpzd.ZoneName)
 	}
 	prefix := dsbootOwnerPrefix(mpzd.ZoneName)
 	byProvider := map[string][]string{}
@@ -133,7 +163,8 @@ func (mpzd *MPZoneData) syncDsbootNames() (err error) {
 	return errors.Join(errs...)
 }
 
-// syncOwedDsbootNames tries again the zones whose last sync failed. The
+// syncOwedDsbootNames tries again the zones whose last sync failed, and the
+// provider zones whose first load's publish of the names failed. The
 // combiner's message loop runs it, one at a time with the updates and
 // hand-overs that sync too: each brings the names to the apex it reads.
 func syncOwedDsbootNames() {
@@ -144,11 +175,69 @@ func syncOwedDsbootNames() {
 			store.oweDsboot(zone, false)
 			continue
 		}
-		if err := mpzd.syncDsbootNames(); err != nil {
+		if err := mpzd.dsbootSyncOwed()(); err != nil {
 			lgCombiner.Error("the zone's _dsboot names still do not follow it; tried again in a minute", "zone", zone, "err", err)
 			continue
 		}
 		lgCombiner.Info("the zone's _dsboot names follow it again", "zone", zone)
+	}
+}
+
+// dsbootSyncOwed is what the zone owes of the _dsboot names: a customer
+// zone's sync, a provider zone's publish of the names it holds.
+func (mpzd *MPZoneData) dsbootSyncOwed() func() error {
+	if GetProviderZoneRRtypes(mpzd.ZoneName) != nil {
+		return mpzd.publishHeldDsbootNames
+	}
+	return mpzd.syncDsbootNames
+}
+
+// postDsbootSync posts the zone's sync of its _dsboot names to the
+// combiner's message loop, after what can change them off the loop: a first
+// load or a refresh (CodeRabbit on #365; the project owner's choice of
+// 2026-12-09). It does not wait for the loop, so it neither blocks a first
+// load before the loop starts nor waits on the loop from it. A provider
+// zone's sync is a no-op: what it owes is its first load's publish, which
+// that load posts (serveDsbootNamesAtFirstLoad).
+func (mpzd *MPZoneData) postDsbootSync(after string) {
+	if GetProviderZoneRRtypes(mpzd.ZoneName) != nil {
+		return
+	}
+	postDsboot(mpzd.ZoneName, after)
+}
+
+// postDsboot has the combiner's message loop bring the zone's _dsboot names
+// to what it owes (dsbootSyncOwed) at its next turn.
+func postDsboot(zone, after string) {
+	actingHeld.Load().postDsboot(zone, after)
+	select {
+	case dsbootPostedQ <- struct{}{}:
+	default: // a wake-up waits already, and the loop takes this zone with it
+	}
+}
+
+// syncPostedDsbootNames is the message loop's run of the posted syncs, one
+// at a time with its updates and hand-overs: customer zones first, so that
+// a provider zone's first load publishes after the syncs it posted, as it
+// did when it ran them itself. A failure is kept as any sync's is, and the
+// loop tries it again every minute (syncOwedDsbootNames).
+func syncPostedDsbootNames() {
+	posted := actingHeld.Load().takePostedDsboot()
+	slices.SortStableFunc(posted, func(a, b postedDsboot) int {
+		return cmp.Compare(boolToInt(GetProviderZoneRRtypes(a.zone) != nil), boolToInt(GetProviderZoneRRtypes(b.zone) != nil))
+	})
+	for _, p := range posted {
+		mpzd, ok := Zones.Get(p.zone)
+		if !ok {
+			continue
+		}
+		msg := "the zone's _dsboot names could not follow it; tried again every minute"
+		if GetProviderZoneRRtypes(p.zone) != nil {
+			msg = "publishing the _dsboot names at the provider zone's first load failed; tried again every minute"
+		}
+		if err := mpzd.dsbootSyncOwed()(); err != nil {
+			lgCombiner.Error(msg, "zone", p.zone, "after", p.after, "err", err)
+		}
 	}
 }
 
@@ -184,7 +273,7 @@ func (provider *MPZoneData) settleDsboot(zone, prefix, by string, owners []strin
 
 	var errs []error
 	for _, c := range stale {
-		_, _, changed, rerr := provider.ReplaceCombinerDataByRRtype(c.origin, c.owner, c.rrtype, nil)
+		changed, rerr := provider.replaceDsboot(c.origin, c.owner, c.rrtype, nil)
 		if rerr != nil {
 			errs = append(errs, fmt.Errorf("provider zone %s: retracting %s %s: %w", provider.ZoneName, c.owner, dns.TypeToString[c.rrtype], rerr))
 		}
@@ -202,7 +291,7 @@ func (provider *MPZoneData) settleDsboot(zone, prefix, by string, owners []strin
 				continue
 			}
 			wanted = true
-			_, _, changed, rerr := provider.ReplaceCombinerDataByRRtype(by, owner, rrtype, rrs)
+			changed, rerr := provider.replaceDsboot(by, owner, rrtype, rrs)
 			if rerr != nil {
 				errs = append(errs, fmt.Errorf("provider zone %s: publishing %s %s: %w", provider.ZoneName, owner, dns.TypeToString[rrtype], rerr))
 			}
@@ -217,6 +306,26 @@ func (provider *MPZoneData) settleDsboot(zone, prefix, by string, owners []strin
 	return published, withdrawn, errors.Join(errs...)
 }
 
+// replaceDsboot is ReplaceCombinerDataByRRtype for a _dsboot name, under one
+// lock with its undoing: a change whose save failed is put back, as the
+// store still holds what was there, for the retry to make again, as a
+// dedup's removal is. Left in memory alone, the retry found the change made
+// and saved nothing, the sync was booked as done, and a reapply, which
+// reloads the store, served the name as it was before: a withdrawn or
+// replaced CDS. changed is false for a change put back.
+func (provider *MPZoneData) replaceDsboot(origin, owner string, rrtype uint16, rrs []dns.RR) (changed bool, err error) {
+	provider.Lock()
+	defer provider.Unlock()
+	provider.EnsureMP()
+	prior := slices.Clone(provider.MP.AgentContributions[origin][owner][rrtype].RRs)
+	_, _, changed, err = provider.replaceCombinerDataByRRtypeLocked(origin, owner, rrtype, rrs)
+	if err != nil && changed {
+		provider.replaceCombinerDataByRRtypeLocked(origin, owner, rrtype, prior)
+		changed = false
+	}
+	return changed, err
+}
+
 // serveDsbootNamesAtFirstLoad is a provider zone's first load, for the
 // _dsboot names: every customer zone the combiner holds a hand-over for, or
 // whose agent handed no instructions (their names go), acts, as it could not
@@ -224,22 +333,52 @@ func (provider *MPZoneData) settleDsboot(zone, prefix, by string, owners []strin
 // the copy it serves. Its file has none of them. A customer zone that has
 // not loaded says nothing either way, and its names are served as they were
 // before the restart until it has.
+//
+// The syncs and the publish run on the combiner's message loop, which this
+// posts them to (postDsbootSync), the publish after the syncs. Until the
+// publish, every combine of the zone leaves the names out (dsbootHeldBack):
+// the re-apply of the _signal KEYs that follows this, and whatever else
+// combines the zone off the loop, served them as the restart restored them,
+// a CDS the syncs withdraw among them (CodeRabbit on #365). Held back before
+// the posts, so that the loop's publish cannot come first; for the combines
+// before this one, from the zone's registration (RegisterCombinerOnFirstLoad).
 func (mpzd *MPZoneData) serveDsbootNamesAtFirstLoad() {
+	mpzd.holdDsbootBack(true)
 	store := actingHeld.Load()
 	for _, zone := range append(store.zoneNames(), store.zonesHandedNone()...) {
 		child, ok := Zones.Get(zone)
 		if !ok {
 			continue
 		}
-		if err := child.syncDsbootNames(); err != nil {
-			lgCombiner.Error("the zone's _dsboot names could not follow the provider zone's first load; tried again every minute", "zone", zone, "providerzone", mpzd.ZoneName, "err", err)
-		}
+		child.postDsbootSync("the provider zone's first load")
 	}
+	postDsboot(mpzd.ZoneName, "its first load")
+}
+
+// publishHeldDsbootNames publishes the _dsboot names a provider zone holds,
+// at its first load. A failure is kept, and the combiner tries again every
+// minute (syncOwedDsbootNames): a customer zone that has not loaded, or
+// holds no hand-over, syncs nothing that would publish them, and they are
+// not served until some later combine of the provider zone. From here on the
+// zone's combines take the names in (dsbootHeldBack).
+func (mpzd *MPZoneData) publishHeldDsbootNames() (err error) {
+	defer func() { actingHeld.Load().oweDsboot(mpzd.ZoneName, err != nil) }()
+	mpzd.holdDsbootBack(false)
 	if !mpzd.holdsDsbootNames() {
-		return
+		return nil
 	}
-	if _, err := mpzd.CombineWithLocalChanges(); err != nil {
-		lgCombiner.Error("publishing the _dsboot names at the provider zone's first load failed", "zone", mpzd.ZoneName, "err", err)
+	_, err = mpzd.CombineWithLocalChanges()
+	return err
+}
+
+// holdDsbootBack keeps the zone's _dsboot names out of its combines, or lets
+// them in again (MPState.dsbootHeldBack). A zone with no MP state holds none.
+func (mpzd *MPZoneData) holdDsbootBack(held bool) {
+	mpzd.Lock()
+	mp := mpzd.MP
+	mpzd.Unlock()
+	if mp != nil {
+		mp.dsbootHeldBack.Store(held)
 	}
 }
 
