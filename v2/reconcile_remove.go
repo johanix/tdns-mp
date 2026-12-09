@@ -673,7 +673,7 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool) string {
 	if !ok && !word {
 		conf.askStepSync(zone, "a removal's NS step")
 		rb.watches(key, step)
-		return "until the parent's NS RRset is known"
+		return "until the parent's NS RRset is known" + conf.parentRefusalNote(zone, id, step)
 	}
 	wait := "ns " + label
 	rm, _ := conf.InternalMp.Instructions.removal(zone, label, "")
@@ -725,7 +725,7 @@ func (conf *Config) removalDSWait(zone, label, id string) string {
 	if !ok && !word {
 		conf.askStepSync(zone, "a removal's DS step")
 		rb.watches(key, step)
-		return "until the parent's DS RRset is known"
+		return "until the parent's DS RRset is known" + conf.parentRefusalNote(zone, id, step)
 	}
 	wait := "ds " + id
 	if !word && !dsLeft(conf, zone, seen) {

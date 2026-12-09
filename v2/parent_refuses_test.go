@@ -91,6 +91,52 @@ func TestTheDSWatchSaysThatTheParentRefusesTheKey(t *testing.T) {
 	}
 }
 
+// unread has nothing read of the parent, as after a restart, and the parent
+// answer no look.
+func (r *leaverRig) unread() {
+	r.parentErr = fmt.Errorf("no answer")
+	rb := &r.conf.InternalMp.reconciles
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	zr := rb.zone(canonicalName(r.zone))
+	zr.parent, zr.lookedAt = parentSeen{}, time.Time{}
+}
+
+// A watch whose parent has not been read, and does not answer, says that the
+// parent refuses the zone's key too, at the NS step and at the DS step; with
+// the key not refused it says no more than that it waits for the parent.
+func TestAWatchOnAParentNotReadSaysThatTheParentRefusesTheKey(t *testing.T) {
+	r := newLeaverRig(t, "unread.remove.example.", "agent")
+	r.next() // names
+	r.next() // ns
+	r.next() // its wait
+	r.unread()
+	r.next()
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until the parent's NS RRset is known") || strings.Contains(line, "refuses") {
+		t.Fatalf("the NS watch on a parent not read, the key not refused: %q", line)
+	}
+	_, keyid := r.refusesKey()
+	r.next()
+	refused := fmt.Sprintf("the parent refuses the zone's SIG(0) key %d", keyid)
+	for _, want := range []string{"until the parent's NS RRset is known", refused, "agent parentsync go-on"} {
+		if line := r.conf.thawLine(r.zone); !strings.Contains(line, want) {
+			t.Errorf("the NS watch on a parent not read lacks %q: %q", want, line)
+		}
+	}
+
+	d := newLeaverRig(t, "unreadds.remove.example.", "agent")
+	d.toDSStep()
+	d.unread()
+	_, keyid = d.refusesKey()
+	d.next()
+	refused = fmt.Sprintf("the parent refuses the zone's SIG(0) key %d", keyid)
+	for _, want := range []string{"until the parent's DS RRset is known", refused} {
+		if line := d.conf.thawLine(d.zone); !strings.Contains(line, want) {
+			t.Errorf("the DS watch on a parent not read lacks %q: %q", want, line)
+		}
+	}
+}
+
 // With several KEYs at the apex the parent is asked about this agent's one
 // active key (severalKEYsHold): a refusal of it is told. With two active keys
 // here none is the one, and nothing is told.
