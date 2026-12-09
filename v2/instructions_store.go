@@ -553,15 +553,15 @@ func (s *InstructionStore) Note(zone string, in *Instructions, readErr error) (e
 	// on (his ruling (a), 2026-11-06).
 	var ns noSerialError
 	benign := errors.As(readErr, &ns) && !ns.roles
-	if noIntent || benign {
-		s.mu.Lock()
-		_, kept := s.zones[zone]
-		s.mu.Unlock()
-		if !kept {
-			return false
-		}
-	}
+	noteBeforeUpdate(zone)
 	err := s.update(zone, func(z *zoneSerials) error {
+		// A copy with no intent, or a benign one, keeps nothing for a zone
+		// not kept. It is looked up here, under update's lock: looked up
+		// before it, a Forget between the two left the copy's error kept with
+		// no serial (CodeRabbit on #384).
+		if (noIntent || benign) && s.zones[zone] == nil {
+			return errNotKept
+		}
 		switch {
 		case benign && !givesRoles(activeOrHeld(z)):
 			// the hold an earlier copy without serial= that gave a role
@@ -653,6 +653,8 @@ func (s *InstructionStore) Note(zone string, in *Instructions, readErr error) (e
 		return nil
 	})
 	switch {
+	case errors.Is(err, errNotKept):
+		// nothing to tell: nothing was kept
 	case errors.Is(err, errNothingKept):
 		lg.Info("the zone's copy without serial= gives no role any more; the hold ends, and nothing is kept", "zone", zone)
 	case errors.Is(err, errEndOfService):
@@ -672,6 +674,14 @@ var errEndOfService = errors.New("the zone's instructions are gone")
 // serial= that gave a role put in the store, once a copy that gives no role
 // ends its hold: nothing was held, and nothing is kept (decision 107a).
 var errNothingKept = fmt.Errorf("%w: a copy without serial= gives no role", errEndOfService)
+
+// errNotKept: a copy with no intent, or a benign one, for a zone the store
+// does not keep. Nothing is kept, and nothing ends.
+var errNotKept = errors.New("the zone's serials are not kept")
+
+// noteBeforeUpdate runs in Note before update takes the store's lock: the
+// window a Forget can land in. A test puts a Forget there.
+var noteBeforeUpdate = func(zone string) {}
 
 // givesRoles: an ON record's label is in servers= or signers= under in, as
 // participantsOf counts the voting members.
