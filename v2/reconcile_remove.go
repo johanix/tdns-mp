@@ -820,6 +820,9 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 // the transition the step is of, kept with the watch as the waits keep it.
 func (conf *Config) removalDSLook(zone, step string, in SerialDigest) string {
 	if _, ok := conf.parentNow(zone); ok || conf.InternalMp.Instructions.parentWord(zone, step) {
+		// the step is not taken yet: its wait counts from its first read past
+		// its CDS withdrawal, not from a word given here (goOnPastParent)
+		conf.InternalMp.reconciles.forgetWait(canonicalName(zone), step)
 		return ""
 	}
 	conf.InternalMp.reconciles.watches(canonicalName(zone), step, in)
@@ -838,6 +841,8 @@ func (conf *Config) removalDSLook(zone, step string, in SerialDigest) string {
 // step is of. "" once passed.
 func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) string {
 	if !conf.removalWithdrawn(zone, id, "CDS") {
+		// nothing counts before the withdrawal, a word given earlier included
+		conf.InternalMp.reconciles.forgetWait(canonicalName(zone), removalKey(label, "ds"))
 		return "for the withdrawal of its CDS to be confirmed"
 	}
 	rb := &conf.InternalMp.reconciles
