@@ -432,6 +432,35 @@ func TestTheOperatorsWordEndsTheWatchAndNotWhatFollowsIt(t *testing.T) {
 	}
 }
 
+// What follows the watch counts from the word, not from when the step's wait
+// is next read: that read waits until every voting member holds the step, and
+// the time in between counts. So at the NS watch and at the DS watch.
+func TestTheTTLsAfterTheWordCountFromTheWord(t *testing.T) {
+	r := newLeaverRig(t, "fromword.remove.example.", "agent")
+	r.dsThere = func(seen parentSeen) bool { return !slices.Contains(seen.ds, 2) }
+	r.next() // names
+	r.next() // ns
+	r.next() // its wait
+	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+		t.Fatalf("the word at the NS watch: %v", err)
+	}
+	r.aged(2 * time.Hour) // past the NS TTL before the wait is read again
+	r.next()
+	if !slices.Contains(r.taken(), "confirmers") {
+		t.Fatalf("the NS TTL was not counted from the word: %v, %q", r.taken(), r.conf.thawLine(r.zone))
+	}
+	r.next() // ds
+	r.next() // its wait
+	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+		t.Fatalf("the word at the DS watch: %v", err)
+	}
+	r.aged(3 * time.Hour) // past the DS and DNSKEY TTLs
+	r.next()
+	if !slices.Contains(r.taken(), "dnskey") {
+		t.Errorf("the DS and DNSKEY TTLs were not counted from the word: %v, %q", r.taken(), r.conf.thawLine(r.zone))
+	}
+}
+
 // A word is kept for the transition its watch was read in. A transition
 // activated since, which may watch a step of the same key, keeps none: its
 // watch ends only by a word given for it.

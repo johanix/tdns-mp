@@ -675,7 +675,7 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool) string {
 		rb.watches(key, step)
 		return "until the parent's NS RRset is known" + conf.parentRefusalNote(zone, id, step)
 	}
-	wait := "ns " + label
+	wait := step // keyed by the step, so that the word starts it (goOnPastParent)
 	rm, _ := conf.InternalMp.Instructions.removal(zone, label, "")
 	var named []string
 	for _, n := range rm.NSNames {
@@ -727,7 +727,7 @@ func (conf *Config) removalDSWait(zone, label, id string) string {
 		rb.watches(key, step)
 		return "until the parent's DS RRset is known" + conf.parentRefusalNote(zone, id, step)
 	}
-	wait := "ds " + id
+	wait := step // keyed by the step, so that the word starts it (goOnPastParent)
 	if !word && !dsLeft(conf, zone, seen) {
 		conf.askStepSync(zone, "a removal's DS step")
 		rb.forgetWait(key, wait)
@@ -921,6 +921,10 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 		return "", fmt.Errorf("zone %s: the word for step %q could not be kept: %w", zone, step, err)
 	}
 	rb.watches(key, "")
+	// what follows the watch counts from the word (decision 110): the step's
+	// wait is next read only once every voting member holds the step
+	rb.forgetWait(key, step)
+	rb.sinceFirst(key, step, time.Now())
 	seen, _ := conf.parentNow(zone)
 	lg.Warn("the leader's operator gave the word: a removal's step no longer watches the parent", "zone", zone, "step", step, "parent_ns", seen.ns, "parent_ds", seen.ds)
 	conf.askThaw(zone)
