@@ -323,6 +323,45 @@ func TestAPruneWhileTheRuleLooksPutsNoWaitBack(t *testing.T) {
 	}
 }
 
+// The active serial made known while the restart rule looks at the zone,
+// between rolesHeld and restartWaitSince, as a status request can be beside
+// the zone's turn (cubic on #381): the rule puts no wait back once know has
+// ended it, so after a forget the rule waits afresh, and does not take the
+// newest a leaving timeout after the status request.
+func TestAKnowWhileTheRuleLooksPutsNoWaitBack(t *testing.T) {
+	k := newThawRig(t, "knowing.restart.example.", "")
+	k.noRecord(k.n, freezeAt(t, 92, "none", "", ""))
+	known := false
+	restartWaitHook = func(zone string) {
+		if known || !core.EqualNames(zone, k.zone) {
+			return
+		}
+		known = true
+		k.conf.know(k.zone, SerialDigest{Serial: k.n.Serial, Digest: k.n.Digest()}, nil, false, roleB, knownFromLeader)
+	}
+	t.Cleanup(func() { restartWaitHook = nil })
+	asked := time.Now()
+	k.conf.restartView(k.zone, asked)
+	if !known {
+		t.Fatal("precondition: the rule did not reach the wait")
+	}
+	if k.known() != 41 {
+		t.Fatalf("precondition: 41 made known while the rule looked: known %d", k.known())
+	}
+	b := &k.conf.InternalMp.thaws
+	b.mu.Lock()
+	since, kept := b.restartWaits[canonicalName(k.zone)]
+	b.mu.Unlock()
+	if kept {
+		t.Errorf("a wait put back after the active serial was known, since %s", since.Format(time.TimeOnly))
+	}
+	k.noRecord(k.n, freezeAt(t, 92, "none", "", ""))
+	later := asked.Add(leavingTimeoutFor(k.conf.MpConfig()) + time.Second)
+	if v, _ := k.conf.restartView(k.zone, later); v.take != nil || len(v.waits) == 0 {
+		t.Errorf("after a forget, a leaving timeout after the status request: take %v, waits %q", v.take, v.waits)
+	}
+}
+
 // With no voting member under the newest serial, the other voting members'
 // word counts like the leader's before the newest is taken (the project
 // owner, 2026-12-08, on merging #360 into #381). Held: 41, under which a and

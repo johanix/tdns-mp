@@ -119,6 +119,9 @@ func (v restartView) line() string {
 // this agent knows the zone's active serial, or keeps no serials of it.
 func (conf *Config) restartView(zone string, now time.Time) (restartView, bool) {
 	s := conf.InternalMp.Instructions
+	// read before the store: a prune or a know after it puts no wait back
+	// (restartWaitSince)
+	gen := conf.InternalMp.thaws.restartGen(zone)
 	name, newest, ownerError := s.newestReading(zone)
 	mp := conf.MpConfig()
 	if newest == nil || mp == nil {
@@ -133,7 +136,7 @@ func (conf *Config) restartView(zone string, now time.Time) (restartView, bool) 
 	}
 	told := t.firstHand(canonicalName(name))
 	if len(voters) == 0 {
-		conf.noVoterWord(&v, newest, told, now)
+		conf.noVoterWord(&v, newest, told, gen, now)
 		return v, true
 	}
 	switch {
@@ -222,12 +225,10 @@ func (conf *Config) restartView(zone string, now time.Time) (restartView, bool) 
 // vetoes nothing. Otherwise the newest is taken: when a member heard within
 // the leaving timeout tells it active; when no serial held gives a role, so
 // there was no fleet with roles to hear; or once the leaving timeout has
-// passed since the rule first waited for that fleet's word.
-func (conf *Config) noVoterWord(v *restartView, newest *heldSerial, told map[string]toldStamp, now time.Time) {
+// passed since the rule first waited for that fleet's word. gen is
+// restartGen, read before the rule read the store.
+func (conf *Config) noVoterWord(v *restartView, newest *heldSerial, told map[string]toldStamp, gen uint64, now time.Time) {
 	timeout := leavingTimeoutFor(conf.MpConfig())
-	// read before the store: a prune after it puts no wait back
-	// (restartWaitSince)
-	gen := conf.InternalMp.thaws.restartGen(v.zone)
 	fresh := map[string]toldStamp{}
 	for k, st := range told {
 		if now.Sub(st.heard) <= timeout {
@@ -283,7 +284,8 @@ func (s *InstructionStore) rolesHeld(zone string) bool {
 var restartWaitHook func(zone string)
 
 // restartGen is how many times zone's serials were pruned in this run
-// (restartWaitPruned), as restartWaitSince checks it.
+// (restartWaitPruned), or its wait ended by know (restartWaitDone), as
+// restartWaitSince checks it.
 func (b *thawBook) restartGen(zone string) uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -294,7 +296,9 @@ func (b *thawBook) restartGen(zone string) uint64 {
 // now if it has not. gen is restartGen, read before the rule read the store:
 // a zone pruned since then gets no wait, so a status request whose rule
 // read the zone before the prune does not put back a wait with a time from
-// before it, for the zone added again to take (CodeRabbit on #381).
+// before it, for the zone added again to take (CodeRabbit on #381); nor
+// does a zone whose active serial became known since then, for the rule to
+// take after a forget (cubic on #381).
 func (b *thawBook) restartWaitSince(zone string, gen uint64, now time.Time) time.Time {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -314,11 +318,18 @@ func (b *thawBook) restartWaitSince(zone string, gen uint64, now time.Time) time
 
 // restartWaitDone forgets that wait: the active serial is known (know), by
 // whatever word. The rule runs only while it is not, and Forget is refused
-// then, so the next time it runs it waits afresh.
+// then, so the next time it runs it waits afresh. It counts the end
+// (restartGen), so that a rule that read the store before the serial was
+// known, a status request's, puts no wait back.
 func (b *thawBook) restartWaitDone(zone string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	delete(b.restartWaits, canonicalName(zone))
+	key := canonicalName(zone)
+	delete(b.restartWaits, key)
+	if b.restartGens == nil {
+		b.restartGens = map[string]uint64{}
+	}
+	b.restartGens[key]++
 }
 
 // restartWaitPruned forgets that wait as the zone's serials go with it
