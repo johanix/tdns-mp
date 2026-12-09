@@ -373,7 +373,7 @@ func zoneNSOf(zone string) ([]string, uint32) {
 // the TTL the zone's own servers give its DNSKEY RRset.
 type parentSeen struct {
 	at        time.Time
-	ns        []string // the names of its NS RRset, folded
+	ns        []string  // the names of its NS RRset, folded
 	nsTTL     uint32    // the largest served since the zone's first look
 	nsServer  string    // the parent's server that said so
 	ds        []uint16  // the key tags of its DS RRset
