@@ -842,7 +842,8 @@ func (conf *Config) stepWaits(in reconcileInputs, told map[string]toldStamp, vot
 		}
 	}
 	for _, r := range removals {
-		if !isAmong(votersV, AgentId(r.Identity)) {
+		// nor once the removal's names step keeps its removal
+		if !isAmong(votersV, AgentId(r.Identity)) && zoneStanding(in.active.Reading, r.Identity) != standingAuditor {
 			leaving[canonicalName(r.Identity)] = true
 		}
 	}

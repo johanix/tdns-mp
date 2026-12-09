@@ -557,6 +557,34 @@ func TestWithNoServerTellingTheTTLTheDSStepGoesByTheOneHeld(t *testing.T) {
 	}
 }
 
+// A server that becomes the auditor is not waited for, nor excused, once the
+// removal's names step keeps its removal: the auditor's stamps never tell a
+// step held (TestAVoterThatBecomesTheAuditorIsNotLeaving with the removal's
+// runner; CodeRabbit on #352).
+func TestAServerThatBecomesTheAuditorIsNotLeavingOnceItsRemovalIsKept(t *testing.T) {
+	logs := captureLog(t)
+	r := newLeaverRigAt(t, "toauditor.remove.example.", freezeAt(t, 41, "n", "a,b,n", ""), freezeAt(t, 42, "v", "a,b", "n"),
+		parentSeen{ns: []string{"ns1.a.example.", "ns1.b.example.", "ns1.n.example."}, nsTTL: 600})
+	r.next()
+	if _, ok := r.store.removal(r.zone, "n", ""); !ok || !slices.Equal(r.taken(), []string{"names"}) {
+		t.Fatalf("the first step: removal kept %v, steps %v", ok, r.taken())
+	}
+	st := r.own()
+	st.StepHeld = false
+	r.hear(roleN, st, true) // heard, as the auditor is, its step never held
+	r.next()
+	if !slices.Equal(r.taken(), []string{"names", "ns"}) {
+		t.Errorf("the step waited for the auditor: %v, status %q", r.taken(), r.conf.thawLine(r.zone))
+	}
+	r.hear(roleN, st, true)
+	r.partsTake()
+	r.bHolds()
+	r.turn(time.Now().Add(2 * time.Hour))
+	if strings.Contains(logs.String(), `msg="a leaving member that has not confirmed a step is excused"`) {
+		t.Error("the auditor was excused as a leaving member")
+	}
+}
+
 // A look at the parent that ends after the transition is done does not write
 // into the next one's book: what it saw was before that book (CodeRabbit on
 // #352).
