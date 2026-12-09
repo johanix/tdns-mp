@@ -37,6 +37,11 @@ type rollTestParent struct {
 	holdTrust bool
 	refuse    map[string]int // "add" or "delete": the rcode of the next one
 	sent      []rollTestUpdate
+	// gate, when set, is called before an inquiry is answered, outside the
+	// lock
+	gate func(keyid uint16)
+	// stateErr: an inquiry fails with it
+	stateErr error
 }
 
 type rollTestUpdate struct {
@@ -82,7 +87,16 @@ func (p *rollTestParent) update(_ context.Context, _ ZoneName, adds, removes []d
 
 func (p *rollTestParent) keyState(_ context.Context, _ ZoneName, keyid uint16) (uint8, error) {
 	p.mu.Lock()
+	gate := p.gate
+	p.mu.Unlock()
+	if gate != nil {
+		gate(keyid)
+	}
+	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.stateErr != nil {
+		return 0, p.stateErr
+	}
 	if p.trusted[keyid] && (!p.holdTrust || p.initial[keyid]) {
 		return edns0.KeyStateTrusted, nil
 	}
@@ -322,6 +336,139 @@ func TestTheLeaderNamesTheNewKeyOnceItsKEYIsSent(t *testing.T) {
 	}
 }
 
+// underAnotherSerial notes distID as sent to the combiner under a serial this
+// agent no longer wants, as the gate does: a word on it other than a success
+// is not final, and the update goes again (plan S10). The func returned has
+// the combiner hold the serial wanted, and the update go again.
+func underAnotherSerial(tm *MPTransportBridge, zone ZoneName, distID string) func() {
+	handed, wanted := &ActingHandover{Serial: 1}, &ActingHandover{Serial: 2}
+	tr := newHandoverTracker("", func(ZoneName, *ZoneUpdate, string) (string, error) { return "", nil })
+	z := &zoneHandover{want: wanted, held: handed}
+	tr.zones[handoverKey(string(zone))] = z
+	tr.sent[distID] = &sentUpdate{zone: zone, update: &ZoneUpdate{}, under: handed, at: time.Now()}
+	tm.handover = tr
+	return func() {
+		tr.mu.Lock()
+		z.held = wanted
+		tr.mu.Unlock()
+		tr.drain(string(zone))
+	}
+}
+
+// The combiner's IGNORED on a KEY sent under another serial is no final word:
+// the KEY goes again, and the old key is not retired or deleted on it.
+func TestAWordNotFinalDoesNotEndTheRoll(t *testing.T) {
+	r := newRollRig(t, "roll.notfinal.example.")
+	k2 := r.start(t)
+	tm := r.conf.InternalMp.MPTransport
+	st, _ := tm.rollKEYs.state(r.zone)
+	sentAgain := underAnotherSerial(tm, r.zone, st.distID)
+	word := func(status transport.ConfirmStatus) {
+		tm.ChunkHandler.OnConfirmationReceived(confirmIn(st.distID, rigCombiner, status, string(r.zone), nil, nil, nil, nil, false, ""))
+	}
+	for _, rcpt := range st.expected {
+		if rcpt != canonicalName(rigCombiner) {
+			tm.rollKEYs.heard(st.distID, rcpt, "SUCCESS", "", false)
+		}
+	}
+	word(transport.ConfirmIgnored)
+	r.pass(t, syncOther)
+	if ro := r.roll(t); ro == nil || ro.phase != rollPublished || ro.failures != 0 {
+		t.Fatalf("the roll after a word not final: %+v", ro)
+	}
+	if got := r.parent.trusts(); !slices.Contains(got, r.old.keyid) {
+		t.Fatalf("the parent trusts %v, without the old key %d", got, r.old.keyid)
+	}
+	sentAgain()
+	word(transport.ConfirmSuccess)
+	r.pass(t, syncOther)
+	if ro := r.roll(t); ro != nil {
+		t.Errorf("the roll did not end on the final word: %+v", ro)
+	}
+	if got := r.parent.trusts(); !slices.Equal(got, []uint16{k2}) {
+		t.Errorf("the parent trusts %v, want %d alone", got, k2)
+	}
+}
+
+// A member that answers the roll's new KEY "not yet" is sent the KEY itself
+// again once in step, under the roll's distribution ID, also while the
+// leader's own copy still serves the old KEY. The complete replace sent
+// again names no KEY then, and the member's SUCCESS to it counted as its
+// word on the new KEY: the old key could be deleted at the parent before
+// the member had the new one (CodeRabbit at 604aecc0, hsync_transport.go:502).
+func TestANotYetOnTheRollsKEYSendsTheKEYAgain(t *testing.T) {
+	r := newRollRig(t, "roll.notyet.example.")
+	toPeer := make(chan *transport.OutgoingMessage, 8)
+	self := r.notifyRig.us
+	if _, known := self.Registry.S.Get(r.them); !known {
+		self.Registry.S.Set(r.them, NewAgent(r.them))
+	}
+	self.Bridge.PeerRegistry.GetOrCreate(string(r.them)).SetMechanismState("DNS", transport.PeerStateOperational, "test")
+	self.Bridge.TransportManager.StartReliableQueue(r.ctx, func(_ context.Context, m *transport.OutgoingMessage) error {
+		if m.RecipientID == string(r.them) {
+			toPeer <- m
+		}
+		return nil
+	})
+	k2 := r.start(t) // the copy still serves the old KEY
+	tm := r.conf.InternalMp.MPTransport
+	st, ok := tm.rollKEYs.state(r.zone)
+	if !ok || !slices.Contains(st.expected, canonicalName(string(r.them))) {
+		t.Fatalf("the new KEY's recipients: %+v", st)
+	}
+	keyOps := func(m *transport.OutgoingMessage) []string {
+		u, _ := m.Payload.(*ZoneUpdate)
+		if u == nil {
+			return nil
+		}
+		for _, op := range u.Operations {
+			if op.RRtype == "KEY" && op.Operation == "replace" {
+				return op.Records
+			}
+		}
+		return nil
+	}
+	first, ok := recvWithin(toPeer, 5*time.Second)
+	if !ok || first.DistributionID != st.distID || !slices.Equal(keyOps(first), []string{asKEY(r.row(t, tdns.Sig0StatePublished, k2).key).String()}) {
+		t.Fatalf("the roll's KEY to the member: %+v", first)
+	}
+	// the member is at newer instructions: its refusal is no final word
+	refusal := confirmIn(st.distID, string(r.them), transport.ConfirmRejected, string(r.zone), nil, nil, nil, nil, false, "")
+	refusal.Message = staleInstructions + ": made under older instructions"
+	tm.ChunkHandler.OnConfirmationReceived(refusal)
+	if heard, _ := tm.rollKEYs.state(r.zone); len(heard.heard) != 0 {
+		t.Fatalf("a word not final was heard: %+v", heard.heard)
+	}
+	keepServed(t, r.conf, r.mpzd) // this agent's activation: now in step
+	zdr, _ := NewZoneDataRepo()
+	zdr.markOwnState(r.zone, true, "") // a complete answer can be made
+	r.mpzd.Lock()
+	if r.mpzd.MP.MPdata == nil {
+		r.mpzd.MP.MPdata = &MPdata{}
+	}
+	r.mpzd.MP.MPdata.WeAreProvider = true
+	r.mpzd.Unlock()
+	if why := r.conf.catchUpIncomplete(zdr, r.zone, r.conf.localAgentID()); why != "" {
+		t.Fatalf("the rig's complete answer: %s", why)
+	}
+	r.conf.resendInStep(zdr, r.zone)
+	again, ok := recvWithin(toPeer, 5*time.Second)
+	if !ok {
+		t.Fatalf("nothing went to the member again\n%s", r.log)
+	}
+	u, _ := again.Payload.(*ZoneUpdate)
+	if again.DistributionID != st.distID || !slices.Equal(keyOps(again), keyOps(first)) || u == nil || u.Publish == nil ||
+		!slices.Equal(u.Publish.KEYRRs, keyOps(first)) {
+		t.Fatalf("sent to the member again: distrib %s (the roll's %s), payload %+v", again.DistributionID, st.distID, again.Payload)
+	}
+	// its word on that is its word on the new KEY
+	r.confirmAll(t)
+	r.pass(t, syncOther)
+	if got := r.active(t); !slices.Equal(got, []uint16{k2}) {
+		t.Errorf("active keys once the member took the KEY: %v, want %d alone", got, k2)
+	}
+}
+
 // A recipient that keeps the new KEY and applies it not by its role
 // (IGNORED) has taken it; a refusal fails the try, and the KEY goes again.
 func TestARefusedKEYIsSentAgainAndAnIgnoredOneIsTaken(t *testing.T) {
@@ -486,16 +633,16 @@ func (r *keyPurgeRig) dueAgain() {
 func TestAMemberKeepsTheLeadersKEYAndNoOther(t *testing.T) {
 	r := newKeyPurgeRig(t, "roll.onekey.example.")
 	// nothing is asked before the leader's own KEY is here
-	r.conf.dropOtherKEYs(r.zdr, r.zone, "agent.nokey.example.")
+	r.conf.dropOtherKEYs(r.ctx, r.zdr, r.zone, "agent.nokey.example.")
 	if len(r.sends) != 0 || !r.holds(earlierLeader) {
 		t.Fatalf("for a leader whose own KEY is not here: %d sends, earlier KEY held %v", len(r.sends), r.holds(earlierLeader))
 	}
-	r.conf.dropOtherKEYs(r.zdr, r.zone, r.them)
+	r.conf.dropOtherKEYs(r.ctx, r.zdr, r.zone, r.them)
 	if len(r.sends) != 1 {
 		t.Fatalf("the combiner was asked %d times", len(r.sends))
 	}
 	r.conf.InternalMp.MPTransport.keyPurges.heard(r.sends[0], "SUCCESS", "", false)
-	r.conf.retryKEYPurges(r.zdr)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
 	if !r.holds(r.them) {
 		t.Error("the leader's KEY is gone")
 	}
@@ -510,6 +657,74 @@ func TestAMemberKeepsTheLeadersKEYAndNoOther(t *testing.T) {
 	}
 }
 
+// A KEY under another name is not asked to be dropped while the leader's KEY
+// is on its way to this agent's combiner, nor after the combiner ignored it: a
+// drop that came first would leave the zone with no KEY. The combiner's final
+// word on the leader's KEY has the drop asked for then, not at the next tick.
+func TestAKEYPurgeWaitsForTheCombinerToHoldTheLeadersKEY(t *testing.T) {
+	r := newKeyPurgeRig(t, "roll.purgewait.example.")
+	r.zdr.noteCombinerSend(r.zone, r.them, []uint16{dns.TypeKEY}, time.Now(), "leader-key-1")
+	r.conf.dropOtherKEYs(r.ctx, r.zdr, r.zone, r.them)
+	if len(r.sends) != 0 {
+		t.Fatalf("asked to drop while the leader's KEY is on its way: %d sends", len(r.sends))
+	}
+	r.zdr.noteCombinerFailed(r.zone, "leader-key-1", true, nil)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if len(r.sends) != 0 {
+		t.Fatalf("asked to drop after the combiner ignored the leader's KEY: %d sends", len(r.sends))
+	}
+	r.zdr.noteCombinerSend(r.zone, r.them, []uint16{dns.TypeKEY}, time.Now(), "leader-key-2")
+	r.zdr.noteCombinerConfirmed(r.zone, "leader-key-2", time.Now())
+	r.conf.leaderKEYConfirmed(r.ctx, r.zdr, r.zone, "leader-key-2")
+	if len(r.sends) != 1 || !r.holds(earlierLeader) {
+		t.Fatalf("on the combiner's word on the leader's KEY: %d sends, earlier KEY held %v", len(r.sends), r.holds(earlierLeader))
+	}
+}
+
+// A leader's new KEY that reaches this agent asks for no drop of a KEY under
+// another name before the combiner has it, also when no earlier hand-over of
+// the leader's KEY was noted: the drop waits for the combiner's final word on
+// the new KEY (leaderKEYConfirmed). A drop asked first would come ahead of it.
+func TestALeadersNewKEYAsksNoDropBeforeTheCombinerHasIt(t *testing.T) {
+	r := receivingRig(t, "key.newleader.example.")
+	z := r.mpzd.ZoneName
+	r.us.Registry.S.Set(earlierLeader, NewAgent(earlierLeader))
+	purges := make(chan AgentId, 4)
+	saved := sendKEYPurge
+	sendKEYPurge = func(_ *MPTransportBridge, _ ZoneName, origin AgentId, _ string) error {
+		purges <- origin
+		return nil
+	}
+	t.Cleanup(func() { sendKEYPurge = saved })
+	sends := func(from AgentId, k sig0Row) TrackedRRInfo {
+		t.Helper()
+		op := core.RROperation{Operation: "replace", RRtype: "KEY", Records: []string{k.key.String()}}
+		publish := &core.PublishInstruction{KEYRRs: []string{k.key.String()}, Locations: []string{"at-apex"}}
+		r.receivesPublish(t, string(from), string(from), publish, op)
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+			if got := r.repo(t)[from][dns.TypeKEY]; len(got) == 1 && got[0].RR == k.key.String() {
+				return got[0]
+			}
+		}
+		t.Fatalf("the KEY of %s is not in the repo\n%s", from, r.log)
+		return TrackedRRInfo{}
+	}
+
+	r.leader(earlierLeader)
+	sends(earlierLeader, testSig0Key(t, newMPTestKeyDB(t), z))
+	leader := AgentId(r.peer.Identity)
+	r.leader(leader)
+	k := testSig0Key(t, newMPTestKeyDB(t), z)
+	held := sends(leader, k)
+	if got, ok := recvWithin(purges, 300*time.Millisecond); ok {
+		t.Fatalf("the drop of %s's KEY was asked before the combiner had the leader's", got)
+	}
+	r.confirms(rigCombiner, held.DistributionID, k.key.String())
+	if got, ok := recvWithin(purges, 5*time.Second); !ok || got != earlierLeader {
+		t.Errorf("on the combiner's word on the leader's KEY the drop asked was of %q (asked %v), want %s's", got, ok, earlierLeader)
+	}
+}
+
 // A drop the combiner has not made is asked for again until it has: after a
 // send that failed, a refusal, and a restart that lost the book. Until then
 // the KEY stays in the data, the record of what is owed.
@@ -518,53 +733,108 @@ func TestAKEYPurgeIsAskedForAgainUntilTheCombinerHasMadeIt(t *testing.T) {
 	book := &r.conf.InternalMp.MPTransport.keyPurges
 
 	r.failSends = true
-	r.conf.dropOtherKEYs(r.zdr, r.zone, r.them)
+	r.conf.dropOtherKEYs(r.ctx, r.zdr, r.zone, r.them)
 	if len(r.sends) != 1 || !r.holds(earlierLeader) {
 		t.Fatalf("after a failed send: %d sends, KEY held %v", len(r.sends), r.holds(earlierLeader))
 	}
-	r.conf.retryKEYPurges(r.zdr)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
 	if len(r.sends) != 1 {
 		t.Errorf("the tick asked again within roll-retry: %d sends", len(r.sends))
 	}
 	r.failSends = false
 	r.dueAgain()
-	r.conf.retryKEYPurges(r.zdr)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
 	if len(r.sends) != 2 || r.sends[1] == r.sends[0] {
 		t.Fatalf("the tick after the failed send: %v", r.sends)
 	}
 
 	book.heard(r.sends[1], "PENDING", "", false)
 	book.heard(r.sends[1], "REJECTED", "not now", true) // at another serial: no final word
-	r.conf.retryKEYPurges(r.zdr)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
 	if len(r.sends) != 2 || !r.holds(earlierLeader) {
 		t.Fatalf("with no final word: %d sends, KEY held %v", len(r.sends), r.holds(earlierLeader))
 	}
 	book.heard(r.sends[1], "REJECTED", "not now", false)
-	r.conf.retryKEYPurges(r.zdr)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
 	if len(r.sends) != 3 || !r.holds(earlierLeader) {
 		t.Fatalf("after a refusal: %d sends, KEY held %v", len(r.sends), r.holds(earlierLeader))
 	}
 
 	book.forget(r.zone, earlierLeader) // the restart
-	r.conf.retryKEYPurges(r.zdr)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
 	if len(r.sends) != 4 {
 		t.Fatalf("after a restart: %d sends", len(r.sends))
 	}
 	book.heard(r.sends[0], "SUCCESS", "", false) // a word on an earlier request
-	r.conf.retryKEYPurges(r.zdr)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
 	if !r.holds(earlierLeader) {
 		t.Fatal("a word on an earlier request dropped the KEY")
 	}
 
 	book.heard(r.sends[3], "SUCCESS", "", false)
-	r.conf.retryKEYPurges(r.zdr)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
 	if r.holds(earlierLeader) {
 		t.Error("the KEY is kept after the combiner dropped it")
 	}
 	r.dueAgain()
-	r.conf.retryKEYPurges(r.zdr)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
 	if len(r.sends) != 4 {
 		t.Errorf("asked again once dropped: %d sends", len(r.sends))
+	}
+}
+
+// A drop the combiner made is of the KEY it was asked for: a newer KEY of
+// the same origin that reaches this agent before the next tick stays in its
+// data, and is asked to be dropped anew (CodeRabbit at 604aecc0,
+// parentsync_roll.go:1335, review body).
+func TestADropMadeIsOfTheKEYItWasAskedFor(t *testing.T) {
+	r := newKeyPurgeRig(t, "roll.purgerevision.example.")
+	r.conf.dropOtherKEYs(r.ctx, r.zdr, r.zone, r.them)
+	if len(r.sends) != 1 {
+		t.Fatalf("the combiner was asked %d times", len(r.sends))
+	}
+	r.conf.InternalMp.MPTransport.keyPurges.heard(r.sends[0], "SUCCESS", "", false)
+	newer := testSig0Key(t, newMPTestKeyDB(t), string(r.zone))
+	od := tdns.NewOwnerData(string(r.zone))
+	od.RRtypes.Set(dns.TypeKEY, core.RRset{RRs: []dns.RR{newer.key}})
+	r.ar.Set(earlierLeader, od)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if !r.holds(earlierLeader) {
+		t.Error("a newer KEY left the data on the word on the drop of the older")
+	}
+	if len(r.sends) != 2 || r.sends[1] == r.sends[0] {
+		t.Errorf("the drop of the newer KEY: %v", r.sends)
+	}
+	r.conf.InternalMp.MPTransport.keyPurges.heard(r.sends[len(r.sends)-1], "SUCCESS", "", false)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if r.holds(earlierLeader) {
+		t.Error("the newer KEY is kept after the combiner dropped it")
+	}
+}
+
+// The combiner's IGNORED on a drop sent under another serial is no final word:
+// the KEY stays in the member's data until the word on the drop sent again.
+func TestAWordNotFinalDoesNotDropTheKEY(t *testing.T) {
+	r := newKeyPurgeRig(t, "roll.purgenotfinal.example.")
+	r.conf.dropOtherKEYs(r.ctx, r.zdr, r.zone, r.them)
+	if len(r.sends) != 1 {
+		t.Fatalf("the combiner was asked %d times", len(r.sends))
+	}
+	tm := r.conf.InternalMp.MPTransport
+	sentAgain := underAnotherSerial(tm, r.zone, r.sends[0])
+	word := func(status transport.ConfirmStatus) {
+		tm.ChunkHandler.OnConfirmationReceived(confirmIn(r.sends[0], rigCombiner, status, string(r.zone), nil, nil, nil, nil, false, ""))
+	}
+	word(transport.ConfirmIgnored)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if !r.holds(earlierLeader) {
+		t.Fatal("a word not final dropped the KEY")
+	}
+	sentAgain()
+	word(transport.ConfirmSuccess)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if r.holds(earlierLeader) {
+		t.Error("the KEY is kept after the combiner's final word")
 	}
 }
 
@@ -575,22 +845,22 @@ func TestOnlyTheCombinerAnswersAKEYPurge(t *testing.T) {
 	word := func(from string, status transport.ConfirmStatus) {
 		r.conf.InternalMp.MPTransport.ChunkHandler.OnConfirmationReceived(confirmIn(r.sends[0], from, status, string(r.zone), nil, nil, nil, nil, false, ""))
 	}
-	r.conf.dropOtherKEYs(r.zdr, r.zone, r.them)
+	r.conf.dropOtherKEYs(r.ctx, r.zdr, r.zone, r.them)
 	if len(r.sends) != 1 {
 		t.Fatalf("the combiner was asked %d times", len(r.sends))
 	}
 	word(string(r.them), transport.ConfirmSuccess)
-	r.conf.retryKEYPurges(r.zdr)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
 	if !r.holds(earlierLeader) {
 		t.Fatal("a peer's word dropped the KEY")
 	}
 	word(string(r.them), transport.ConfirmRejected)
-	r.conf.retryKEYPurges(r.zdr)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
 	if len(r.sends) != 1 {
 		t.Errorf("a peer's refusal had the drop asked for again: %d sends", len(r.sends))
 	}
 	word(rigCombiner, transport.ConfirmSuccess)
-	r.conf.retryKEYPurges(r.zdr)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
 	if r.holds(earlierLeader) {
 		t.Error("the KEY is kept after the combiner dropped it")
 	}
@@ -791,6 +1061,46 @@ func TestARollIsHeldWhileTheZoneIsAgreeing(t *testing.T) {
 	}
 }
 
+// A freeze that begins while a pass waits for the key-setup lock holds the
+// step: the made phase adds nothing at the parent, and a step of the
+// reconciliation still runs it. So does a lead lost in that wait: the next
+// pass ends the roll here (CodeRabbit at 604aecc0, parentsync_roll.go:551).
+func TestARollStepIsHeldByWhatChangedWhileItWaited(t *testing.T) {
+	for _, what := range []string{"freeze", "lead"} {
+		t.Run(what, func(t *testing.T) {
+			r := newRollRig(t, "roll.waited."+what+".example.")
+			r.parent.refuse["add"] = dns.RcodeRefused
+			r.start(t)
+			r.due(t)
+			var once sync.Once
+			saved := rollBeforeKeySetup
+			rollBeforeKeySetup = func(ZoneName) {
+				once.Do(func() {
+					if what == "freeze" {
+						freezeServed(t, r.conf, r.mpzd)
+					} else {
+						r.leader(r.them)
+					}
+				})
+			}
+			t.Cleanup(func() { rollBeforeKeySetup = saved })
+			r.pass(t, syncOther)
+			if u := r.parent.updates(); len(u) != 1 {
+				t.Fatalf("the parent got %+v, want the first add alone", u)
+			}
+			if ro := r.roll(t); ro == nil || ro.phase != rollMade {
+				t.Fatalf("the roll after the pass: %+v, want %s", ro, rollMade)
+			}
+			if what == "freeze" {
+				r.pass(t, syncStep)
+				if ro := r.roll(t); ro == nil || ro.phase != rollPublished {
+					t.Errorf("the roll as a step: %+v", ro)
+				}
+			}
+		})
+	}
+}
+
 // `agent zone dsync roll-sig0-key` (roll-key at /zone/parentsync) starts
 // this roll for a multi-provider zone, refuses a phase of tdns's roll, and
 // leaves any other zone to tdns.
@@ -902,4 +1212,869 @@ func TestTheLeaderDeletesARetiredKeyTheParentStillTrusts(t *testing.T) {
 	if n := len(r.parent.updates()); n != 1 {
 		t.Errorf("a second sweep sent %d updates, want none more", n-1)
 	}
+}
+
+// A sweep whose delete fails is tried again by the tick, at roll-retry, while
+// the retired key is left: nothing else would until the next set-up or key
+// poll. Once it is deleted, the tick sends nothing more (CodeRabbit at
+// 604aecc0, parentsync_roll.go:851).
+func TestAFailedSweepIsTriedAgainByTheTick(t *testing.T) {
+	r := newRollRig(t, "roll.sweepagain.example.")
+	k2 := testSig0Key(t, r.mpzd.KeyDB, string(r.zone))
+	if err := sig0KeyChange(r.mpzd.KeyDB, tdns.KeystorePost{Command: "sig0-mgmt", SubCommand: "setstate",
+		Keyname: string(r.zone), Keyid: r.old.keyid, State: tdns.Sig0StateRetired}); err != nil {
+		t.Fatal(err)
+	}
+	r.publish(t, k2)
+	trustKey(r.mpzd.KeyDB, string(r.zone), k2.keyid)
+	r.parentTrusts(k2.keyid) // the parent trusts both
+	r.parent.mu.Lock()
+	r.parent.refuse["delete"] = dns.RcodeServerFailure
+	r.parent.mu.Unlock()
+	retryDue := func() {
+		r.conf.InternalMp.sig0Rolls.mu.Lock()
+		r.conf.InternalMp.sig0Rolls.swept = nil
+		r.conf.InternalMp.sig0Rolls.mu.Unlock()
+	}
+
+	r.conf.sweepRetiredKeys(r.ctx, r.zone)
+	if u := r.parent.updates(); len(u) != 1 || u[0].what != "delete" || u[0].rcode != dns.RcodeServerFailure {
+		t.Fatalf("the parent got %+v, want one failed delete", u)
+	}
+	r.conf.rollsDue(r.ctx)
+	r.conf.InternalMp.sig0Rolls.wait()
+	if n := len(r.parent.updates()); n != 1 {
+		t.Fatalf("the tick within roll-retry sent %d updates more", n-1)
+	}
+	retryDue()
+	r.conf.rollsDue(r.ctx)
+	r.conf.InternalMp.sig0Rolls.wait()
+	u := r.parent.updates()
+	if len(u) != 2 || u[1].what != "delete" || u[1].keyid != r.old.keyid || u[1].signer != k2.keyid || u[1].rcode != dns.RcodeSuccess {
+		t.Fatalf("the parent got %+v, want the delete of %d again, signed with %d", u, r.old.keyid, k2.keyid)
+	}
+	if got := r.parent.trusts(); !slices.Equal(got, []uint16{k2.keyid}) {
+		t.Errorf("the parent trusts %v, want %d alone", got, k2.keyid)
+	}
+	retryDue()
+	r.conf.rollsDue(r.ctx)
+	r.conf.InternalMp.sig0Rolls.wait()
+	if n := len(r.parent.updates()); n != 2 {
+		t.Errorf("the tick after the delete sent %d updates more", n-2)
+	}
+}
+
+// formerLeaderRig: this agent led the zone and sent its KEY straight to its
+// combiner (sendZoneKEY), so its data holds no KEY of its own. The other
+// provider leads now. The drops asked of the combiner are noted by origin.
+type formerLeaderRig struct {
+	*rollRig
+	zdr   *ZoneDataRepo
+	ar    *AgentRepo
+	sends []AgentId
+	dists []string
+}
+
+func newFormerLeaderRig(t *testing.T, zone string) *formerLeaderRig {
+	t.Helper()
+	r := &formerLeaderRig{rollRig: newRollRig(t, zone)}
+	r.leader(r.them)
+	r.zdr, _ = NewZoneDataRepo()
+	r.ar, _ = NewAgentRepo()
+	r.zdr.Repo.Set(r.zone, r.ar)
+	saved := sendKEYPurge
+	sendKEYPurge = func(_ *MPTransportBridge, _ ZoneName, origin AgentId, distID string) error {
+		r.sends = append(r.sends, origin)
+		r.dists = append(r.dists, distID)
+		return nil
+	}
+	t.Cleanup(func() { sendKEYPurge = saved })
+	t.Cleanup(r.conf.InternalMp.keyTrust.asks.Wait)
+	return r
+}
+
+// holdsKEY puts key in this agent's data under origin's name.
+func (r *formerLeaderRig) holdsKEY(origin AgentId, key *dns.KEY) {
+	od := tdns.NewOwnerData(string(r.zone))
+	od.RRtypes.Set(dns.TypeKEY, core.RRset{RRs: []dns.RR{key}})
+	r.ar.Set(origin, od)
+}
+
+// tick is the engine's tick once the parent has answered what the one before
+// asked: the first pass asks, and the second reads the word.
+func (r *formerLeaderRig) tick() {
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	r.conf.InternalMp.keyTrust.asks.Wait()
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+}
+
+// trustAskDue makes the parent's word on the zone old, as time passing would.
+func (r *formerLeaderRig) trustAskDue() {
+	b := &r.conf.InternalMp.keyTrust
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if w := b.words[r.zone]; w != nil {
+		w.at = w.at.Add(-keyTrustAskEvery)
+	}
+}
+
+func (r *rollRig) parentTrusts(keyid uint16) {
+	r.parent.mu.Lock()
+	defer r.parent.mu.Unlock()
+	r.parent.trusted[keyid] = true
+}
+
+// The lead moves to a provider and the former leader stays. The new leader's
+// roll replaces its own KEY only, so the zone publishes the former's beside
+// the new one (the rig's x2l-update, where that held every sync of the
+// leader). The former leader's combiner is asked to drop the KEY in its own
+// name once the zone publishes the two, and not before: the new KEY might
+// not be there yet, and the zone would have none. It is asked again if the
+// KEY comes back (the combiner's own read). The parent trusts the new key
+// here: the roll's add is done.
+func TestAFormerLeaderThatStaysDropsItsOwnKEYAfterTheNewLeadersRoll(t *testing.T) {
+	r := newFormerLeaderRig(t, "roll.formerstays.example.")
+	self := r.conf.localAgentID()
+	if self == "" || sameName(string(self), string(r.them)) {
+		t.Fatalf("the rig's identities: %q, %q", self, r.them)
+	}
+	book := &r.conf.InternalMp.MPTransport.keyPurges
+	rolled := testSig0Key(t, newMPTestKeyDB(t), string(r.zone))
+	r.holdsKEY(r.them, rolled.key)
+	r.parentTrusts(rolled.keyid)
+
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if len(r.sends) != 0 {
+		t.Fatalf("with the new KEY not published yet the combiner was asked for %v", r.sends)
+	}
+
+	r.publish(t, r.old, rolled)
+	r.tick()
+	if len(r.sends) != 1 || r.sends[0] != self {
+		t.Fatalf("with the zone publishing both KEYs the combiner was asked for %v, want %s's", r.sends, self)
+	}
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if len(r.sends) != 1 {
+		t.Errorf("the tick asked again within roll-retry: %v", r.sends)
+	}
+	book.heard(r.dists[0], "SUCCESS", "", false)
+	r.conf.dropOtherKEYs(r.ctx, r.zdr, r.zone, r.them)
+	if len(r.sends) != 1 {
+		t.Errorf("asked again after the combiner's word, with the zone not refreshed yet: %v", r.sends)
+	}
+
+	r.publish(t, rolled)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if len(r.sends) != 1 {
+		t.Errorf("asked again with the zone publishing the leader's KEY alone: %v", r.sends)
+	}
+	r.publish(t, r.old, rolled)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if len(r.sends) != 2 || r.sends[1] != self {
+		t.Errorf("the KEY came back, and the combiner was asked for %v", r.sends)
+	}
+}
+
+// A drop of this agent's own KEY that the combiner made belongs to the lead
+// it lost. Once this agent leads again it holds the zone's KEY under its own
+// name again, and at its next step-down that KEY is asked to be dropped
+// anew, not taken as dropped by the old word (CodeRabbit at 604aecc0,
+// hsync_transport.go:55, not verified there).
+func TestALeadRegainedEndsTheDropOfItsOwnKEY(t *testing.T) {
+	for _, via := range []string{"tick", "send"} {
+		t.Run(via, func(t *testing.T) {
+			r := newFormerLeaderRig(t, "roll.regained."+via+".example.")
+			self := r.conf.localAgentID()
+			book := &r.conf.InternalMp.MPTransport.keyPurges
+			rolled := testSig0Key(t, newMPTestKeyDB(t), string(r.zone))
+			r.holdsKEY(r.them, rolled.key)
+			r.parentTrusts(rolled.keyid)
+			r.publish(t, r.old, rolled)
+			r.tick()
+			if len(r.sends) != 1 || r.sends[0] != self {
+				t.Fatalf("the first step-down asked for %v, want %s's drop", r.sends, self)
+			}
+			book.heard(r.dists[0], "SUCCESS", "", false)
+			if !purgeDropped(book, r.zone, self) {
+				t.Fatal("the combiner's word on the drop is not booked")
+			}
+
+			// this agent leads again, and holds its KEY under its own name
+			r.leader(self)
+			switch via {
+			case "tick":
+				r.tick()
+			case "send":
+				r.conf.noteKeySent(r.zone, r.old.keyid, r.lem.LeadStart(r.zone), []string{"at-apex"})
+			}
+			if purgeDropped(book, r.zone, self) {
+				t.Error("the drop of the lead it lost still stands in its lead")
+			}
+
+			// and steps down, with the new leader's KEY beside its own
+			newer := testSig0Key(t, newMPTestKeyDB(t), string(r.zone))
+			r.leader(r.them)
+			r.holdsKEY(r.them, newer.key)
+			r.parentTrusts(newer.keyid)
+			r.publish(t, r.old, newer)
+			r.tick()
+			var own []AgentId
+			for _, o := range r.sends {
+				if o == self {
+					own = append(own, o)
+				}
+			}
+			if len(own) != 2 {
+				t.Errorf("the second step-down asked for %v, want %s's drop again", r.sends, self)
+			}
+		})
+	}
+}
+
+// purgeDropped: the book has the combiner's word that it made the drop of
+// origin's KEY, whatever KEY it was.
+func purgeDropped(b *keyPurgeBook, zone ZoneName, origin AgentId) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s := b.sent[purgeKey(zone, origin)]
+	return s != nil && s.dropped
+}
+
+// After a restart the combiner's own read can put the former leader's KEY in
+// its data. It goes by the same rule, and leaves the data once dropped.
+func TestAFormerLeadersOwnKEYInItsDataGoesOnceTheCombinerHasDroppedIt(t *testing.T) {
+	r := newFormerLeaderRig(t, "roll.formerdata.example.")
+	self := r.conf.localAgentID()
+	rolled := testSig0Key(t, newMPTestKeyDB(t), string(r.zone))
+	r.holdsKEY(r.them, rolled.key)
+	r.holdsKEY(self, r.old.key)
+	r.parentTrusts(rolled.keyid)
+	r.publish(t, r.old, rolled)
+	r.tick()
+	if len(r.sends) != 1 || r.sends[0] != self {
+		t.Fatalf("the combiner was asked for %v", r.sends)
+	}
+	held := func() int {
+		od, ok := r.ar.Get(self)
+		if !ok || od == nil {
+			return 0
+		}
+		return len(od.RRtypes.GetOnlyRRSet(dns.TypeKEY).RRs)
+	}
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if held() != 1 {
+		t.Error("the KEY left the data before the combiner's word")
+	}
+	r.conf.InternalMp.MPTransport.keyPurges.heard(r.dists[0], "SUCCESS", "", false)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if held() != 0 {
+		t.Error("the KEY stayed in the data after the combiner dropped it")
+	}
+	if len(r.sends) != 1 {
+		t.Errorf("the combiner was asked for %v", r.sends)
+	}
+}
+
+// A leader has no earlier KEY of its own to drop, whatever the zone publishes:
+// another KEY beside its own is not one its own name holds.
+func TestALeaderDropsNoKEYOfItsOwnName(t *testing.T) {
+	r := newFormerLeaderRig(t, "roll.leaderkeeps.example.")
+	self := r.conf.localAgentID()
+	r.leader(self)
+	other := testSig0Key(t, newMPTestKeyDB(t), string(r.zone))
+	r.holdsKEY(self, r.old.key)
+	r.publish(t, r.old, other)
+	r.conf.dropOtherKEYs(r.ctx, r.zdr, r.zone, self)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if len(r.sends) != 0 {
+		t.Errorf("the leader asked for the drop of %v", r.sends)
+	}
+}
+
+// The rig's LM1S (the project owner, 2026-11-06): a take-up at the new leader
+// publishes its new KEY beside the former leader's, which the parent trusts,
+// before the parent trusts the new one. The former leader keeps its own KEY
+// until the parent trusts the leader's: until then it is the key the parent
+// trusts, and the one this agent holds if the lead comes back.
+func TestAFormerLeaderKeepsItsKEYUntilTheParentTrustsTheLeaders(t *testing.T) {
+	r := newFormerLeaderRig(t, "roll.takeup.example.")
+	self := r.conf.localAgentID()
+	takeUp := testSig0Key(t, newMPTestKeyDB(t), string(r.zone))
+	r.holdsKEY(r.them, takeUp.key)
+	r.publish(t, r.old, takeUp)
+
+	r.tick()
+	if len(r.sends) != 0 {
+		t.Fatalf("with the parent not trusting the leader's KEY the combiner was asked for %v", r.sends)
+	}
+	r.trustAskDue()
+	r.tick()
+	if len(r.sends) != 0 {
+		t.Fatalf("asked again, with the parent still not trusting the leader's KEY, the combiner was asked for %v", r.sends)
+	}
+
+	r.parentTrusts(takeUp.keyid)
+	r.tick()
+	if len(r.sends) != 0 {
+		t.Fatalf("before the parent's word was asked again the combiner was asked for %v", r.sends)
+	}
+	r.trustAskDue()
+	r.tick()
+	if len(r.sends) != 1 || r.sends[0] != self {
+		t.Errorf("with the parent trusting the leader's KEY the combiner was asked for %v, want %s's", r.sends, self)
+	}
+}
+
+// A leader whose copy of the zone shows a former leader's KEY beside its own,
+// after a roll or a lead move (the project owner, 2026-11-06): that KEY, under
+// another agent's name and no key the leader holds, is dropped at its combiner
+// once the parent trusts the leader's own key. A KEY it holds stays, under
+// whatever name. Once its copy shows its own key alone, the leader hands that
+// key over (readZoneKey, the answer to a request for the zone's key).
+func TestALeaderDropsAFormerLeadersKEYOnceTheParentTrustsItsOwn(t *testing.T) {
+	r := newFormerLeaderRig(t, "roll.leftover.example.")
+	self := r.conf.localAgentID()
+	r.leader(self)
+	former := testSig0Key(t, newMPTestKeyDB(t), string(r.zone))
+	r.holdsKEY(r.them, former.key)
+	r.holdsKEY(earlierLeader, r.old.key)
+	r.publish(t, r.old, former)
+	r.parentForgets(r.old.keyid)
+
+	r.tick()
+	if len(r.sends) != 0 {
+		t.Fatalf("with the parent not trusting the leader's key the combiner was asked for %v", r.sends)
+	}
+	if zk, err := readZoneKey(r.mpzd.KeyDB, r.zone); err != nil || zk.held != nil {
+		t.Fatalf("with two KEYs at the apex the leader holds the zone's key: %v, %v", zk, err)
+	}
+
+	r.parentTrusts(r.old.keyid)
+	r.trustAskDue()
+	r.tick()
+	if len(r.sends) != 1 || r.sends[0] != r.them {
+		t.Fatalf("with the parent trusting the leader's key the combiner was asked for %v, want %s's", r.sends, r.them)
+	}
+	r.conf.InternalMp.MPTransport.keyPurges.heard(r.dists[0], "SUCCESS", "", false)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if od, ok := r.ar.Get(r.them); ok && od != nil && len(od.RRtypes.GetOnlyRRSet(dns.TypeKEY).RRs) > 0 {
+		t.Error("the leftover KEY stayed in the data after the combiner dropped it")
+	}
+	if od, ok := r.ar.Get(earlierLeader); !ok || od == nil || len(od.RRtypes.GetOnlyRRSet(dns.TypeKEY).RRs) != 1 {
+		t.Error("a KEY the leader holds, under another name, is gone")
+	}
+	if len(r.sends) != 1 {
+		t.Errorf("the combiner was asked for %v", r.sends)
+	}
+
+	r.publish(t, r.old)
+	zk, err := readZoneKey(r.mpzd.KeyDB, r.zone)
+	if err != nil || zk.held == nil || zk.held.keyid != r.old.keyid {
+		t.Errorf("with its own key alone at the apex the leader holds %v (%v), want key %d", zk, err, r.old.keyid)
+	}
+}
+
+// Several KEYs that do not include the leader's are the operator's to sort
+// out (decision 98): this agent's own name is not asked to drop anything.
+func TestSeveralKEYsWithoutTheLeadersDropNothingOfThisAgents(t *testing.T) {
+	r := newFormerLeaderRig(t, "roll.notleaders.example.")
+	other := testSig0Key(t, newMPTestKeyDB(t), string(r.zone))
+	third := testSig0Key(t, newMPTestKeyDB(t), string(r.zone))
+	r.holdsKEY(r.them, third.key)
+	r.publish(t, r.old, other)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if len(r.sends) != 0 {
+		t.Errorf("the combiner was asked for %v", r.sends)
+	}
+}
+
+// A lead move with no roll: the new leader publishes the key the former one
+// did, and the zone publishes that one KEY. Nothing is owed, and a leader's
+// KEY that reached the combiner without its instruction is there under the
+// former's name alone (see the next test), so dropping that name could leave
+// the zone with none. It stays, also when the combiner's own read has put it
+// in this agent's data after a restart.
+func TestALeadMoveWithNoRollKeepsTheOnlyKEYItHas(t *testing.T) {
+	r := newFormerLeaderRig(t, "roll.moveonly.example.")
+	self := r.conf.localAgentID()
+	r.holdsKEY(r.them, r.old.key)
+	r.conf.dropOtherKEYs(r.ctx, r.zdr, r.zone, r.them)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if len(r.sends) != 0 {
+		t.Errorf("with its own KEY not in its data the combiner was asked for %v", r.sends)
+	}
+	r.holdsKEY(self, r.old.key)
+	r.conf.dropOtherKEYs(r.ctx, r.zdr, r.zone, r.them)
+	r.conf.retryKEYPurges(r.ctx, r.zdr)
+	if len(r.sends) != 0 {
+		t.Errorf("with its own KEY in its data the combiner was asked for %v", r.sends)
+	}
+	if od, ok := r.ar.Get(self); !ok || od == nil || len(od.RRtypes.GetOnlyRRSet(dns.TypeKEY).RRs) != 1 {
+		t.Error("this agent's data lost the KEY")
+	}
+}
+
+// The same, at a real combiner. A leader's KEY that the combiner's own agent
+// has published too stays under the local name alone, until the instruction
+// that comes with it files it under the leader's as well. The next leader's
+// roll replaces the leader's name only, so the two stand side by side, which
+// is what the agent then sees at the apex. The drop the former leader's agent
+// asks for takes its KEY and its instruction, and leaves the leader's.
+func TestTheCombinerHoldsAFormerLeadersKEYBesideTheRolledOneUntilItIsDropped(t *testing.T) {
+	mpzd, hdb := csyncCombinerZone(t, "roll.formerkey.combiner.example.", true, true)
+	zone := mpzd.ZoneName
+	local := map[string]bool{csyncOurAgent: true}
+	update := func(sender string, key *dns.KEY, instr *core.PublishInstruction) {
+		t.Helper()
+		resp := CombinerProcessUpdate(&CombinerSyncRequest{SenderID: sender, DeliveredBy: csyncOurAgent, Zone: zone,
+			Operations:     []core.RROperation{{Operation: "replace", RRtype: "KEY", Records: []string{key.String()}}},
+			Publish:        instr,
+			DistributionID: nextDistributionID(), Timestamp: time.Now()}, nil, local, hdb, nil)
+		if resp.Status != "ok" {
+			t.Fatalf("%s's KEY: %s: %s (%v)", sender, resp.Status, resp.Message, resp.RejectedItems)
+		}
+	}
+	instruction := func(key *dns.KEY) *core.PublishInstruction {
+		return &core.PublishInstruction{KEYRRs: []string{key.String()}, Locations: []string{"at-apex"}}
+	}
+	holds := func(sender string) []dns.RR {
+		return mpzd.MP.AgentContributions[sender][zone][dns.TypeKEY].RRs
+	}
+	first := testSig0Key(t, newMPTestKeyDB(t), zone)
+	rolled := testSig0Key(t, newMPTestKeyDB(t), zone)
+
+	update(csyncOurAgent, first.key, instruction(first.key))
+	update(csyncLeaderA, first.key, nil)
+	if len(holds(csyncOurAgent)) != 1 || len(holds(csyncLeaderA)) != 0 {
+		t.Fatalf("the same key with no instruction: %v under the local name, %v under the leader's", holds(csyncOurAgent), holds(csyncLeaderA))
+	}
+	update(csyncLeaderA, first.key, instruction(first.key))
+	if len(holds(csyncOurAgent)) != 1 || len(holds(csyncLeaderA)) != 1 {
+		t.Fatalf("the same key with its instruction: %v under the local name, %v under the leader's", holds(csyncOurAgent), holds(csyncLeaderA))
+	}
+
+	update(csyncLeaderA, rolled.key, instruction(rolled.key))
+	if got := holds(csyncOurAgent); len(got) != 1 || !sameKey(asKEY(got[0]), first.key) {
+		t.Fatalf("the local name after the roll: %v", got)
+	}
+	if got := holds(csyncLeaderA); len(got) != 1 || !sameKey(asKEY(got[0]), rolled.key) {
+		t.Fatalf("the leader's name after the roll: %v", got)
+	}
+
+	zu := keyPurge(ZoneName(zone), csyncOurAgent)
+	resp := CombinerProcessUpdate(&CombinerSyncRequest{SenderID: string(zu.AgentId), DeliveredBy: csyncOurAgent, Zone: zone,
+		Operations: zu.Operations, Publish: zu.Publish, Removal: zu.Withdraw != nil,
+		DistributionID: nextDistributionID(), Timestamp: time.Now()}, nil, local, hdb, nil)
+	if resp.Status != "ok" {
+		t.Fatalf("the drop: %s: %s", resp.Status, resp.Message)
+	}
+	if got := holds(csyncOurAgent); len(got) != 0 {
+		t.Errorf("the former leader's KEY after the drop: %v", got)
+	}
+	if got := holds(csyncLeaderA); len(got) != 1 || !sameKey(asKEY(got[0]), rolled.key) {
+		t.Errorf("the leader's KEY after the drop: %v", got)
+	}
+	if stored, err := GetPublishInstruction(hdb, zone, csyncOurAgent); err != nil || stored != nil {
+		t.Errorf("the former leader's instruction after the drop: %+v, %v", stored, err)
+	}
+	if stored, err := GetPublishInstruction(hdb, zone, csyncLeaderA); err != nil || stored == nil {
+		t.Errorf("the leader's instruction after the drop: %+v, %v", stored, err)
+	}
+}
+
+func asKEY(rr dns.RR) *dns.KEY {
+	k, _ := rr.(*dns.KEY)
+	return k
+}
+
+// A purge older than the origin's last KEY REPLACE takes nothing back: the
+// queue can deliver it after that REPLACE, and its empty replace is refused
+// as stale, so its retraction must not take the newer KEY and its instruction
+// (an agent that lost the lead and quickly had it back). One newer than the
+// REPLACE drops both.
+func TestAPurgeOlderThanTheLastKEYTakesNothingBack(t *testing.T) {
+	mpzd, hdb := csyncCombinerZone(t, "roll.stalepurge.combiner.example.", true, true)
+	zone := mpzd.ZoneName
+	local := map[string]bool{csyncOurAgent: true}
+	key := testSig0Key(t, newMPTestKeyDB(t), zone).key
+	at := time.Now()
+	resp := CombinerProcessUpdate(&CombinerSyncRequest{SenderID: csyncLeaderA, DeliveredBy: csyncOurAgent, Zone: zone,
+		Operations:     []core.RROperation{{Operation: "replace", RRtype: "KEY", Records: []string{key.String()}}},
+		Publish:        &core.PublishInstruction{KEYRRs: []string{key.String()}, Locations: []string{"at-apex"}},
+		DistributionID: nextDistributionID(), Timestamp: at}, nil, local, hdb, nil)
+	if resp.Status != "ok" {
+		t.Fatalf("the KEY: %s: %s (%v)", resp.Status, resp.Message, resp.RejectedItems)
+	}
+	purge := func(when time.Time) *CombinerSyncResponse {
+		t.Helper()
+		zu := keyPurge(ZoneName(zone), csyncLeaderA)
+		return CombinerProcessUpdate(&CombinerSyncRequest{SenderID: string(zu.AgentId), DeliveredBy: csyncOurAgent, Zone: zone,
+			Operations: zu.Operations, Publish: zu.Publish, Removal: zu.Withdraw != nil,
+			DistributionID: nextDistributionID(), Timestamp: when}, nil, local, hdb, nil)
+	}
+	holds := func() int { return len(mpzd.MP.AgentContributions[csyncLeaderA][zone][dns.TypeKEY].RRs) }
+	stored := func() *StoredPublishInstruction {
+		t.Helper()
+		s, err := GetPublishInstruction(hdb, zone, csyncLeaderA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	// the older drop is refused, not told as made: its agent asks again
+	// (CodeRabbit at 290cd90)
+	if resp := purge(at.Add(-time.Minute)); resp.Status == "ok" || len(resp.RejectedItems) != 1 {
+		t.Errorf("the older purge: %s: %s (%v)", resp.Status, resp.Message, resp.RejectedItems)
+	}
+	if holds() != 1 || stored() == nil {
+		t.Errorf("after an older purge: %d KEYs held, instruction %+v", holds(), stored())
+	}
+	if resp := purge(at.Add(time.Minute)); resp.Status != "ok" {
+		t.Fatalf("the newer purge: %s: %s", resp.Status, resp.Message)
+	}
+	if holds() != 0 || stored() != nil {
+		t.Errorf("after a newer purge: %d KEYs held, instruction %+v", holds(), stored())
+	}
+}
+
+// purgeRig: a real combiner that holds the leader's KEY and its instruction,
+// with the order guard kept on disk, and the leader's purges sent to it.
+type purgeRig struct {
+	mpzd  *MPZoneData
+	hdb   *HsyncDB
+	zone  string
+	local map[string]bool
+	at    time.Time
+}
+
+func newPurgeRig(t *testing.T, zone string) *purgeRig {
+	t.Helper()
+	mpzd, hdb := csyncCombinerZone(t, zone, true, true)
+	r := &purgeRig{mpzd: mpzd, hdb: hdb, zone: mpzd.ZoneName, local: map[string]bool{csyncOurAgent: true}, at: time.Now()}
+	loadCombinerReplaceOrigins(hdb)
+	t.Cleanup(func() { forgetCombinerOrigins(r.zone) })
+	r.sendKEY(t, 0)
+	return r
+}
+
+// sendKEY is the leader's KEY with its instruction, sent after the first by
+// after.
+func (r *purgeRig) sendKEY(t *testing.T, after time.Duration) {
+	t.Helper()
+	key := testSig0Key(t, newMPTestKeyDB(t), r.zone).key
+	resp := CombinerProcessUpdate(&CombinerSyncRequest{SenderID: csyncLeaderA, DeliveredBy: csyncOurAgent, Zone: r.zone,
+		Operations:     []core.RROperation{{Operation: "replace", RRtype: "KEY", Records: []string{key.String()}}},
+		Publish:        &core.PublishInstruction{KEYRRs: []string{key.String()}, Locations: []string{"at-apex"}},
+		DistributionID: nextDistributionID(), Timestamp: r.at.Add(after)}, nil, r.local, r.hdb, nil)
+	if resp.Status != "ok" {
+		t.Fatalf("the KEY: %s: %s (%v)", resp.Status, resp.Message, resp.RejectedItems)
+	}
+}
+
+// purge is the leader's purge, sent after the KEY by after.
+func (r *purgeRig) purge(after time.Duration) *CombinerSyncResponse {
+	zu := keyPurge(ZoneName(r.zone), csyncLeaderA)
+	return CombinerProcessUpdate(&CombinerSyncRequest{SenderID: string(zu.AgentId), DeliveredBy: csyncOurAgent, Zone: r.zone,
+		Operations: zu.Operations, Publish: zu.Publish, Removal: zu.Withdraw != nil,
+		DistributionID: nextDistributionID(), Timestamp: r.at.Add(after)}, nil, r.local, r.hdb, nil)
+}
+
+func (r *purgeRig) holds() int {
+	return len(r.mpzd.MP.AgentContributions[csyncLeaderA][r.zone][dns.TypeKEY].RRs)
+}
+
+func (r *purgeRig) stored(t *testing.T) *StoredPublishInstruction {
+	t.Helper()
+	s, err := GetPublishInstruction(r.hdb, r.zone, csyncLeaderA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func (r *purgeRig) exec(t *testing.T, stmts ...string) {
+	t.Helper()
+	for _, s := range stmts {
+		if _, err := r.hdb.DB.Exec(s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+}
+
+// A purge whose instruction cannot be deleted is not told as done: kept, the
+// instruction would put the KEY back at a reapply. The agent asks again, and
+// the retry, newer than the first, takes the instruction (CodeRabbit at
+// 604aecc0, outside the diff).
+func TestAPurgeWhoseInstructionStaysIsNotTakenAsDone(t *testing.T) {
+	r := newPurgeRig(t, "roll.purgekeeps.combiner.example.")
+	r.exec(t, `CREATE TRIGGER keep_instruction BEFORE DELETE ON CombinerPublishInstructions BEGIN SELECT RAISE(ABORT, 'held'); END`)
+	if resp := r.purge(time.Minute); resp.Status != "error" {
+		t.Errorf("a purge whose instruction stays: %s: %s", resp.Status, resp.Message)
+	}
+	if r.stored(t) == nil {
+		t.Fatal("the instruction went though its delete failed")
+	}
+	r.exec(t, `DROP TRIGGER keep_instruction`)
+	if resp := r.purge(2 * time.Minute); resp.Status != "ok" {
+		t.Fatalf("the purge asked again: %s: %s", resp.Status, resp.Message)
+	}
+	if r.holds() != 0 || r.stored(t) != nil {
+		t.Errorf("after the purge asked again: %d KEYs held, instruction %+v", r.holds(), r.stored(t))
+	}
+}
+
+// A purge is one order decision, the KEY's drop and the instruction's: the
+// guard is written once for the two. A guard that is not written refuses
+// both, and a confirmation covers both (CodeRabbit at 604aecc0). Judged
+// twice, a second write that failed left the instruction stored, and the
+// purge was told as done.
+func TestAPurgeIsOneOrderDecision(t *testing.T) {
+	r := newPurgeRig(t, "roll.purgeonce.combiner.example.")
+	r.exec(t, `CREATE TABLE guard_writes (n INTEGER)`,
+		`CREATE TRIGGER guard_inserted AFTER INSERT ON CombinerReplaceOrigin BEGIN INSERT INTO guard_writes VALUES (1); END`,
+		`CREATE TRIGGER guard_updated AFTER UPDATE ON CombinerReplaceOrigin BEGIN INSERT INTO guard_writes VALUES (1); END`)
+	writes := func() int {
+		t.Helper()
+		var n int
+		if err := r.hdb.DB.QueryRow(`SELECT count(*) FROM guard_writes`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// a guard that cannot be written: nothing is taken, and the purge fails
+	r.exec(t, `CREATE TRIGGER guard_full BEFORE UPDATE ON CombinerReplaceOrigin BEGIN SELECT RAISE(ABORT, 'full'); END`)
+	if resp := r.purge(time.Minute); resp.Status != "error" {
+		t.Errorf("a purge whose guard cannot be written: %s: %s", resp.Status, resp.Message)
+	}
+	if r.holds() != 1 || r.stored(t) == nil {
+		t.Errorf("after a purge whose guard cannot be written: %d KEYs held, instruction %+v", r.holds(), r.stored(t))
+	}
+
+	// a guard that takes one write: the purge's, which drops both
+	r.exec(t, `DROP TRIGGER guard_full`, `DELETE FROM guard_writes`,
+		`CREATE TRIGGER guard_once BEFORE UPDATE ON CombinerReplaceOrigin WHEN (SELECT count(*) FROM guard_writes) > 0 BEGIN SELECT RAISE(ABORT, 'full'); END`)
+	resp := r.purge(2 * time.Minute)
+	if resp.Status != "ok" {
+		t.Errorf("the purge: %s: %s", resp.Status, resp.Message)
+	}
+	if resp.Status == "ok" && (r.holds() != 0 || r.stored(t) != nil) {
+		t.Errorf("a purge told as done: %d KEYs held, instruction %+v", r.holds(), r.stored(t))
+	}
+
+	// a KEY with its instruction is one decision too
+	r.exec(t, `DROP TRIGGER guard_once`, `DELETE FROM guard_writes`)
+	r.sendKEY(t, 3*time.Minute)
+	if n := writes(); n != 1 {
+		t.Errorf("a KEY with its instruction wrote the guard %d times, want once", n)
+	}
+	if r.holds() != 1 || r.stored(t) == nil {
+		t.Errorf("after a KEY with its instruction: %d KEYs held, instruction %+v", r.holds(), r.stored(t))
+	}
+}
+
+// An older KEY that comes with its instruction after a newer one, as the
+// queue can deliver it, does not put the older KEY back: its replace is
+// refused as stale, and so is its instruction, which would otherwise apply
+// the older KEY and be kept in the newer one's place.
+func TestAnOlderKEYWithItsInstructionDoesNotComeBack(t *testing.T) {
+	mpzd, hdb := csyncCombinerZone(t, "roll.stalekey.combiner.example.", true, true)
+	zone := mpzd.ZoneName
+	local := map[string]bool{csyncOurAgent: true}
+	newer := testSig0Key(t, newMPTestKeyDB(t), zone).key
+	older := testSig0Key(t, newMPTestKeyDB(t), zone).key
+	at := time.Now()
+	send := func(key *dns.KEY, when time.Time) {
+		t.Helper()
+		resp := CombinerProcessUpdate(&CombinerSyncRequest{SenderID: csyncLeaderA, DeliveredBy: csyncOurAgent, Zone: zone,
+			Operations:     []core.RROperation{{Operation: "replace", RRtype: "KEY", Records: []string{key.String()}}},
+			Publish:        &core.PublishInstruction{KEYRRs: []string{key.String()}, Locations: []string{"at-apex"}},
+			DistributionID: nextDistributionID(), Timestamp: when}, nil, local, hdb, nil)
+		if resp.Status != "ok" {
+			t.Fatalf("the KEY: %s: %s (%v)", resp.Status, resp.Message, resp.RejectedItems)
+		}
+	}
+	send(newer, at)
+	send(older, at.Add(-time.Minute))
+	if got := mpzd.MP.AgentContributions[csyncLeaderA][zone][dns.TypeKEY].RRs; len(got) != 1 || !sameKey(asKEY(got[0]), newer) {
+		t.Errorf("the KEY held after an older one came: %v", got)
+	}
+	stored, err := GetPublishInstruction(hdb, zone, csyncLeaderA)
+	if err != nil || stored == nil || len(stored.KEYRRs) != 1 || stored.KEYRRs[0] != newer.String() {
+		t.Errorf("the instruction kept after an older one came: %+v, %v", stored, err)
+	}
+}
+
+// severalRig: this agent leads, holds the zone's key, which the stand-in
+// parent trusts, and the apex carries it beside a KEY no agent holds.
+func newSeveralRig(t *testing.T, zone string) *rollRig {
+	t.Helper()
+	r := newRollRig(t, zone)
+	other := testSig0Key(t, newMPTestKeyDB(t), string(r.zone))
+	r.publish(t, r.old, other)
+	return r
+}
+
+// explicitSync is the answer to an explicit sync, and whether an UPDATE went
+// out for it.
+func (r *rollRig) explicitSync(t *testing.T) (string, bool) {
+	t.Helper()
+	before := r.keyRoundRig.parent.updatesSeen()
+	resp := make(chan tdns.DelegationSyncStatus, 1)
+	r.q <- tdns.DelegationSyncRequest{Command: "EXPLICIT-SYNC-DELEGATION", ZoneName: string(r.zone), ZoneData: r.mpzd.ZoneData, Response: resp}
+	got, ok := recvWithin(resp, 5*time.Second)
+	if !ok {
+		t.Fatal("no answer to the sync")
+	}
+	return got.Msg + got.ErrorMsg, r.keyRoundRig.parent.updatesSeen() > before
+}
+
+func (r *rollRig) parentForgets(keyid uint16) {
+	r.parent.mu.Lock()
+	defer r.parent.mu.Unlock()
+	delete(r.parent.trusted, keyid)
+}
+
+// The project owner's rule (2026-11-05): several KEYs at the apex do not hold
+// a sync signed with this agent's one active key, which the parent trusts: the
+// parent is asked in this lead, and several KEYs are a warning.
+func TestSeveralKEYsDoNotHoldASyncSignedWithAKeyTheParentTrusts(t *testing.T) {
+	r := newSeveralRig(t, "several.signs.example.")
+	got, sent := r.explicitSync(t)
+	if !sent {
+		t.Fatalf("no UPDATE went out: %q", got)
+	}
+	if !strings.Contains(r.alog.String(), "the sync signs with this agent's key, which the parent trusts") {
+		t.Errorf("no warning of several KEYs:\n%s", r.alog)
+	}
+}
+
+// Without the parent's word in this lead, a recorded parent_state does not
+// let the sync sign: the parent is asked, and one that does not trust the key
+// holds the sync, and has its word kept.
+func TestSeveralKEYsHoldASyncTheParentDoesNotTrustTheKeyFor(t *testing.T) {
+	r := newSeveralRig(t, "several.untrusted.example.")
+	r.parentForgets(r.old.keyid)
+	got, sent := r.explicitSync(t)
+	if sent || !strings.Contains(got, "is not heard in this lead") {
+		t.Errorf("the sync went out or was held for another reason: sent %v, %q", sent, got)
+	}
+	if zk, err := readZoneKey(r.mpzd.KeyDB, r.zone); err != nil || len(zk.active) != 1 || zk.active[0].parentState == edns0.KeyStateTrusted {
+		t.Error("the parent's word that it does not trust the key is not kept")
+	}
+}
+
+// The parent's word counts in the lead that heard it only: after the lead has
+// moved and come back, an earlier word does not let the sync sign.
+func TestAWordFromAnEarlierLeadDoesNotLetSeveralKEYsSign(t *testing.T) {
+	r := newSeveralRig(t, "several.earlierlead.example.")
+	if _, sent := r.explicitSync(t); !sent {
+		t.Fatal("no UPDATE went out in the first lead")
+	}
+	self := r.conf.localAgentID()
+	r.leader(r.them)
+	r.leader(self)
+	r.parentForgets(r.old.keyid)
+	if got, sent := r.explicitSync(t); sent || !strings.Contains(got, "is not heard in this lead") {
+		t.Errorf("a word from the earlier lead let the sync sign: sent %v, %q", sent, got)
+	}
+}
+
+// Right before the send the parent is asked again: a key it no longer trusts
+// does not sign, so no BADKEY and no bootstrap of it, whatever this lead heard.
+func TestSeveralKEYsSendNothingWithAKeyTheParentNoLongerTrusts(t *testing.T) {
+	r := newSeveralRig(t, "several.nolonger.example.")
+	if _, sent := r.explicitSync(t); !sent {
+		t.Fatal("no UPDATE went out while the parent trusted the key")
+	}
+	r.parentForgets(r.old.keyid)
+	if got, sent := r.explicitSync(t); sent || !strings.Contains(got, "does not trust key") {
+		t.Errorf("a key the parent no longer trusts signed: sent %v, %q", sent, got)
+	}
+	// and that word ends this lead's: the next sync is held for the key, and
+	// owed, rather than failing at the send again (CodeRabbit at bba7a10)
+	if got, sent := r.explicitSync(t); sent || !strings.Contains(got, "is not heard in this lead") {
+		t.Errorf("the sync after the parent's refusal: sent %v, %q", sent, got)
+	}
+}
+
+// A refusal heard by an inquiry of an earlier lead does not end the word of
+// a later one: the lead moved while the inquiry waited, and the new lead
+// heard the parent trust the key (CodeRabbit at 604aecc0, key_hold.go:460).
+func TestALateRefusalDoesNotEndALaterLeadsWord(t *testing.T) {
+	r := newSeveralRig(t, "several.laterlead.example.")
+	self := r.conf.localAgentID()
+	r.parentForgets(r.old.keyid) // what the earlier lead's inquiry hears
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	r.parent.mu.Lock()
+	r.parent.gate = func(uint16) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	r.parent.mu.Unlock()
+	answer := make(chan bool, 1)
+	go func() {
+		trusted, _ := r.conf.askParentTrust(r.ctx, r.mpzd.KeyDB, r.zone, r.old.keyid)
+		answer <- trusted
+	}()
+	if _, ok := recvWithin(entered, 5*time.Second); !ok {
+		t.Fatal("the inquiry did not reach the parent")
+	}
+	r.leader(r.them)
+	r.leader(self)
+	r.conf.noteTrustHeard(r.zone, r.old.keyid, r.lem.LeadStart(r.zone))
+	close(release)
+	if trusted, ok := recvWithin(answer, 5*time.Second); !ok || trusted {
+		t.Fatalf("the earlier lead's inquiry: trusted %v, answered %v", trusted, ok)
+	}
+	if !r.conf.trustHeardInLead(r.zone, r.old.keyid) {
+		t.Error("an earlier lead's refusal ended the word the present lead heard")
+	}
+	// the refusal of an inquiry in this lead ends it
+	r.parent.mu.Lock()
+	r.parent.gate = nil
+	r.parent.mu.Unlock()
+	if trusted, _ := r.conf.askParentTrust(r.ctx, r.mpzd.KeyDB, r.zone, r.old.keyid); trusted || r.conf.trustHeardInLead(r.zone, r.old.keyid) {
+		t.Error("a refusal heard in this lead did not end its word")
+	}
+}
+
+// The inquiry right before the send that fails holds the sync, owed for the
+// key, as a hold does: it is not a failed sync, whose bounded retries end in
+// giving the zone up with nothing owed. The tick's retest asks for it once
+// the parent answers (CodeRabbit at 604aecc0, delegation_sync.go:445).
+func TestAFailedTrustInquiryKeepsTheSyncOwed(t *testing.T) {
+	r := newSeveralRig(t, "several.inquiryfails.example.")
+	if _, sent := r.explicitSync(t); !sent {
+		t.Fatal("no UPDATE went out while the parent answered")
+	}
+	r.parent.mu.Lock()
+	r.parent.stateErr = errors.New("the parent does not answer")
+	r.parent.mu.Unlock()
+	if got, sent := r.explicitSync(t); sent || !strings.Contains(got, "could not be asked") {
+		t.Errorf("the sync whose inquiry failed: sent %v, %q", sent, got)
+	}
+	if !slices.Contains(r.conf.InternalMp.CatchUp.keyOwedZones(), r.zone) {
+		t.Error("the sync whose inquiry failed is not owed for the key")
+	}
+	c := &r.conf.InternalMp.delegationSyncChains
+	c.mu.Lock()
+	failures := 0
+	if ch := c.zones[string(r.zone)]; ch != nil {
+		failures = ch.failures
+	}
+	c.mu.Unlock()
+	if failures != 0 {
+		t.Errorf("the failed inquiry counts as %d failed syncs", failures)
+	}
+	r.parent.mu.Lock()
+	r.parent.stateErr = nil
+	r.parent.mu.Unlock()
+	before := r.keyRoundRig.parent.updatesSeen()
+	r.conf.retestKeyHolds(r.ctx)
+	waitUntil(t, "no UPDATE went out once the parent answered", func() bool { return r.keyRoundRig.parent.updatesSeen() > before })
 }

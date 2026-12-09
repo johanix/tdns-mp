@@ -254,9 +254,15 @@ func (conf *Config) queueKeyForSignalNames(zone string) error {
 		lgAgent.Info("the zone's KEY is not published yet: it goes to the _signal names when it is", "zone", zone)
 		return nil
 	}
-	_, _, agentsErr, err := sendZoneKEY(conf.InternalMp.MPTransport, z, zk.held.key, "")
+	// the lead and the locations are read before the send (noteKeySent)
+	var lead uint64
+	if lem := conf.InternalMp.LeaderElectionManager; lem != nil {
+		lead = lem.LeadStart(z)
+	}
+	locations := publishLocations(z)
+	_, _, agentsErr, err := sendZoneKEYAt(conf.InternalMp.MPTransport, z, zk.held.key, "", locations)
 	if err == nil {
-		conf.noteKeySent(z, zk.held.keyid)
+		conf.noteKeySent(z, zk.held.keyid, lead, locations)
 	}
 	return errors.Join(err, agentsErr)
 }
@@ -272,7 +278,7 @@ func (conf *Config) sendOwedKey(zone string, now time.Time) {
 
 // keyNotQueued is what the step that gives pubkey waits for at the leader: the
 // send that failed. "" once it has gone, as for a key not published yet.
-func (conf *Config) keyNotQueued(zone string, _ time.Time) string {
+func (conf *Config) keyNotQueued(zone string, _ heldStep) string {
 	if conf.InternalMp.reconciles.keyUnsent(canonicalName(zone)).IsZero() {
 		return ""
 	}

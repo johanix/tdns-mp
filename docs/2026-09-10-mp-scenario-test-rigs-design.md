@@ -371,6 +371,11 @@ is discovery ≈ 10 s, hello ≈ 15 s, first beat ≤ 1 interval.
 `stop`: `tdns-mpcli <role> stop` per daemon, then kill anything left
 that matches the rig path. `clean`: `stop` + `rm -rf $RIG`.
 
+**2026-12-07 note.** tdns-mpcli no longer has a top-level
+`<role> stop`; use `tdns-mpcli <role> daemon stop`, which sends the
+same stop command and is a no-op for a daemon that is not running.
+The rig's `stop` (tests/mp-policy-matrix/run.sh) uses it.
+
 ## 9. Build order
 
 | Phase | Deliverable | Green means |

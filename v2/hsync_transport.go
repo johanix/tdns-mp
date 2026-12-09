@@ -44,8 +44,8 @@ type MPTransportBridge struct {
 	agentRegistry *AgentRegistry
 	msgQs         *MsgQs
 
-	// keyAsks: the zone SIG(0) key requests out, whose answers are let in
-	// (keyHandOverAdmits)
+	// keyAsks: the requests out for a zone's SIG(0) key or a serial of its
+	// instructions, whose answers are let in (keyHandOverAdmits)
 	keyAsks keyAskTable
 	// rollKEYs: the new KEY of each roll of a zone's SIG(0) key this agent
 	// runs, and its recipients' final words (plan S17a)
@@ -471,8 +471,6 @@ func NewMPTransportBridge(cfg *MPTransportBridgeConfig) (*MPTransportBridge, err
 		// yet (rule 6, plan S8); judged before the confirmation is noted
 		notYet := tm.notYetFrom(distributionID, senderID, status, c.Message, instr)
 		tm.noteConfirmation(c, instr)
-		// a recipient's word on a roll's new KEY (plan S17a)
-		tm.rollKEYs.heard(distributionID, senderID, status.String(), c.Message, notYet)
 
 		// the queue's entry is settled whatever the answer: a "not yet" is
 		// sent again when the two are in step, not as the old send
@@ -486,9 +484,6 @@ func NewMPTransportBridge(cfg *MPTransportBridgeConfig) (*MPTransportBridge, err
 		// in "acting" (plan S8). What it removed on a word that was not
 		// final is named in the final word (carried).
 		if tm.combinerID != "" && core.EqualNames(dns.Fqdn(senderID), dns.Fqdn(string(tm.combinerID))) {
-			// its word on the drop of a KEY held under another name (plan
-			// S17a), which no other peer can give
-			tm.keyPurges.heard(distributionID, status.String(), c.Message, notYet)
 			handled, carried := tm.handover.confirmation(distributionID, status, confirmActing(c.App), removed)
 			if handled {
 				return
@@ -498,7 +493,13 @@ func NewMPTransportBridge(cfg *MPTransportBridgeConfig) (*MPTransportBridge, err
 					removed = append(slices.Clip(removed), rr)
 				}
 			}
+			// its word on the drop of a KEY held under another name (plan
+			// S17a), which no other peer can give; only now is it final
+			tm.keyPurges.heard(distributionID, status.String(), c.Message, notYet)
 		}
+		// a recipient's word on a roll's new KEY (plan S17a); a word the
+		// hand-over sends again has gone no further than the above
+		tm.rollKEYs.heard(distributionID, senderID, status.String(), c.Message, notYet)
 		if notYet {
 			tm.noteNotYetAfter(ZoneName(zone), AgentId(senderID), distributionID, instr, notYetWait(c.Message))
 		}
@@ -1351,6 +1352,8 @@ func (tm *MPTransportBridge) routeKeystateMessage(msg *transport.IncomingMessage
 		Rollover:   payload.Rollover,
 		WaitsOn:    payload.WaitsOn,
 		Hold:       payload.Hold,
+		Signs:      payload.Signs,
+		Withheld:   payload.Withheld,
 		seq:        keystateInventorySeq.Add(1),
 	}
 	// a signer that runs the zone's key lifecycle gets what the other
