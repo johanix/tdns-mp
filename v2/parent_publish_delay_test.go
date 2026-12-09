@@ -9,6 +9,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -892,6 +893,97 @@ func TestALookReadsEveryServerThatAnswers(t *testing.T) {
 	}
 	if _, err := parentAtEveryServer(nil, ask); err == nil {
 		t.Error("no server gave a look")
+	}
+}
+
+// truncatingParent serves zone's NS RRset over UDP, and its DS RRset truncated
+// with no DS over UDP. Over TCP the DS reply is ds, a NODATA with the parent's
+// SOA when ds is empty, or truncated again when tcpTruncated.
+func truncatingParent(t *testing.T, zone string, ds []string, tcpTruncated bool) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	pc, err := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", port))
+	if err != nil {
+		ln.Close()
+		t.Fatalf("listen udp on the tcp port: %v", err)
+	}
+	rr := func(s string) dns.RR {
+		got, err := dns.NewRR(s)
+		if err != nil {
+			t.Error(err)
+		}
+		return got
+	}
+	serve := func(overTCP bool) dns.HandlerFunc {
+		return func(w dns.ResponseWriter, q *dns.Msg) {
+			m := new(dns.Msg)
+			m.SetReply(q)
+			switch {
+			case q.Question[0].Qtype == dns.TypeNS:
+				m.Ns = []dns.RR{rr(zone + " 300 IN NS ns1.a.example.")}
+			case !overTCP || tcpTruncated:
+				m.Authoritative, m.Truncated = true, true
+			default:
+				m.Authoritative = true
+				for _, one := range ds {
+					m.Answer = append(m.Answer, rr(zone+" 600 IN DS "+one))
+				}
+				if len(ds) == 0 {
+					m.Ns = []dns.RR{rr("remove.example. 300 IN SOA ns. hostmaster. 1 1 1 1 1")}
+				}
+			}
+			_ = w.WriteMsg(m)
+		}
+	}
+	var started sync.WaitGroup
+	started.Add(2)
+	tcpSrv := &dns.Server{Listener: ln, Handler: serve(true), NotifyStartedFunc: started.Done}
+	udpSrv := &dns.Server{PacketConn: pc, Handler: serve(false), NotifyStartedFunc: started.Done}
+	go func() { _ = tcpSrv.ActivateAndServe() }()
+	go func() { _ = udpSrv.ActivateAndServe() }()
+	started.Wait()
+	t.Cleanup(func() { _ = tcpSrv.Shutdown(); _ = udpSrv.Shutdown() })
+	return ln.Addr().String()
+}
+
+// A DS reply truncated over UDP is asked again over TCP: the truncated reply
+// holds no DS, and read as one it told the leaver's DS was not served. Truncated
+// over TCP as well, the server has not told its DS; a whole reply with none
+// still tells it (CodeRabbit on #373).
+func TestATruncatedDSReplyIsNotReadAsNoDS(t *testing.T) {
+	const zone = "tc.remove.example."
+	const leaver = "2 15 2 " + "bb00000000000000000000000000000000000000000000000000000000000000"
+	ask := func(server string, rrtype uint16) ([]dns.RR, error) { return askParent(zone, server, rrtype) }
+
+	holds := truncatingParent(t, zone, []string{leaver}, false)
+	seen, err := parentAtEveryServer([]string{holds}, ask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(seen.ds, 2) || !seen.dsTold {
+		t.Errorf("the DS over TCP: %v, told %v; want the leaver's DS, told", seen.ds, seen.dsTold)
+	}
+
+	silent := truncatingParent(t, zone, []string{leaver}, true)
+	seen, err = parentAtEveryServer([]string{holds, silent}, ask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seen.dsTold || len(seen.each) != 2 || !seen.each[1].noDS {
+		t.Errorf("truncated over TCP as well: told %v, each %+v; want that server's DS not told", seen.dsTold, seen.each)
+	}
+
+	none := truncatingParent(t, zone, nil, false)
+	seen, err = parentAtEveryServer([]string{none}, ask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seen.ds) != 0 || !seen.dsTold {
+		t.Errorf("a whole reply with no DS: %v, told %v; want none, told", seen.ds, seen.dsTold)
 	}
 }
 

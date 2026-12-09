@@ -446,12 +446,23 @@ var parentLook = func(conf *Config, zone string) (parentSeen, error) {
 		return parentSeen{}, err
 	}
 	seen, err := parentAtEveryServer(zd.ParentServers, func(server string, rrtype uint16) ([]dns.RR, error) {
-		return tdns.AuthQuery(zd.ZoneName, server, rrtype)
+		return askParent(zd.ZoneName, server, rrtype)
 	})
 	if err != nil {
 		return seen, fmt.Errorf("zone %s: %w", zd.ZoneName, err)
 	}
 	return seen, nil
+}
+
+// askParent asks one parent server for the zone's RRset of rrtype, as a look
+// asks it. The DS goes by askParentDS, over TCP when the reply is truncated:
+// what a truncated reply leaves out says nothing of the DS, and a server whose
+// reply is truncated there as well has not told it.
+func askParent(zone, server string, rrtype uint16) ([]dns.RR, error) {
+	if rrtype == dns.TypeDS {
+		return askParentDS(zone, server)
+	}
+	return tdns.AuthQuery(zone, server, rrtype)
 }
 
 // parentAtEveryServer is parentSeen from asking each of servers. A server tells
