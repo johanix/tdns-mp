@@ -388,8 +388,15 @@ func TestADenialFromAZoneAboveTheParentIsNoAnswer(t *testing.T) {
 		auth   []dns.RR
 	}{
 		{"an unsigned denial by the SOA above the parent", nil, []dns.RR{grandSOA}},
+		{"an unsigned denial by the parent's own SOA", nil, []dns.RR{p.soa(t)}},
 		{"a signed denial by the SOA above the parent", nil, signedBy(t, grand, grandKey, grandPriv, grandSOA)},
 		{"a DS RRset signed by the zone above the parent", signedBy(t, grand, grandKey, grandPriv, p.ds(t, 1)), nil},
+		// the parent's SOA is the first SOA record, and the RRSIG ahead of it
+		// makes the zone above's SOA the first SOA RRset the validator reads
+		{"the parent's SOA beside the zone above's, its RRSIG first", nil, slices.Concat(
+			signedBy(t, grand, grandKey, grandPriv, grandSOA)[1:], []dns.RR{p.soa(t), grandSOA})},
+		{"the parent's signed denial beside the zone above's SOA", nil, slices.Concat(
+			p.sign(t, p.soa(t)), p.sign(t, dsTestRR(t, child+" 3600 IN NSEC zzz."+parent+" NS RRSIG NSEC")), []dns.RR{grandSOA})},
 	} {
 		server, _ := dsServer(t, func(r *dns.Msg) { r.Answer, r.Ns = c.answer, c.auth })
 		if got, err := askParentDS(child, parent, server); err == nil {
@@ -401,5 +408,42 @@ func TestADenialFromAZoneAboveTheParentIsNoAnswer(t *testing.T) {
 	seen, err := dsAtEveryServer([]string{a, b}, func(s string) ([]dns.RR, error) { return askParentDS(child, parent, s) })
 	if err == nil || seen.unsigned {
 		t.Errorf("that denial at every server: seen %+v, err %v; want nothing known", seen, err)
+	}
+}
+
+// The DS step reads the parent through this reader: a denial by the SOA of a
+// zone above a Secure parent, held Insecure, at every server of the parent,
+// does not end a signer's DS step as a parent that serves no DS would; the
+// parent's own Secure denial does (#437; the external review of #438).
+func TestADenialByAZoneAboveTheParentDoesNotEndTheDSStep(t *testing.T) {
+	const grand, parent = "example.", "adding.example."
+	r := newSignerAddRig(t, "above.adding.example.", "agent")
+	knownAs(t, r.store, r.zone, r.v)
+	r.keys(KeyStateActive, KeyStateActive)
+	p := newDSParent(t, parent, r.zone)
+	p.rrcache.ZoneMap.Set(grand, &cache.Zone{ZoneName: grand, State: cache.ValidationStateInsecure})
+	grandSOA := dsTestRR(t, grand+" 3600 IN SOA ns1."+grand+" hostmaster."+grand+" 1 7200 1800 604800 300")
+	nsecCut := dsTestRR(t, r.zone+" 3600 IN NSEC zzz."+parent+" NS RRSIG NSEC")
+	var mu sync.Mutex
+	var auth []dns.RR
+	serve := func(m *dns.Msg) { mu.Lock(); defer mu.Unlock(); m.Ns = auth }
+	a, _ := dsServer(t, serve)
+	b, _ := dsServer(t, serve)
+	parentDSLook = func(*Config, string) (parentDSSeen, error) {
+		return dsAtEveryServer([]string{a, b}, func(s string) ([]dns.RR, error) { return askParentDS(r.zone, parent, s) })
+	}
+	ds := signerAddStepsOf(Provider{Label: "a", Identity: signerAddSelf}, true)[2]
+	look := func(rrs []dns.RR) string {
+		mu.Lock()
+		auth = rrs
+		mu.Unlock()
+		r.parentLooks()
+		return ds.wait(r.conf, r.zone, heldStep{at: time.Now()})
+	}
+	if w := look([]dns.RR{grandSOA}); w == "" {
+		t.Error("the zone above the parent's unsigned denial at every server, and the DS step ends")
+	}
+	if w := look(slices.Concat(p.sign(t, p.soa(t)), p.sign(t, nsecCut))); w != "" {
+		t.Errorf("the parent's Secure denial at every server, and the DS step waits for %q", w)
 	}
 }

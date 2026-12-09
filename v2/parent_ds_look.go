@@ -33,7 +33,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	tdns "github.com/johanix/tdns/v2"
@@ -106,12 +105,14 @@ func askParentDS(zone, parent, server string) ([]dns.RR, error) {
 // parentDSIn is the zone's DS records in a parent server's reply r to query, as
 // v validates them. Only DS records the zone owns count, with the RRSIGs over
 // them (readServed). A DS RRset that validates Secure or Insecure is served. A
-// denial serves none when it validates Secure or Insecure and comes with the
-// SOA of parent, the zone the agent's resolver finds: the validator judges a
-// denial by the zone its SOA names, so a reply that names another, the child
-// or a zone above the parent held Insecure, would be judged by that zone.
+// denial serves none when it validates Secure or Insecure and its one SOA
+// RRset, an RRSIG's counted, is that of parent, the zone the agent's resolver
+// finds: the validator judges a denial by the zone its SOA names, so a reply
+// that names another, the child or a zone above the parent held Insecure,
+// would be judged by that zone.
 // Anything else is no answer, not "no DS": a referral, a reply with no SOA, a
-// denial by another zone's SOA, and whatever validates Bogus or Indeterminate.
+// denial with another zone's SOA RRset, alone or beside the parent's, and
+// whatever validates Bogus or Indeterminate.
 // The TTLs are those served: a validation that lowers them to what is left of
 // a signature works on a copy.
 func parentDSIn(ctx context.Context, v dsValidator, r, query *dns.Msg, parent, server string) ([]dns.RR, error) {
@@ -127,17 +128,28 @@ func parentDSIn(ctx context.Context, v dsValidator, r, query *dns.Msg, parent, s
 	case !errors.Is(err, errServesNoRRset):
 		return nil, fmt.Errorf("%s: %w", server, err)
 	}
-	soa := denialSOA(r)
+	// The RRsets the validator reads, grouped once: it judges the denial by
+	// the first SOA RRset among them, which an RRSIG ahead of any SOA record
+	// can name.
+	auth := imrcore.AuthorityRRsets(r.Ns)
+	var soas []string
+	for _, set := range auth {
+		if set.RRtype == dns.TypeSOA {
+			soas = append(soas, set.Name)
+		}
+	}
 	switch {
-	case soa == "":
+	case len(soas) == 0:
 		return nil, fmt.Errorf("%s: no DS and no SOA in its reply (%s)", server, dns.RcodeToString[r.Rcode])
-	case !sameName(soa, parent):
+	case len(soas) > 1:
+		return nil, fmt.Errorf("%s: no DS, by the SOA RRsets of %v (%s)", server, soas, dns.RcodeToString[r.Rcode])
+	case !sameName(soas[0], parent):
 		// the child's own, from a server that hosts both zones and answers
 		// the DS from the child's side; or a zone's above the parent, whose
 		// verdict would say nothing of the parent's
-		return nil, fmt.Errorf("%s: no DS, by the SOA of %s, not of the parent %s (%s)", server, soa, parent, dns.RcodeToString[r.Rcode])
+		return nil, fmt.Errorf("%s: no DS, by the SOA of %s, not of the parent %s (%s)", server, soas[0], parent, dns.RcodeToString[r.Rcode])
 	}
-	got, verr := v.ValidateServedDenial(ctx, zone, dns.TypeDS, uint8(r.Rcode), imrcore.AuthorityRRsets(r.Ns))
+	got, verr := v.ValidateServedDenial(ctx, zone, dns.TypeDS, uint8(r.Rcode), auth)
 	if ok, why := dsVerdictTells(got.State, got.EDEText, verr); !ok {
 		return nil, fmt.Errorf("%s: its denial of the DS (%s) %s", server, dns.RcodeToString[r.Rcode], why)
 	}
@@ -158,14 +170,6 @@ func dsVerdictTells(state cache.ValidationState, ede string, err error) (bool, s
 		return false, fmt.Sprintf("is %s: %s", cache.ValidationStateToString[state], ede)
 	}
 	return false, "is " + cache.ValidationStateToString[state]
-}
-
-// denialSOA is the owner of the SOA in r's authority section, "" for none.
-func denialSOA(r *dns.Msg) string {
-	if i := slices.IndexFunc(r.Ns, func(rr dns.RR) bool { return rr.Header().Rrtype == dns.TypeSOA }); i >= 0 {
-		return r.Ns[i].Header().Name
-	}
-	return ""
 }
 
 // servedDSCopy is the zone's DS RRset as served, to validate: named, and with
