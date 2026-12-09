@@ -47,8 +47,9 @@ type ActingHandover struct {
 	Step   int       `json:"step,omitempty"`
 	Sets   Roles     `json:"sets"`
 	Made   time.Time `json:"made"`
-	// Reset: the agent forgot the zone's serials (rule 3's forget command)
-	// and the combiner takes this whatever serial it holds.
+	// Reset: the agent forgot the zone's serials (rule 3's forget command,
+	// or their end when HSYNCPARAM is dropped, design 7) and the combiner
+	// takes this whatever serial it holds.
 	Reset bool `json:"reset,omitempty"`
 	// Refresh asks the combiner to refresh the zone from its upstream (the
 	// fetch down the provider's chain, design 3.1; S5a asks for it).
@@ -669,7 +670,8 @@ func (t *handoverTracker) holdHeld(zone string) bool {
 	return z != nil && z.want != nil && z.want.Sets.Hold && z.want.sameAs(z.held)
 }
 
-// forgot: the operator forgot the zone's serials here (rule 3). The next
+// forgot: the operator forgot the zone's serials here (rule 3), or they
+// ended when HSYNCPARAM was dropped (design 7, noteInstructions). The next
 // hand-over says so, and the combiner takes it whatever serial it holds.
 func (t *handoverTracker) forgot(zone string) {
 	if t == nil {

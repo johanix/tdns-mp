@@ -56,11 +56,11 @@ func (conf *Config) SetMpConfig(mp *MultiProviderConf) {
 func (conf *Config) RegisterMPRefreshCallbacks() {
 	// A zone that leaves the configuration takes its serials with it
 	// (design rule 3): at the start, and after every zone reload, which
-	// has removed it from tdns's zones by now.
-	conf.InternalMp.Instructions.Prune(func(zone string) bool {
-		zd, ok := tdns.Zones.Get(zone)
-		return ok && zd.Options[tdns.OptMultiProvider]
-	})
+	// has removed it from tdns's zones by now. What its turns kept of its
+	// reconciliation goes too, even if its serials could not be dropped: a
+	// zone added back starts afresh.
+	conf.InternalMp.Instructions.Prune(inMPConfig)
+	conf.InternalMp.reconciles.prune(inMPConfig)
 	// the zones this parse found (#401), and nothing of tdns-mp's keeps a
 	// removed or replaced ZoneData alive
 	conf.InternalMp.mpZones.refresh()
@@ -74,6 +74,14 @@ func (conf *Config) RegisterMPRefreshCallbacks() {
 			conf.registerRefreshCallbacks(zd)
 		}
 	}
+}
+
+// inMPConfig: tdns holds the zone as multi-provider, so it is in this
+// agent's configuration. A zone a reload removed is not, even while its
+// serials outlive it because they could not be dropped.
+func inMPConfig(zone string) bool {
+	zd, ok := tdns.Zones.Get(zone)
+	return ok && zd.Option(tdns.OptMultiProvider)
 }
 
 // registerRefreshCallbacks appends tdns-mp's PreRefresh/PostRefresh closures
@@ -370,6 +378,16 @@ type InternalMpConf struct {
 	// went to the parent as a NOTIFY, and how often, for the asks that
 	// follow, and what is scheduled for them (mp_s5_leader_sync.go)
 	delegationSyncChains delegationSyncChains
+	// parentNotices: the zones whose parent offers no usable delegation
+	// sync scheme, or no UPDATE scheme for the SIG(0) bootstrap, as the log
+	// has been told once (parent_offer.go)
+	parentNotices parentNotices
+	// parentOffer stands in for the look at a zone's parent's DSYNC records
+	// in a test (parentOfferOf). Nil looks them up.
+	parentOffer func(ctx context.Context, zd *tdns.ZoneData) (parentOffer, error)
+	// identityCds stands in for the publish of the identity zone's CDS in
+	// a test (publishIdentityCds). Nil publishes it.
+	identityCds func(ctx context.Context, zd *tdns.ZoneData) error
 	// keyLogs: when the key rounds' lines were last logged (step 7b, the
 	// first time and then once an hour).
 	keyLogs hourlyLog
