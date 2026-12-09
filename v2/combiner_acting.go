@@ -513,9 +513,13 @@ func (mpzd *MPZoneData) actByHandover(mp *MultiProviderConf, pubkeyBefore bool) 
 		}
 	}
 	// after the combine: the names carry the apex as it now reads. Failed,
-	// it is said as a failed combine is, and the agent hands it again.
-	if err := mpzd.syncDsbootNames(); err != nil && combineErr == nil {
-		combineErr = err
+	// it is said as a failed combine is, and the agent hands it again;
+	// logged also when the combine failed first and is what is said.
+	if err := mpzd.syncDsbootNames(); err != nil {
+		lgCombiner.Error("the zone's _dsboot names could not follow the hand-over; tried again in a minute", "zone", mpzd.ZoneName, "err", err)
+		if combineErr == nil {
+			combineErr = err
+		}
 	}
 	return combineErr
 }
