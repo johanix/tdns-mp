@@ -602,6 +602,7 @@ func (conf *Config) initMPAgent(mp *MultiProviderConf) error {
 		DistributionCache:          conf.InternalMp.DistributionCache,
 		SupportedMechanisms:        mp.SupportedMechanisms,
 		CombinerID:                 combinerID,
+		CombinerConfigured:         mp.Combiner != nil,
 		SignerID:                   signerID,
 		SignerAddress:              signerAddress,
 		AuthorizedPeers: func() []string {

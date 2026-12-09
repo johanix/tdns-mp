@@ -539,13 +539,16 @@ identity zone.
 With the `parentsync:` block (and `imrengine` active) the
 agent also publishes the CDS of the identity zone it
 builds and sends its DS to the parent; the auditor does
-the same. An identity zone listed under `zones:` gets
-none of that (no CDS, no DS sent, no delegation sync),
-which the daemon says in a warning in its log at start:
-a validating peer does not trust that
-zone's TLSA without a DS, so leave the zone out of
-`zones:` and let the daemon build it, or install its DS
-at the parent by hand.
+the same. An identity zone listed under `zones:` is
+synced in the same way when its own config gives it the
+`parentsync` option (`options: [ parentsync ]`). Without
+the option it gets none of that (no CDS, no DS sent, no
+delegation sync), which the daemon says in a warning in
+its log at start: a validating peer does not trust that
+zone's TLSA without a DS, so give the zone the
+`parentsync` option, leave it out of `zones:` and let
+the daemon build it, or install its DS at the parent by
+hand.
 
 `kasp.propagation-delay` has a second use on the agent. It
 is this provider's word on how long a change needs to
