@@ -1277,8 +1277,9 @@ func (s *InstructionStore) rollDebt(zone string) (owed, done time.Time) {
 // noteRollDebt keeps a roll owed since owed and one done at done, as this
 // agent comes to know them: a roll done at or after the roll owed ends it, and
 // a roll owed counts only after the last one done, so an older telling does not
-// raise a roll done again. A zero time tells nothing. Written only when it
-// changes something.
+// raise a roll done again; one owed after it does, also when the same telling's
+// done ends the roll owed held here. A zero time tells nothing. Written only
+// when it changes something.
 func (s *InstructionStore) noteRollDebt(zone string, owed, done time.Time) error {
 	if s == nil {
 		return nil
@@ -1287,11 +1288,11 @@ func (s *InstructionStore) noteRollDebt(zone string, owed, done time.Time) error
 		if done.After(curDone) {
 			curDone = done
 		}
-		if curOwed.IsZero() {
-			curOwed = owed
-		}
 		if !curOwed.IsZero() && !curDone.Before(curOwed) {
 			curOwed = time.Time{}
+		}
+		if curOwed.IsZero() && curDone.Before(owed) {
+			curOwed = owed
 		}
 		return curOwed, curDone
 	}
