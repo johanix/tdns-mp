@@ -1180,6 +1180,25 @@ func TestARollOwedToldByAMemberIsKeptUntilARollDoneIsTold(t *testing.T) {
 	}
 }
 
+// A member that did the roll owed here and owes another since tells both: the
+// done ends the roll owed held here, and the newer one owed is kept
+// (CodeRabbit on #352).
+func TestARollOwedAfterTheDoneThatEndsTheOneHeldIsKept(t *testing.T) {
+	r := newThawRig(t, "debt.newer.thaw.example.", roleB)
+	t10 := time.Now().Add(-time.Hour).Truncate(time.Second)
+	t20, t30 := t10.Add(10*time.Minute), t10.Add(20*time.Minute)
+	if err := r.store.noteRollDebt(r.zone, t10, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	st := tells(r.n, r.n)
+	st.RollOwed, st.RollDone = t30, t20
+	r.hear(roleB, st, true)
+	r.conf.rollDebtTurn(r.zone)
+	if owed, done := r.store.rollDebt(r.zone); !owed.Equal(t30) || !done.Equal(t20) {
+		t.Errorf("owed %v, done %v; want owed %v, done %v", owed, done, t30, t20)
+	}
+}
+
 // A steady zone with a roll owed has its turn asked at the beat round, as one
 // that reconciles has: a voting member's telling of it, and then the debt
 // kept here, so that a leader with none on its disk owes it (CodeRabbit on
