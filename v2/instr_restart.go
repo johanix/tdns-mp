@@ -231,7 +231,13 @@ func (conf *Config) restartView(zone string, now time.Time) (restartView, bool) 
 // restartRule is the restart rule as design 3.4 has it.
 func (conf *Config) restartRule(zone string, now time.Time) (restartView, bool) {
 	s := conf.InternalMp.Instructions
+	// read before the store: a prune or a know after it puts no wait back
+	// (restartWaitSince)
+	gen := conf.InternalMp.thaws.restartGen(zone)
 	name, newest, ownerError := s.newestReading(zone)
+	if restartReadHook != nil {
+		restartReadHook(zone)
+	}
 	mp := conf.MpConfig()
 	if newest == nil || mp == nil {
 		return restartView{}, false
@@ -245,7 +251,7 @@ func (conf *Config) restartRule(zone string, now time.Time) (restartView, bool) 
 	}
 	told := t.firstHand(canonicalName(name))
 	if len(voters) == 0 {
-		conf.noVoterWord(&v, newest, told, now)
+		conf.noVoterWord(&v, newest, told, gen, now)
 		return v, true
 	}
 	switch {
@@ -334,12 +340,13 @@ func (conf *Config) restartRule(zone string, now time.Time) (restartView, bool) 
 // vetoes nothing. Otherwise the newest is taken: when a member heard within
 // the leaving timeout tells it active; when no serial held gives a role, so
 // there was no fleet with roles to hear; or once the leaving timeout has
-// passed since the rule first waited for that fleet's word.
-func (conf *Config) noVoterWord(v *restartView, newest *heldSerial, told map[string]toldStamp, now time.Time) {
+// passed since the rule first waited for that fleet's word. A member is one
+// listed in the HSYNC3 records of a serial this agent holds (listedHeld, the
+// project owner, 2026-12-09): the telling of a peer listed in none takes
+// nothing. gen is restartGen, read before the rule read the store.
+func (conf *Config) noVoterWord(v *restartView, newest *heldSerial, told map[string]toldStamp, gen uint64, now time.Time) {
+	s := conf.InternalMp.Instructions
 	timeout := leavingTimeoutFor(conf.MpConfig())
-	// read before the store: a prune after it puts no wait back
-	// (restartWaitSince)
-	gen := conf.InternalMp.thaws.restartGen(v.zone)
 	fresh := map[string]toldStamp{}
 	for k, st := range told {
 		if now.Sub(st.heard) <= timeout {
@@ -354,9 +361,9 @@ func (conf *Config) noVoterWord(v *restartView, newest *heldSerial, told map[str
 	if v.take != nil {
 		return
 	}
-	take := !conf.InternalMp.Instructions.rolesHeld(v.zone)
+	take := !s.rolesHeld(v.zone)
 	for _, st := range fresh {
-		if st.Known && (SerialDigest{Serial: st.Active, Digest: st.ActiveDigest}) == newest.SerialDigest {
+		if st.Known && (SerialDigest{Serial: st.Active, Digest: st.ActiveDigest}) == newest.SerialDigest && s.listedHeld(v.zone, st.identity) {
 			take = true
 		}
 	}
@@ -390,12 +397,38 @@ func (s *InstructionStore) rolesHeld(zone string) bool {
 	})
 }
 
+// listedHeld: id has an ON HSYNC3 record, with a role or without, in a
+// serial held of zone, active or not. It is what makes a peer a member for
+// the restart rule while no voting member is under the newest serial (the
+// project owner, 2026-12-09, on cubic's finding on #381): a peer that no
+// serial held lists has its telling neither fetched nor taken.
+func (s *InstructionStore) listedHeld(zone, id string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, z := s.zoneLocked(zone)
+	if z == nil {
+		return false
+	}
+	if z.Active != nil && listsAgent(z.Active.Reading, AgentId(id)) {
+		return true
+	}
+	return slices.ContainsFunc(z.Held, func(h heldSerial) bool { return listsAgent(h.Reading, AgentId(id)) })
+}
+
+// restartReadHook, when set, runs in restartView right after newestReading,
+// its first read of the store (a seam for tests).
+var restartReadHook func(zone string)
+
 // restartWaitHook, when set, runs in noVoterWord between rolesHeld and
 // restartWaitSince (a seam for tests).
 var restartWaitHook func(zone string)
 
 // restartGen is how many times zone's serials were pruned in this run
-// (restartWaitPruned), as restartWaitSince checks it.
+// (restartWaitPruned), or its wait ended by know (restartWaitDone), as
+// restartWaitSince checks it.
 func (b *thawBook) restartGen(zone string) uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -406,7 +439,9 @@ func (b *thawBook) restartGen(zone string) uint64 {
 // now if it has not. gen is restartGen, read before the rule read the store:
 // a zone pruned since then gets no wait, so a status request whose rule
 // read the zone before the prune does not put back a wait with a time from
-// before it, for the zone added again to take (CodeRabbit on #381).
+// before it, for the zone added again to take (CodeRabbit on #381); nor
+// does a zone whose active serial became known since then, for the rule to
+// take after a forget (cubic on #381).
 func (b *thawBook) restartWaitSince(zone string, gen uint64, now time.Time) time.Time {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -426,11 +461,18 @@ func (b *thawBook) restartWaitSince(zone string, gen uint64, now time.Time) time
 
 // restartWaitDone forgets that wait: the active serial is known (know), by
 // whatever word. The rule runs only while it is not, and Forget is refused
-// then, so the next time it runs it waits afresh.
+// then, so the next time it runs it waits afresh. It counts the end
+// (restartGen), so that a rule that read the store before the serial was
+// known, a status request's, puts no wait back.
 func (b *thawBook) restartWaitDone(zone string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	delete(b.restartWaits, canonicalName(zone))
+	key := canonicalName(zone)
+	delete(b.restartWaits, key)
+	if b.restartGens == nil {
+		b.restartGens = map[string]uint64{}
+	}
+	b.restartGens[key]++
 }
 
 // restartWaitPruned forgets that wait as the zone's serials go with it
@@ -453,7 +495,9 @@ func (b *thawBook) restartWaitPruned(zone string) {
 // election records heard first hand (plan 7.2). A serial told that this agent
 // does not hold is fetched from the zone's leader or a voting member under
 // its newest serial; or, with no voting member under the newest, from the
-// member that tells it.
+// member that tells it: one listed in the HSYNC3 records of a serial this
+// agent holds (listedHeld, the project owner, 2026-12-09). A peer listed in
+// none is asked nothing, whatever it tells.
 func (conf *Config) leadersWord(v *restartView, newest *heldSerial, told map[string]toldStamp) {
 	s := conf.InternalMp.Instructions
 	var leader string
@@ -461,8 +505,10 @@ func (conf *Config) leadersWord(v *restartView, newest *heldSerial, told map[str
 		l, _ := lem.ZoneLeader(ZoneName(v.zone))
 		leader = string(l)
 	}
-	in := newest.Reading
-	anyone := len(identities(in.providers(slices.Concat(in.Servers, in.Signers)))) == 0
+	// the voting members under the newest, as the records give them: not
+	// votesIn, by which every peer votes in a reading with no HSYNC3 record
+	_, voters, _ := participantsOf(newest.Reading)
+	anyone := len(voters) == 0
 	for _, key := range slices.Sorted(maps.Keys(told)) {
 		st := told[key]
 		id := st.identity
@@ -472,7 +518,7 @@ func (conf *Config) leadersWord(v *restartView, newest *heldSerial, told map[str
 		sd := SerialDigest{Serial: st.Active, Digest: st.ActiveDigest}
 		reading := s.readingAt(v.zone, sd)
 		if reading == nil {
-			if core.EqualNames(id, leader) || votesIn(newest.Reading, AgentId(id)) || anyone {
+			if core.EqualNames(id, leader) || isAmong(voters, AgentId(id)) || (anyone && s.listedHeld(v.zone, id)) {
 				v.fetch = append(v.fetch, restartFetch{sd: sd, member: id, why: "a member tells it active"})
 			}
 			continue

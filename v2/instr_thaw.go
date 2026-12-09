@@ -48,8 +48,9 @@ type thawBook struct {
 	// zone, folded (noVoterWord), until the active serial is known (know)
 	restartWaits map[string]time.Time
 	// restartGens: how many times each zone's serials were pruned in this
-	// run, by zone, folded (restartWaitPruned), so that a prune while the
-	// rule looks puts no wait back (restartWaitSince)
+	// run, or its wait ended by know, by zone, folded (restartWaitPruned,
+	// restartWaitDone), so that a prune or a know while the rule looks puts
+	// no wait back (restartWaitSince)
 	restartGens map[string]uint64
 	// turn: one turn at a time, of any zone (thawTurn)
 	turn sync.Mutex
