@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -541,6 +542,7 @@ func newDsbootCombiner(t *testing.T, zone, params string, extra ...string) *dsbo
 	d := &dsbootCombiner{consentCombiner: c, conf: conf, zone: zone}
 	mpzd := c.load(zone, d.customerText(params, extra...))
 	mpzd.Ready = true
+	syncPostedDsbootNames() // the message loop's turn for what the first loads posted
 	return d
 }
 
@@ -919,6 +921,7 @@ func TestAProviderZonesFirstLoadWithdrawsTheNamesOfAZoneHandedNone(t *testing.T)
 	}
 	withActing(t, d.hdb) // and another restart before the provider zone loads
 	d.load(consentProviderZone, consentProviderText())
+	syncPostedDsbootNames() // the message loop's turn for what the first load posted
 	for _, rrtype := range dsbootTypes {
 		if got := d.served(consentNS1, rrtype); got != nil {
 			t.Errorf("a _dsboot %s served at the provider zone's first load, the zone handed none: %v", dns.TypeToString[rrtype], got)
@@ -994,19 +997,24 @@ func TestTheDsbootNamesAreServedAgainAfterARestart(t *testing.T) {
 	if got := d.served(consentNS1, dns.TypeCDS); len(got) != 1 {
 		t.Fatalf("the CDS before the restart: %v", got)
 	}
+	// after each first load, the message loop's turn for what it posted
 	d.start(consentProviderZone, zone)
 	d.load(consentProviderZone, consentProviderText())
+	syncPostedDsbootNames()
 	if got := d.served(consentNS1, dns.TypeCDS); len(got) != 1 {
 		t.Errorf("the provider zone's first load, the customer's yet to come: %v", got)
 	}
 	d.load(zone, d.customerText(params, okCDNSKEY))
+	syncPostedDsbootNames()
 	if got := d.served(consentNS1, dns.TypeCDNSKEY); len(got) != 1 {
 		t.Errorf("after the customer's first load: %v", got)
 	}
 
 	d.start(consentProviderZone, zone)
 	d.load(zone, d.customerText(params, okCDNSKEY))
+	syncPostedDsbootNames()
 	d.load(consentProviderZone, consentProviderText())
+	syncPostedDsbootNames()
 	if got := d.served(consentNS1, dns.TypeCDS); len(got) != 1 {
 		t.Errorf("with the provider zone loaded last: %v", got)
 	}
@@ -1041,6 +1049,7 @@ func TestAProviderZonesFirstLoadPublishThatFailedIsTriedAgain(t *testing.T) {
 	for _, cb := range callbacks {
 		cb(zd)
 	}
+	syncPostedDsbootNames() // the message loop's turn for what the first load posted
 	zd.ZoneStore = tdns.MapZone
 	store := actingHeld.Load()
 	if got := store.zonesOwingDsboot(); !slices.Equal(got, []string{consentProviderZone}) {
@@ -1058,6 +1067,137 @@ func TestAProviderZonesFirstLoadPublishThatFailedIsTriedAgain(t *testing.T) {
 	}
 	if got := store.zonesOwingDsboot(); len(got) != 0 {
 		t.Errorf("the zones owing their names once tried again: %v", got)
+	}
+}
+
+// A first load's or a refresh's sync of the _dsboot names runs on the
+// combiner's message loop, one at a time with its hand-overs (CodeRabbit on
+// #365; the project owner's choice of 2026-12-09). Run where it was made, a
+// sync that read the zone before a hand-over that withdraws the names, and
+// wrote after it, served them again, and as neither failed nothing tried
+// again. The hook holds the sync between its read and its writes until the
+// hand-over is done, or for holdFor: on the loop the hand-over waits for it.
+func TestAFirstLoadOrARefreshSyncsTheDsbootNamesOnTheLoop(t *testing.T) {
+	const params = `servers="alpha" signers="alpha" nsmgmt="agent" parentsync="agent" pubcds`
+	const holdFor = 300 * time.Millisecond
+	for _, tc := range []struct {
+		name string
+		// offLoop readies the zones, and is what runs off the loop
+		offLoop func(d *dsbootCombiner) func()
+	}{
+		{"a refresh", func(d *dsbootCombiner) func() {
+			asMPDaemon(d.t, AppTypeMPCombiner)
+			mpzd, _ := Zones.Get(d.zone)
+			mpzd.MP.RefreshAnalysis = &ZoneRefreshAnalysis{}
+			return func() { mpzd.PostRefresh(nil, nil) }
+		}},
+		{"the zone's first load", func(d *dsbootCombiner) func() {
+			d.start(consentProviderZone, d.zone)
+			withActing(d.t, d.hdb)
+			d.load(consentProviderZone, consentProviderText())
+			syncPostedDsbootNames()
+			mpzd, callbacks := d.loadUntilCallbacks(d.zone, d.customerText(params, okCDNSKEY))
+			mpzd.Ready = true
+			return callbacks
+		}},
+		{"the provider zone's first load", func(d *dsbootCombiner) func() {
+			d.start(consentProviderZone, d.zone)
+			withActing(d.t, d.hdb)
+			d.load(d.zone, d.customerText(params, okCDNSKEY)).Ready = true
+			syncPostedDsbootNames()
+			_, callbacks := d.loadUntilCallbacks(consentProviderZone, consentProviderText())
+			return callbacks
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const zone = "onloop.dsboot.example."
+			d := newDsbootCombiner(t, zone, params, okCDNSKEY)
+			d.hand(params, 1, false, true)
+			d.cds(okCDS)
+			if got := d.served(consentNS1, dns.TypeCDS); len(got) != 1 {
+				t.Fatalf("the CDS before: %v", got)
+			}
+			offLoop := tc.offLoop(d)
+
+			read, handedOver := make(chan struct{}), make(chan struct{})
+			var first atomic.Bool
+			hook := func(z string) {
+				if z != zone || !first.CompareAndSwap(false, true) {
+					return
+				}
+				close(read)
+				select {
+				case <-handedOver:
+				case <-time.After(holdFor):
+				}
+			}
+			dsbootSyncRead.Store(&hook)
+			t.Cleanup(func() { dsbootSyncRead.Store(nil) }) // after the loop stops
+
+			// unbuffered: a send is taken when the loop is done with what
+			// came before it
+			msgQs := &MsgQs{Msg: make(chan *AgentMsgPostPlus), Beat: make(chan *AgentMsgReport)}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() { defer close(done); CombinerMsgHandler(ctx, d.conf, msgQs, nil, nil) }()
+			t.Cleanup(func() { cancel(); <-done })
+
+			ran := make(chan struct{})
+			go func() { defer close(ran); offLoop() }()
+			select {
+			case <-read:
+			case <-time.After(10 * time.Second):
+				t.Fatal("no sync read the zone")
+			}
+			h := handoverFor(t, zone, d.records(params)...)
+			h.Step, h.Sets.Pubcds = 2, false
+			msgQs.Msg <- &AgentMsgPostPlus{AgentMsgPost: AgentMsgPost{MessageType: AgentMsgNotify, OriginatorID: consentAgent, DeliveredBy: consentAgent,
+				Zone: ZoneName(zone), DistributionID: nextDistributionID(), Acting: h}}
+			msgQs.Beat <- nil
+			close(handedOver)
+			<-ran
+			if held, ok := actingHeld.Load().get(zone); !ok || held.handover.Step != 2 {
+				t.Fatalf("the hand-over was not taken: %+v", held.handover)
+			}
+			for _, rrtype := range dsbootTypes {
+				if got := d.served(consentNS1, rrtype); got != nil {
+					t.Errorf("a _dsboot %s served after the hand-over that withdrew it: %v", dns.TypeToString[rrtype], got)
+				}
+			}
+		})
+	}
+}
+
+// At a start the zones load before the combiner's message loop runs, or
+// while it is busy: a first load does not wait for it, and the syncs and the
+// publish it posted run once the loop does.
+func TestTheDsbootSyncsAFirstLoadPostsRunOnceTheLoopStarts(t *testing.T) {
+	const zone = "start.dsboot.example."
+	const params = `servers="alpha" signers="alpha" nsmgmt="agent" parentsync="agent" pubcds`
+	d := newDsbootCombiner(t, zone, params, okCDNSKEY)
+	d.hand(params, 1, false, true)
+	d.cds(okCDS)
+	if got := d.served(consentNS1, dns.TypeCDS); len(got) != 1 {
+		t.Fatalf("the CDS before the restart: %v", got)
+	}
+	d.start(consentProviderZone, zone)
+	store := withActing(t, d.hdb)
+	d.load(zone, d.customerText(params, okCDNSKEY)).Ready = true
+	d.load(consentProviderZone, consentProviderText())
+	for _, rrtype := range dsbootTypes {
+		if got := d.served(consentNS1, rrtype); got != nil {
+			t.Fatalf("a _dsboot %s served before the loop runs: %v", dns.TypeToString[rrtype], got)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); CombinerMsgHandler(ctx, d.conf, &MsgQs{}, nil, nil) }()
+	t.Cleanup(func() { cancel(); <-done })
+	waitUntil(t, "the loop did not run the syncs the first loads posted", func() bool {
+		return len(d.served(consentNS1, dns.TypeCDS)) == 1 && len(d.served(consentNS1, dns.TypeCDNSKEY)) == 1
+	})
+	if got := store.takePostedDsboot(); len(got) != 0 {
+		t.Errorf("still posted once the loop ran them: %v", got)
 	}
 }
 

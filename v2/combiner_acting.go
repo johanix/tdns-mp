@@ -41,6 +41,10 @@ type actingStore struct {
 	// whose first load did not publish the names they hold, by key: their
 	// names
 	dsbootOwed map[string]string
+	// zones whose _dsboot names a first load or a refresh asks the
+	// combiner's message loop to bring to what they owe (postDsboot), by
+	// key; taken when the loop runs them
+	dsbootPosted map[string]postedDsboot
 	// zones whose agent handed no instructions since the last hand-over of
 	// some, by key: their _dsboot names go (handedNone). Kept on hdb too
 	// (CombinerHandedNone), so that after a restart they still go, at the
@@ -240,6 +244,40 @@ func (s *actingStore) zonesOwingDsboot() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Sorted(maps.Values(s.dsbootOwed))
+}
+
+// postDsboot keeps the zone for the message loop's next run of the posted
+// syncs (syncPostedDsbootNames). A zone posted again before that run goes
+// once, with what the later post follows.
+func (s *actingStore) postDsboot(zone, after string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dsbootPosted == nil {
+		s.dsbootPosted = map[string]postedDsboot{}
+	}
+	s.dsbootPosted[handoverKey(zone)] = postedDsboot{zone: zone, after: after}
+}
+
+// takePostedDsboot is the zones posted since the last take, by key, and
+// empties the list: a zone posted while the loop runs them is kept for its
+// next run.
+func (s *actingStore) takePostedDsboot() []postedDsboot {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	posted := s.dsbootPosted
+	s.dsbootPosted = nil
+	keys := slices.Sorted(maps.Keys(posted))
+	out := make([]postedDsboot, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, posted[k])
+	}
+	return out
 }
 
 // take stores a hand-over from the agent by: refused when its records do not
