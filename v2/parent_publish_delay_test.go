@@ -520,6 +520,50 @@ func TestTheWordWithNoLookKeepsTheHour(t *testing.T) {
 	}
 }
 
+// The word given at the DS step's look, before the step is taken: its hour counts
+// from its wait's first read past its CDS withdrawal, not from the word, whether
+// that withdrawal is confirmed at once or late.
+func TestTheWordAtTheLookKeepsTheHour(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		confirmed bool
+	}{{"at once", true}, {"late", false}} {
+		t.Run(c.name, func(t *testing.T) {
+			logs := captureLog(t)
+			r := newLeaverRigAt(t, "lookword.remove.example.", removalAt(t, 41, "agent", "a,b", "a,n"), removalAt(t, 42, "agent", "a,b", "a"),
+				parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1, 2}, dsTTL: 120, dsTold: true})
+			r.newLook()
+			r.parentErr = errors.New("no answer")
+			for range 3 {
+				r.next()
+				r.served(r.parent)
+			}
+			r.confirmed = c.confirmed
+			if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+				t.Fatal(err)
+			}
+			if c.confirmed {
+				r.aged(2 * time.Hour) // a voting member slow to hold the step
+				r.next()
+			} else {
+				r.next()
+				r.next()
+				r.aged(2 * time.Hour)
+				r.confirmWithdrawal(roleN, "CDS")
+			}
+			for range 4 {
+				r.next()
+			}
+			if !slices.Contains(r.withdrawals, "n.role.example CDS") || slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+				t.Errorf("its DNSKEY went within the hour: %v, steps %v", r.withdrawals, r.taken())
+			}
+			if !strings.Contains(logs.String(), "outcome=server-silent") {
+				t.Errorf("no server-silent wait: %s", logs)
+			}
+		})
+	}
+}
+
 // leaverDS on real keys, by the same matching as dsLeft, of a provider's that told
 // them and of this agent's own signer's.
 func TestLeaverDSMatchesAsDSLeftDoes(t *testing.T) {
