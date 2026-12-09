@@ -508,14 +508,14 @@ func TestTheDSStepWaitsForTheDNSKEYTTLServedNotTheOneHeld(t *testing.T) {
 	r := newSweepRig(t, "servedttl.remove.example.")
 	r.holds(roleN, dns.TypeDNSKEY)
 	r.toDSStep()
-	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1}, dsTTL: 120, dnskeyTTL: 300})
+	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1}, dsTTL: 120, dnskeyTTL: 1200})
 	r.next()
-	r.aged(4 * time.Minute) // over the DS TTL, under the DNSKEY TTL
+	r.aged(16 * time.Minute) // over the DS TTL served before (900), under the DNSKEY TTL
 	r.next()
 	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
 		t.Fatalf("its DNSKEY went within the served TTL: %v", r.withdrawals)
 	}
-	r.aged(2 * time.Minute)
+	r.aged(5 * time.Minute)
 	r.next()
 	if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
 		t.Errorf("its DNSKEY did not go after the served TTL: %v, steps %v", r.withdrawals, r.taken())
@@ -541,6 +541,29 @@ func TestWithNoServerTellingTheTTLTheDSStepGoesByTheOneHeld(t *testing.T) {
 	r.next()
 	if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
 		t.Errorf("its DNSKEY did not go after the held TTL: %v, steps %v", r.withdrawals, r.taken())
+	}
+}
+
+// A lower TTL that the parent serves later shortens neither wait: a resolver
+// may hold the RRset it served before (CodeRabbit on #352).
+func TestALowerTTLServedLaterShortensNoRemovalWait(t *testing.T) {
+	r := newLeaverRig(t, "lowerttl.remove.example.", "agent")
+	r.toDSStep() // the parent served the DS with TTL 900
+	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1}, dsTTL: 120, dnskeyTTL: 300})
+	r.next()
+	r.aged(6 * time.Minute) // over the TTLs served now, under the DS TTL served before
+	r.next()
+	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Fatalf("its DNSKEY went within the DS TTL served before: %v", r.withdrawals)
+	}
+	r.aged(10 * time.Minute)
+	r.next()
+	if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Errorf("its DNSKEY did not go after the DS TTL served before: %v, steps %v", r.withdrawals, r.taken())
+	}
+	r.served(parentSeen{ns: r.parent.ns, nsTTL: 300, nsServer: "192.0.2.2:53", ds: []uint16{1}, dsTTL: 120})
+	if seen, ok := r.conf.parentNow(r.zone); !ok || seen.nsTTL != 600 {
+		t.Errorf("after a look that served NS TTL 300: %d, known %v", seen.nsTTL, ok)
 	}
 }
 
@@ -1081,10 +1104,10 @@ func TestTheNSWaitLogsItsTerms(t *testing.T) {
 			t.Errorf("no %s in %q", term, got[0])
 		}
 	}
-	gone.nsTTL = 300
+	gone.nsTTL = 900
 	r.served(gone)
 	r.next()
-	if got := lines(); len(got) != 2 || !strings.Contains(got[1], "parent_ns_ttl=300") {
+	if got := lines(); len(got) != 2 || !strings.Contains(got[1], "parent_ns_ttl=900") {
 		t.Errorf("a term changed: %v", got)
 	}
 	r.served(parentSeen{ns: []string{"ns1.n.example."}, nsTTL: 300, nsServer: "192.0.2.1:53"}) // named again

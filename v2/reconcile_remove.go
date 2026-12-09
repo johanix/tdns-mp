@@ -374,11 +374,11 @@ func zoneNSOf(zone string) ([]string, uint32) {
 type parentSeen struct {
 	at        time.Time
 	ns        []string // the names of its NS RRset, folded
-	nsTTL     uint32
+	nsTTL     uint32    // the largest served since the zone's first look
 	nsServer  string    // the parent's server that said so
 	ds        []uint16  // the key tags of its DS RRset
 	dsRRs     []*dns.DS // the same RRset, whole
-	dsTTL     uint32    // as last served
+	dsTTL     uint32    // the largest served since the zone's first look
 	dnskeyTTL uint32    // the largest seen since the zone's first look; 0 if none
 }
 
@@ -509,8 +509,11 @@ func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 			zr.looking = false
 			if err == nil {
 				got.at = time.Now()
-				if got.dsTTL == 0 {
-					got.dsTTL = zr.parent.dsTTL // as last served
+				// a resolver may hold what the parent served before: a lower
+				// TTL served since, or no DS at all, shortens no wait
+				got.dsTTL = max(got.dsTTL, zr.parent.dsTTL)
+				if got.nsTTL < zr.parent.nsTTL {
+					got.nsTTL, got.nsServer = zr.parent.nsTTL, zr.parent.nsServer
 				}
 				// a server the parent has since dropped may have served the larger
 				got.dnskeyTTL = max(got.dnskeyTTL, zr.parent.dnskeyTTL)
@@ -705,7 +708,7 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool) string {
 
 // removalDSWait is what the leaving provider's DS step waits for: its CDS
 // withdrawn, then until the parent no longer serves its DS, and from then the
-// parent's DS TTL, as last served, and the DNSKEY TTL. "" once passed.
+// parent's DS TTL, the largest served, and the DNSKEY TTL. "" once passed.
 func (conf *Config) removalDSWait(zone, id string) string {
 	if !conf.removalWithdrawn(zone, id, "CDS") {
 		return "for the withdrawal of its CDS to be confirmed"
