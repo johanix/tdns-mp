@@ -742,8 +742,10 @@ func (t *stampTable) toldNameservers(id string) []string {
 	return nil
 }
 
-// othersNameservers are the NS names every other member tells in its beats.
-func (t *stampTable) othersNameservers(id string) []string {
+// othersNameservers are the NS names every other member that tells a stamp of
+// zone (folded) tells in its beats: a beat carries the sender's names whatever
+// zone it serves, and one of another zone alone has none at this one's parent.
+func (t *stampTable) othersNameservers(id, zone string) []string {
 	if t == nil {
 		return nil
 	}
@@ -751,7 +753,7 @@ func (t *stampTable) othersNameservers(id string) []string {
 	defer t.mu.Unlock()
 	var out []string
 	for _, m := range t.kept {
-		if !core.EqualNames(m.Identity, id) {
+		if _, ok := m.Instr[zone]; ok && !core.EqualNames(m.Identity, id) {
 			out = append(out, m.Nameservers...)
 		}
 	}

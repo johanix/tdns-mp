@@ -239,6 +239,19 @@ func TestTheLeadersFirstStepNamesTheLeavingNSNames(t *testing.T) {
 	}
 }
 
+// A member that tells no stamp of the zone does not take a name at the parent
+// from the leaver by telling it in its beats: a beat carries the sender's
+// names whatever zone it serves (CodeRabbit on #352).
+func TestANameToldByAMemberOfAnotherZoneIsStillTheLeavers(t *testing.T) {
+	r := newLeaverRig(t, "otherzone.remove.example.", "agent")
+	r.tellsNS("c.role.example.", "ns1.n.example.") // c serves another zone
+	r.next()
+	rm, _ := r.store.removal(r.zone, "n", "")
+	if !slices.Equal(rm.NSNames, []string{"ns1.n.example."}) {
+		t.Errorf("the names: %v", rm.NSNames)
+	}
+}
+
 // A name the leader's data holds of n, which n does not tell and the parent
 // does not name, is not n's by that. A name at the parent that a remaining
 // provider tells or contributes is not n's.

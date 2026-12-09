@@ -303,7 +303,7 @@ func (conf *Config) leavingNSNames(p planView, id string) []string {
 	}
 	names := t.toldNameservers(id)
 	others := map[string]bool{}
-	for _, n := range t.othersNameservers(id) {
+	for _, n := range t.othersNameservers(id, canonicalName(p.zone)) {
 		others[canonicalName(n)] = true
 	}
 	if mp := conf.MpConfig(); mp != nil {
