@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -273,10 +275,11 @@ func TestASyncOwedWhenTheNotifyLookFailedIsAskedForOnceATargetIsFound(t *testing
 	tdns.UpdateParentState(r.mpzd.KeyDB, string(r.zone), r.key.keyid, edns0.KeyStateRefused)
 	var found atomic.Bool
 	var looks atomic.Int32
+	target := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(r.parent.port))) // the fake parent's
 	parentNotifyTarget = func(context.Context, *Config, *tdns.ZoneData) *tdns.DsyncTarget {
 		looks.Add(1)
 		if found.Load() {
-			return &tdns.DsyncTarget{}
+			return &tdns.DsyncTarget{Addresses: []string{target}}
 		}
 		return nil
 	}
@@ -298,6 +301,7 @@ func TestASyncOwedWhenTheNotifyLookFailedIsAskedForOnceATargetIsFound(t *testing
 	}
 	// the retest's look, and the syncher's at the hold
 	waitUntil(t, "the sync was not asked for\n"+r.log.String(), func() bool { return looks.Load() >= before+2 })
+	r.notified(t, "the sync asked for by the retest", dns.TypeCSYNC)
 	time.Sleep(200 * time.Millisecond)
 	if n := r.parent.updatesSeen(); n != 0 {
 		t.Errorf("%d UPDATEs reached a parent that refuses the key", n)
