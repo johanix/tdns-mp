@@ -127,12 +127,13 @@ type plannedStep struct {
 	// withdrawal, a sync: S16, S17b); wait what else the step waits for
 	// before it is held, given the step as held: since it was taken, and
 	// the TTL it carries ("" for nothing), looked at once every member
-	// holds it; ready what it waits for before it is taken. Nil for none.
+	// holds it; ready what it waits for before it is taken, given the
+	// transition it is of (the active serial). Nil for none.
 	// A wait that opens with "until " or "for the " says it itself in the
 	// status; any other names whom it waits for.
 	start func(conf *Config, zone string)
 	wait  func(conf *Config, zone string, step heldStep) string
-	ready func(conf *Config, zone string) string
+	ready func(conf *Config, zone string, in SerialDigest) string
 	// ttl is the TTL the step carries (InstrStep.TTL) when the leader
 	// takes it, from the step held before it. Nil for none.
 	ttl func(conf *Config, zone string, held heldStep) time.Duration
@@ -205,6 +206,7 @@ type heldStep struct {
 	InstrStep
 	sets Roles
 	at   time.Time
+	of   SerialDigest // the transition's: the active serial
 }
 
 // ttl is the TTL the step carries (InstrStep.TTL).
@@ -236,10 +238,15 @@ func (z *zoneSerials) stepHeldLocked() (heldStep, bool) {
 	if err != nil {
 		return heldStep{}, false
 	}
+	var of SerialDigest
+	if z.Active != nil {
+		of = z.Active.SerialDigest
+	}
 	return heldStep{
 		InstrStep: InstrStep{Number: z.Step, Of: z.StepOf, What: z.StepWhat, Sets: slices.Clone(z.Sets), Digest: digest, Taken: slices.Clone(z.Taken), TTL: z.StepTTL},
 		sets:      sets,
 		at:        z.StepAt,
+		of:        of,
 	}, true
 }
 
@@ -481,7 +488,8 @@ type zoneReconcile struct {
 	withdrawn map[string]bool      // by provider and type: the data engine says it is done
 	stepSync  bool                 // the step held asks the leader's sync (syncCauseFor)
 	syncAt    time.Time
-	watching  string // the step held, while it watches the parent: its key (goOnPastParent)
+	watching  string       // the step held, while it watches the parent: its key (goOnPastParent)
+	watchedIn SerialDigest // the transition that step is of
 	warnedAt  time.Time
 }
 
@@ -711,7 +719,7 @@ func (conf *Config) reconcileView(in reconcileInputs, told map[string]toldStamp,
 	case len(untaken) > 0:
 		v.next = &untaken[0]
 		if v.next.ready != nil && len(v.waits) == 0 {
-			if w := v.next.ready(conf, in.name); w != "" {
+			if w := v.next.ready(conf, in.name, in.active.SerialDigest); w != "" {
 				v.waits = append(v.waits, w)
 			}
 		}

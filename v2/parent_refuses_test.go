@@ -5,6 +5,7 @@ package tdnsmp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -91,6 +92,71 @@ func TestTheDSWatchSaysThatTheParentRefusesTheKey(t *testing.T) {
 	}
 }
 
+// unread has nothing read of the parent, as after a restart, and the parent
+// answer no look.
+func (r *leaverRig) unread() {
+	r.parentErr = fmt.Errorf("no answer")
+	rb := &r.conf.InternalMp.reconciles
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	zr := rb.zone(canonicalName(r.zone))
+	zr.parent, zr.lookedAt = parentSeen{}, time.Time{}
+}
+
+// A watch whose parent has not been read, and does not answer, says that the
+// parent refuses the zone's key too, at the NS step and at the DS step; with
+// the key not refused it says no more than that it waits for the parent.
+func TestAWatchOnAParentNotReadSaysThatTheParentRefusesTheKey(t *testing.T) {
+	r := newLeaverRig(t, "unread.remove.example.", "agent")
+	r.next() // names
+	r.next() // ns
+	r.next() // its wait
+	r.unread()
+	r.next()
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until the parent's NS RRset is known") || strings.Contains(line, "refuses") {
+		t.Fatalf("the NS watch on a parent not read, the key not refused: %q", line)
+	}
+	_, keyid := r.refusesKey()
+	r.next()
+	refused := fmt.Sprintf("the parent refuses the zone's SIG(0) key %d", keyid)
+	for _, want := range []string{"until the parent's NS RRset is known", refused, "agent parentsync go-on"} {
+		if line := r.conf.thawLine(r.zone); !strings.Contains(line, want) {
+			t.Errorf("the NS watch on a parent not read lacks %q: %q", want, line)
+		}
+	}
+
+	d := newLeaverRig(t, "unreadds.remove.example.", "agent")
+	d.toDSStep()
+	d.unread()
+	_, keyid = d.refusesKey()
+	d.next()
+	refused = fmt.Sprintf("the parent refuses the zone's SIG(0) key %d", keyid)
+	for _, want := range []string{"until the parent's DS RRset is known", refused} {
+		if line := d.conf.thawLine(d.zone); !strings.Contains(line, want) {
+			t.Errorf("the DS watch on a parent not read lacks %q: %q", want, line)
+		}
+	}
+}
+
+// With several KEYs at the apex the parent is asked about this agent's one
+// active key (severalKEYsHold): a refusal of it is told. With two active keys
+// here none is the one, and nothing is told.
+func TestARefusalOfTheOneActiveKeyIsToldWhileTheApexCarriesSeveralKEYs(t *testing.T) {
+	const zone = "several.refused.example."
+	kdb := newMPTestKeyDB(t)
+	mine := testSig0Key(t, kdb, zone)
+	keyZone(t, zone, mine, testSig0Key(t, newMPTestKeyDB(t), zone)).KeyDB = kdb
+	tdns.UpdateParentState(kdb, zone, mine.keyid, edns0.KeyStateRefused)
+	conf := &Config{}
+	if keyid, state, refused := conf.parentRefusesKey(zone); !refused || keyid != mine.keyid {
+		t.Errorf("two KEYs at the apex, key %d refused: told %v, key %d (%s)", mine.keyid, refused, keyid, state)
+	}
+	testSig0Key(t, kdb, zone)
+	if keyid, _, refused := conf.parentRefusesKey(zone); refused {
+		t.Errorf("a refusal of key %d told with two active keys", keyid)
+	}
+}
+
 // The join: the parent refuses the zone's key and offers no NOTIFY, so the
 // step's sync is held and nothing reaches the parent. The names leave the parent
 // by hand, and the step's look at the parent, over the wire, goes on to its TTL.
@@ -106,7 +172,7 @@ func TestAStepHeldByARefusedKeyGoesOnWhenTheNamesLeaveTheParentByHand(t *testing
 	}); err != nil {
 		t.Fatal(err)
 	}
-	wait := func() string { return r.conf.removalNSWait(z, "n", roleN, false) }
+	wait := func() string { return r.conf.removalNSWait(z, "n", roleN, false, SerialDigest{}) }
 	lookAgain := func() {
 		rb := &r.conf.InternalMp.reconciles
 		rb.mu.Lock()
@@ -193,6 +259,86 @@ func TestASendHeldByTheKeyWithNoNotifyTargetSendsNoUpdate(t *testing.T) {
 	waitUntil(t, "the sync asked again is owed for the key", r.keyOwed)
 	if n := r.parent.updatesSeen(); n != 0 {
 		t.Errorf("%d UPDATEs went with the key that holds them", n)
+	}
+}
+
+// The look for a NOTIFY target can fail while the parent refuses the zone's
+// key: the sync is owed for the key. The refusal stands, but a NOTIFY needs no
+// key, so the retest asks for that sync once the parent gives a target again,
+// and no UPDATE goes with the key.
+func TestASyncOwedWhenTheNotifyLookFailedIsAskedForOnceATargetIsFound(t *testing.T) {
+	saved := parentNotifyTarget
+	t.Cleanup(func() { parentNotifyTarget = saved })
+	r := newKeyHoldRig(t, "notify.later.example.")
+	tdns.UpdateParentState(r.mpzd.KeyDB, string(r.zone), r.key.keyid, edns0.KeyStateRefused)
+	var found atomic.Bool
+	var looks atomic.Int32
+	parentNotifyTarget = func(context.Context, *Config, *tdns.ZoneData) *tdns.DsyncTarget {
+		looks.Add(1)
+		if found.Load() {
+			return &tdns.DsyncTarget{}
+		}
+		return nil
+	}
+	if got := r.explicit(t); !strings.Contains(got.Msg, "waits for the zone's SIG(0) key") {
+		t.Fatalf("the explicit sync's answer: %q", got.Msg)
+	}
+	if !r.keyOwed() {
+		t.Fatal("the sync held is not owed for the key")
+	}
+	r.conf.retestKeyHolds(r.ctx)
+	if !r.keyOwed() {
+		t.Fatal("the retest released the sync with no NOTIFY target")
+	}
+	found.Store(true)
+	before := looks.Load()
+	r.conf.retestKeyHolds(r.ctx)
+	if r.keyOwed() {
+		t.Error("the sync is still owed for the key with a NOTIFY target given")
+	}
+	// the retest's look, and the syncher's at the hold
+	waitUntil(t, "the sync was not asked for\n"+r.log.String(), func() bool { return looks.Load() >= before+2 })
+	time.Sleep(200 * time.Millisecond)
+	if n := r.parent.updatesSeen(); n != 0 {
+		t.Errorf("%d UPDATEs reached a parent that refuses the key", n)
+	}
+}
+
+// With several KEYs at the apex the parent's word at the send can refuse the
+// key while a NOTIFY goes: that sync is owed for the key all the same, until
+// the parent trusts it. The owed mark cannot tell it from one whose look for a
+// target failed, so the retest asks for neither while the hold stands: no other
+// NOTIFY, and no look for a target (the reviewer's run of CodeRabbit
+// 4830362998).
+func TestASyncOwedAtTheSendWithSeveralKEYsWaitsForTheParentsTrust(t *testing.T) {
+	saved := parentNotifyTarget
+	t.Cleanup(func() { parentNotifyTarget = saved })
+	r := newSeveralRig(t, "several.notified.example.")
+	if _, sent := r.explicitSync(t); !sent {
+		t.Fatal("no UPDATE went out while the parent trusted the key")
+	}
+	r.parentForgets(r.old.keyid)
+	var looks atomic.Int32
+	parentNotifyTarget = func(context.Context, *Config, *tdns.ZoneData) *tdns.DsyncTarget {
+		looks.Add(1)
+		return &tdns.DsyncTarget{}
+	}
+	if got, sent := r.explicitSync(t); sent {
+		t.Fatalf("an UPDATE went with a key the parent does not trust: %q", got)
+	}
+	owed := func() bool { return slices.Contains(r.conf.InternalMp.CatchUp.keyOwedZones(), r.zone) }
+	if !owed() {
+		t.Fatal("the sync the parent's word refused is not owed for the key")
+	}
+	before := looks.Load()
+	r.conf.retestKeyHolds(r.ctx)
+	r.conf.retestKeyHolds(r.ctx)
+	if !owed() {
+		t.Error("the retest released the sync owed until the parent trusts the key")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := looks.Load() - before; n != 0 {
+		t.Errorf("the retest looked for a NOTIFY target %d times while the key's hold stood", n)
 	}
 }
 
@@ -321,6 +467,88 @@ func TestTheOperatorsWordEndsTheWatchAndNotWhatFollowsIt(t *testing.T) {
 	r.parentErr = fmt.Errorf("no answer")
 	if line := r.conf.thawLine(r.zone); !strings.HasSuffix(line, "; safe to remove (what the parent names has not been read yet)") {
 		t.Errorf("n's status with the parent not read: %q", line)
+	}
+}
+
+// What follows the watch counts from the word, not from when the step's wait
+// is next read: that read waits until every voting member holds the step, and
+// the time in between counts. So at the NS watch and at the DS watch.
+func TestTheTTLsAfterTheWordCountFromTheWord(t *testing.T) {
+	r := newLeaverRig(t, "fromword.remove.example.", "agent")
+	r.dsThere = func(seen parentSeen) bool { return !slices.Contains(seen.ds, 2) }
+	r.next() // names
+	r.next() // ns
+	r.next() // its wait
+	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+		t.Fatalf("the word at the NS watch: %v", err)
+	}
+	r.aged(2 * time.Hour) // past the NS TTL before the wait is read again
+	r.next()
+	if !slices.Contains(r.taken(), "confirmers") {
+		t.Fatalf("the NS TTL was not counted from the word: %v, %q", r.taken(), r.conf.thawLine(r.zone))
+	}
+	r.next() // ds
+	r.next() // its wait
+	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+		t.Fatalf("the word at the DS watch: %v", err)
+	}
+	r.aged(3 * time.Hour) // past the DS and DNSKEY TTLs
+	r.next()
+	if !slices.Contains(r.taken(), "dnskey") {
+		t.Errorf("the DS and DNSKEY TTLs were not counted from the word: %v, %q", r.taken(), r.conf.thawLine(r.zone))
+	}
+}
+
+// A word is kept for the transition its watch was read in. A transition
+// activated since, which may watch a step of the same key, keeps none: its
+// watch ends only by a word given for it.
+func TestAWordReadInAnotherTransitionIsNotKept(t *testing.T) {
+	r := newLeaverRig(t, "moved.remove.example.", "agent")
+	r.next() // names
+	r.next() // ns
+	r.next() // its wait
+	step := removalKey("n", "ns")
+	if err := r.store.giveParentWord(r.zone, step, sd(r.n)); err == nil || errors.Is(err, errToldUnchanged) {
+		t.Errorf("a word read in the transition to %d, with the one to %d under way: %v", r.n.Serial, r.v.Serial, err)
+	}
+	if r.store.parentWord(r.zone, step) {
+		t.Fatal("a word read in another transition was kept")
+	}
+	if err := r.store.giveParentWord(r.zone, step, sd(r.v)); err != nil {
+		t.Fatalf("the word in the transition under way: %v", err)
+	}
+	if !r.store.parentWord(r.zone, step) {
+		t.Error("the word in the transition under way was not kept")
+	}
+}
+
+// The watch keeps the transition it was noted in. One activated since takes no
+// step at once, so the earlier one's watch stands until it does, and a word
+// given at it keeps nothing: the new one's step of the same key watches the
+// parent as ever (the reviewer's run of CodeRabbit 4830363038).
+func TestAWordAtAReplacedTransitionsWatchIsNotKept(t *testing.T) {
+	r := newLeaverRig(t, "replaced.remove.example.", "agent")
+	r.toDSStep()
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until the parent no longer serves its DS") {
+		t.Fatalf("the DS watch: %q", line)
+	}
+	w := removalAt(t, 43, "agent", "a,b", "a")
+	r.holdUnjudged(w, time.Now())
+	if err := r.conf.activate(r.zone, Thaw{From: sd(r.v), To: sd(w)}, roleA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.conf.goOnPastParent(r.zone); err == nil {
+		t.Error("the word at the watch of the transition to 42 was taken in the one to 43")
+	}
+	if r.store.parentWord(r.zone, removalKey("n", "ds")) {
+		t.Fatal("the word at the watch of the transition to 42 is kept in the one to 43")
+	}
+	r.v = w
+	for range 3 {
+		r.next()
+	}
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "42->43") || !strings.Contains(line, "until the parent no longer serves its DS") {
+		t.Errorf("the DS step of the transition to 43: %q", line)
 	}
 }
 

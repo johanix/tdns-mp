@@ -183,7 +183,7 @@ func (l leaver) steps(p planView) []plannedStep {
 		},
 	}
 	if l.servers {
-		names.ready = func(conf *Config, zone string) string {
+		names.ready = func(conf *Config, zone string, _ SerialDigest) string {
 			if _, ok := conf.parentNow(zone); !ok {
 				return "until the parent's NS RRset is known"
 			}
@@ -215,8 +215,8 @@ func (l leaver) steps(p planView) []plannedStep {
 				}
 				logRemovalStep(zone, id, "2 (its NS)", "")
 			},
-			wait: func(conf *Config, zone string, _ heldStep) string {
-				return conf.removalNSWait(zone, label, id, agentNS)
+			wait: func(conf *Config, zone string, h heldStep) string {
+				return conf.removalNSWait(zone, label, id, agentNS, h.of)
 			},
 		})
 		if l.signers {
@@ -239,15 +239,15 @@ func (l leaver) steps(p planView) []plannedStep {
 				held.DSSigners = withoutProvider(held.DSSigners, label)
 				return held
 			},
-			ready: func(conf *Config, zone string) string {
-				return conf.removalDSLook(zone, removalKey(label, "ds"))
+			ready: func(conf *Config, zone string, in SerialDigest) string {
+				return conf.removalDSLook(zone, removalKey(label, "ds"), in)
 			},
 			start: func(conf *Config, zone string) {
 				askWithdrawal(conf, zone, Withdraw{Provider: id, RRtype: "CDS"})
 				logRemovalStep(zone, id, "3 (its DS)", "")
 			},
-			wait: func(conf *Config, zone string, _ heldStep) string {
-				return conf.removalDSWait(zone, label, id)
+			wait: func(conf *Config, zone string, h heldStep) string {
+				return conf.removalDSWait(zone, label, id, h.of)
 			},
 		}, plannedStep{
 			key: removalKey(label, "dnskey"), what: head + ", step 4 (its DNSKEY)", provider: id, keys: true,
@@ -756,8 +756,9 @@ func (b *reconcileBook) stepTaken(zone string) {
 // parent names the stored names, and from then the longer of the two ways a
 // resolver can still reach the provider: the parent's NS TTL plus
 // parent-publish-delay, and the zone's NS TTL plus the propagation delay. The
-// leader's operator's word ends the watch, not what follows it. "" once passed.
-func (conf *Config) removalNSWait(zone, label, id string, agentNS bool) string {
+// leader's operator's word ends the watch, not what follows it; in is the
+// transition the step is of. "" once passed.
+func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in SerialDigest) string {
 	if agentNS && !conf.removalWithdrawn(zone, id, "NS") {
 		return "for the withdrawal of its NS to be confirmed"
 	}
@@ -768,10 +769,10 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool) string {
 	seen, ok := conf.parentNow(zone)
 	if !ok && !word {
 		conf.askStepSync(zone, "a removal's NS step")
-		rb.watches(key, step)
-		return "until the parent's NS RRset is known"
+		rb.watches(key, step, in)
+		return "until the parent's NS RRset is known" + conf.parentRefusalNote(zone, id, step)
 	}
-	wait := "ns " + label
+	wait := step // keyed by the step, so that the word starts it (goOnPastParent)
 	rm, _ := conf.InternalMp.Instructions.removal(zone, label, "")
 	var named []string
 	for _, n := range rm.NSNames {
@@ -783,7 +784,7 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool) string {
 	if len(named) > 0 && !word {
 		conf.askStepSync(zone, "a removal's NS step")
 		rb.forgetWait(key, wait)
-		rb.watches(key, step)
+		rb.watches(key, step, in)
 		text := "until the parent no longer names " + strings.Join(named, ", ")
 		if !agentNS && slices.ContainsFunc(named, func(n string) bool { return slices.Contains(zoneNames, canonicalName(n)) }) {
 			text += " (the owner's NS RRset still names it)"
@@ -793,7 +794,7 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool) string {
 		}))
 		return removalWaitSaid(conf, zone, id, "2 (its NS)", text+conf.parentRefusalNote(zone, id, step))
 	}
-	rb.watches(key, "")
+	rb.watches(key, "", SerialDigest{})
 	delay, largest := conf.delegationNotifyWait(zone)
 	publish := parentPublishDelayFor(conf.MpConfig())
 	since := rb.sinceFirst(key, wait, time.Now())
@@ -815,12 +816,13 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool) string {
 // removalDSLook holds the DS step until the parent has been read. Its CDS goes
 // with the step, and a parent can drop its DS at once: unread until then, that DS
 // would read as never there. A signer that serves nothing has no step before this
-// one that reads the parent. The leader's operator's word goes on past it.
-func (conf *Config) removalDSLook(zone, step string) string {
+// one that reads the parent. The leader's operator's word goes on past it; in is
+// the transition the step is of, kept with the watch as the waits keep it.
+func (conf *Config) removalDSLook(zone, step string, in SerialDigest) string {
 	if _, ok := conf.parentNow(zone); ok || conf.InternalMp.Instructions.parentWord(zone, step) {
 		return ""
 	}
-	conf.InternalMp.reconciles.watches(canonicalName(zone), step)
+	conf.InternalMp.reconciles.watches(canonicalName(zone), step, in)
 	return "until the parent's DS RRset is known"
 }
 
@@ -832,8 +834,9 @@ func (conf *Config) removalDSLook(zone, step string) string {
 // telling it does not serve it, the step ends at once. With a server that has not
 // told, or none of its KSKs held here, what is left cannot be read: an hour plus
 // the delay, and with its KSKs not held the watch goes by dsLeft. The leader's
-// operator's word ends the watch, not what follows it. "" once passed.
-func (conf *Config) removalDSWait(zone, label, id string) string {
+// operator's word ends the watch, not what follows it; in is the transition the
+// step is of. "" once passed.
+func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) string {
 	if !conf.removalWithdrawn(zone, id, "CDS") {
 		return "for the withdrawal of its CDS to be confirmed"
 	}
@@ -844,10 +847,10 @@ func (conf *Config) removalDSWait(zone, label, id string) string {
 	seen, ok := conf.parentNow(zone)
 	if !ok && !word {
 		conf.askStepSync(zone, "a removal's DS step")
-		rb.watches(key, step)
-		return "until the parent's DS RRset is known"
+		rb.watches(key, step, in)
+		return "until the parent's DS RRset is known" + conf.parentRefusalNote(zone, id, step)
 	}
-	wait := "ds " + id
+	wait := step // keyed by the step, so that the word starts it (goOnPastParent)
 	theirs, keysHeld := leaverDS(conf, zone, id)
 	gone := func(one parentSeen) bool {
 		if keysHeld {
@@ -858,11 +861,11 @@ func (conf *Config) removalDSWait(zone, label, id string) string {
 	if !word && !gone(seen) {
 		conf.askStepSync(zone, "a removal's DS step")
 		rb.forgetWait(key, wait)
-		rb.watches(key, step)
+		rb.watches(key, step, in)
 		text := behindSaid(seen.behind(parentSeen.toldDS, func(one parentSeen) bool { return !gone(one) }))
 		return removalWaitSaid(conf, zone, id, "3 (its DS)", "until the parent no longer serves its DS"+text+conf.parentRefusalNote(zone, id, step))
 	}
-	rb.watches(key, "")
+	rb.watches(key, "", SerialDigest{})
 	ttl := removalTTLUnknown
 	outcome, said := "ds-seen", "for the DS TTL"
 	switch {
@@ -1012,11 +1015,13 @@ func removalTime(t time.Time) string { return t.UTC().Format("2006-01-02 15:04")
 // warns, past leaving-timeout.
 const refusalWarnEvery = time.Hour
 
-// watches notes the step held that watches the parent, "" for none.
-func (b *reconcileBook) watches(zone, step string) {
+// watches notes the step held that watches the parent, "" for none, and the
+// transition in that the step is of.
+func (b *reconcileBook) watches(zone, step string, in SerialDigest) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.zone(zone).watching = step
+	zr := b.zone(zone)
+	zr.watching, zr.watchedIn = step, in
 }
 
 // parentRefusalNote is what a watch on the parent adds to the step's status
@@ -1054,8 +1059,11 @@ func (b *reconcileBook) warnDue(zone string, now time.Time) bool {
 }
 
 // giveParentWord keeps the leader's operator's word for a step's watch, the
-// zone named in any case.
-func (s *InstructionStore) giveParentWord(zone, step string) error {
+// zone named in any case, in the transition to active, the one the watch was
+// noted in (watches). A step's key names no transition, so a word for
+// another's keeps nothing: that one's watch would end with no word given for
+// it.
+func (s *InstructionStore) giveParentWord(zone, step string, active SerialDigest) error {
 	s.mu.Lock()
 	name, _ := s.zoneLocked(zone)
 	s.mu.Unlock()
@@ -1063,6 +1071,9 @@ func (s *InstructionStore) giveParentWord(zone, step string) error {
 		return fmt.Errorf("zone %s: no serials kept", zone)
 	}
 	return s.update(name, func(z *zoneSerials) error {
+		if z.Active == nil || z.Active.SerialDigest != active {
+			return fmt.Errorf("zone %s: the transition to serial %d is no longer the one under way", zone, active.Serial)
+		}
 		if !z.reconciling() || slices.Contains(z.ParentWords, step) {
 			return errToldUnchanged
 		}
@@ -1090,16 +1101,23 @@ func (s *InstructionStore) parentWord(zone, step string) bool {
 func (conf *Config) goOnPastParent(zone string) (string, error) {
 	rb := &conf.InternalMp.reconciles
 	key := canonicalName(zone)
+	// the watch with its transition: one activated since keeps no word,
+	// though it has taken no step yet, which ends the watch (stepTaken)
 	rb.mu.Lock()
-	step := rb.zone(key).watching
+	zr := rb.zone(key)
+	step, active := zr.watching, zr.watchedIn
 	rb.mu.Unlock()
 	if step == "" {
 		return "", fmt.Errorf("no removal's step here watches the parent of zone %s", zone)
 	}
-	if err := conf.InternalMp.Instructions.giveParentWord(zone, step); err != nil && !errors.Is(err, errToldUnchanged) {
+	if err := conf.InternalMp.Instructions.giveParentWord(zone, step, active); err != nil && !errors.Is(err, errToldUnchanged) {
 		return "", fmt.Errorf("zone %s: the word for step %q could not be kept: %w", zone, step, err)
 	}
-	rb.watches(key, "")
+	rb.watches(key, "", SerialDigest{})
+	// what follows the watch counts from the word (decision 110): the step's
+	// wait is next read only once every voting member holds the step
+	rb.forgetWait(key, step)
+	rb.sinceFirst(key, step, time.Now())
 	seen, _ := conf.parentNow(zone)
 	lg.Warn("the leader's operator gave the word: a removal's step no longer watches the parent", "zone", zone, "step", step, "parent_ns", seen.ns, "parent_ds", seen.ds)
 	conf.askThaw(zone)
