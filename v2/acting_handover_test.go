@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/johanix/tdns-transport/v2/transport"
+	tdns "github.com/johanix/tdns/v2"
 	"github.com/johanix/tdns/v2/core"
 	"github.com/miekg/dns"
 )
@@ -364,6 +366,94 @@ func TestAForgetHandsOverWithReset(t *testing.T) {
 	if h := handoverIn(t, q.take()).update.Acting; !h.Reset || h.Serial != 2 {
 		t.Errorf("after the forget the agent hands %+v, want serial 2 marked reset", h)
 	}
+}
+
+// HSYNCPARAM dropped after a serial that gives no role, or that lists one
+// provider, ends the zone's serials (design 7), and the end is told to the
+// combiner and the signer as the operator's forget is: a part that holds the
+// old serial takes the hand-over of the HSYNC3 records alone that follows,
+// though its serial is 0 (#383). An older serial handed with HSYNCPARAM is
+// still refused (TestAnOlderHandOverIsRefusedWithWhatIsHeld).
+func TestTheEndOfTheSerialsIsToldToBothParts(t *testing.T) {
+	asMPDaemon(t, AppTypeMPAgent)
+	for name, records := range map[string][]string{
+		"no role given": actRecords(`serial="7" nsmgmt="agent"`),
+		"one provider":  {`3600 IN HSYNC3 ON alpha agent.alpha.example. .`, `3600 IN HSYNCPARAM serial="7" servers="alpha" signers="alpha"`},
+	} {
+		zone := strings.ReplaceAll(name, " ", "-") + ".end.acting.example."
+		conf := &Config{Config: &tdns.Config{}}
+		conf.SetMpConfig(&MultiProviderConf{Role: "agent", Identity: actUs})
+		s := newStore(t)
+		withStore(t, s)
+		conf.InternalMp.Instructions = s
+		combiner, cq := newTestTracker()
+		signer, sq := signerTracker(t)
+		conf.InternalMp.Handover, conf.InternalMp.SignerHandover = combiner, signer
+		atCombiner, atSigner := partStore(t), partStore(t)
+
+		// serial 7 is the active serial, and both parts hold it
+		mpzd := instrTestZone(t, zone, records...)
+		conf.noteInstructions(mpzd)
+		apex, _ := mpzd.OwnerForAnalysis(zone)
+		if in, err := ReadInstructions(apex); err != nil || s.Know(zone, sd(in), nil, false) != nil {
+			t.Fatalf("%s: serial 7 is not made known: %v", name, err)
+		}
+		conf.handOverToParts(zone)
+		seven := handoverIn(t, cq.take())
+		toSigner := handoverIn(t, signerSent(t, sq, 1)).update.Acting
+		if seven.update.Acting.Serial != 7 || toSigner.Serial != 7 {
+			t.Fatalf("%s: the parts are handed %s and %s, want 7", name, seven.update.Acting, toSigner)
+		}
+		for part, ps := range map[string]*actingStore{"combiner": atCombiner, "signer": atSigner} {
+			if _, _, err := ps.take(seven.update.Acting, actUs); err != nil {
+				t.Fatalf("%s: the %s refused serial 7: %v", name, part, err)
+			}
+		}
+		combiner.confirmation(seven.distID, transport.ConfirmSuccess, nil, nil)
+		signer.learned(zone, toSigner)
+
+		// HSYNCPARAM dropped: the serials end, and the parts are handed
+		// the records alone, marked reset
+		setApex(t, mpzd, core.TypeHSYNCPARAM)
+		conf.noteInstructions(mpzd)
+		if s.keeps(zone) {
+			t.Fatalf("%s: the serials did not end: %s", name, status(t, s, zone).Line())
+		}
+		conf.handOverToParts(zone)
+		handed := map[string]*ActingHandover{
+			"combiner": handoverIn(t, cq.take()).update.Acting,
+			"signer":   handoverIn(t, signerSent(t, sq, 1)).update.Acting,
+		}
+		for part, ps := range map[string]*actingStore{"combiner": atCombiner, "signer": atSigner} {
+			h := handed[part]
+			if h.Serial != 0 || len(h.Records) == 0 || !h.Reset {
+				t.Errorf("%s: the %s is handed serial %d, %d records, reset %v; want serial 0, the HSYNC3 records, reset", name, part, h.Serial, len(h.Records), h.Reset)
+				continue
+			}
+			unmarked := *h
+			unmarked.Reset = false
+			if _, _, err := ps.take(&unmarked, actUs); !errors.Is(err, errHandoverOlder) {
+				t.Errorf("%s: the %s takes the records alone unmarked over serial 7 (%v): the test does not tell", name, part, err)
+			}
+			if _, _, err := ps.take(h, actUs); err != nil {
+				t.Errorf("%s: the %s that holds serial 7 refused the records alone after the end of the serials: %v", name, part, err)
+			}
+			if held, ok := ps.get(zone); !ok || held.handover.Serial != 0 || !held.handover.Reset {
+				t.Errorf("%s: the %s acts by %s, want the records alone", name, part, held.handover)
+			}
+		}
+	}
+}
+
+// partStore is a part's store of hand-overs, in memory, apart from the
+// daemon's.
+func partStore(t *testing.T) *actingStore {
+	t.Helper()
+	s, err := loadActingStore(nil)
+	if err != nil {
+		t.Fatalf("loadActingStore: %v", err)
+	}
+	return s
 }
 
 // The order key: the active serial by RFC 1982, then the newest, a step of
