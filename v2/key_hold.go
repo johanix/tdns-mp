@@ -867,15 +867,20 @@ func (conf *Config) signingKeyCached(zone ZoneName) bool {
 }
 
 // releaseKeyHold asks for the sync held for the zone's key, when the key's
-// hold is over. The catch-up's hold, if any, keeps it owed. Called outside
-// every lock of the tracker's.
+// hold is over, or while it stands when that sync can go by NOTIFY
+// (owedSyncTakesNotify). The catch-up's hold, if any, keeps it owed. Called
+// outside every lock of the tracker's.
 func (conf *Config) releaseKeyHold(ctx context.Context, zone ZoneName) {
+	msg := "the zone's SIG(0) key is held and bootstrapped, asking for the sync that waited"
 	if why := conf.keyHoldReason(ctx, zone); why != "" {
-		return
+		if !conf.owedSyncTakesNotify(ctx, zone) {
+			return
+		}
+		msg = "the parent gives a NOTIFY target, which needs no key: asking for the sync that waited for the zone's SIG(0) key"
 	}
 	if t := conf.InternalMp.CatchUp; t != nil {
 		if t.releaseKeyOwed(zone) {
-			lgAgent.Info("the zone's SIG(0) key is held and bootstrapped, asking for the sync that waited", "zone", zone)
+			lgAgent.Info(msg, "zone", zone)
 			t.askOwed(ctx, zone)
 		}
 		return
@@ -887,9 +892,31 @@ func (conf *Config) releaseKeyHold(ctx context.Context, zone ZoneName) {
 	delete(b.owed, canonZone(zone))
 	b.mu.Unlock()
 	if owed {
-		lgAgent.Info("the zone's SIG(0) key is held and bootstrapped, asking for the sync that waited", "zone", zone)
+		lgAgent.Info(msg, "zone", zone)
 		conf.askOwedDelegationSync(ctx, zone)
 	}
+}
+
+// owedSyncTakesNotify: a sync is owed for the zone's key, and the parent gives
+// a NOTIFY target now. That sync needs no key (holdForZoneKey), though its own
+// look found no target, or failed, and nothing else looks again while the
+// key's hold stands: retestKeyHolds asks here every 30 s.
+func (conf *Config) owedSyncTakesNotify(ctx context.Context, zone ZoneName) bool {
+	owed := slices.ContainsFunc(conf.InternalMp.CatchUp.keyOwedZones(), func(z ZoneName) bool {
+		return core.EqualNames(string(z), string(zone))
+	})
+	if !owed {
+		b := &conf.InternalMp.keyPolls
+		b.mu.Lock()
+		b.init()
+		owed = b.owed[canonZone(zone)]
+		b.mu.Unlock()
+	}
+	if !owed {
+		return false
+	}
+	mpzd, ok := Zones.Get(string(zone))
+	return ok && mpzd != nil && parentNotifyTarget(ctx, conf, mpzd.ZoneData) != nil
 }
 
 // retestKeyHolds releases every key hold that is over: the backstop, from

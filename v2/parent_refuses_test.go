@@ -196,6 +196,48 @@ func TestASendHeldByTheKeyWithNoNotifyTargetSendsNoUpdate(t *testing.T) {
 	}
 }
 
+// The look for a NOTIFY target can fail while the parent refuses the zone's
+// key: the sync is owed for the key. The refusal stands, but a NOTIFY needs no
+// key, so the retest asks for that sync once the parent gives a target again,
+// and no UPDATE goes with the key.
+func TestASyncOwedWhenTheNotifyLookFailedIsAskedForOnceATargetIsFound(t *testing.T) {
+	saved := parentNotifyTarget
+	t.Cleanup(func() { parentNotifyTarget = saved })
+	r := newKeyHoldRig(t, "notify.later.example.")
+	tdns.UpdateParentState(r.mpzd.KeyDB, string(r.zone), r.key.keyid, edns0.KeyStateRefused)
+	var found atomic.Bool
+	var looks atomic.Int32
+	parentNotifyTarget = func(context.Context, *Config, *tdns.ZoneData) *tdns.DsyncTarget {
+		looks.Add(1)
+		if found.Load() {
+			return &tdns.DsyncTarget{}
+		}
+		return nil
+	}
+	if got := r.explicit(t); !strings.Contains(got.Msg, "waits for the zone's SIG(0) key") {
+		t.Fatalf("the explicit sync's answer: %q", got.Msg)
+	}
+	if !r.keyOwed() {
+		t.Fatal("the sync held is not owed for the key")
+	}
+	r.conf.retestKeyHolds(r.ctx)
+	if !r.keyOwed() {
+		t.Fatal("the retest released the sync with no NOTIFY target")
+	}
+	found.Store(true)
+	before := looks.Load()
+	r.conf.retestKeyHolds(r.ctx)
+	if r.keyOwed() {
+		t.Error("the sync is still owed for the key with a NOTIFY target given")
+	}
+	// the retest's look, and the syncher's at the hold
+	waitUntil(t, "the sync was not asked for\n"+r.log.String(), func() bool { return looks.Load() >= before+2 })
+	time.Sleep(200 * time.Millisecond)
+	if n := r.parent.updatesSeen(); n != 0 {
+		t.Errorf("%d UPDATEs reached a parent that refuses the key", n)
+	}
+}
+
 // A parent that takes both: a NOTIFY needs no key, so the sync is not held. It
 // goes alone: no UPDATE signed with the refused key goes first, though the parent
 // takes UPDATE, and nothing is owed for the key.
