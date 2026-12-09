@@ -152,9 +152,9 @@ func TestTheDelegationSyncFollowsHSYNCPARAM(t *testing.T) {
 		{"no parentsync key: the owner's", nil, false, false},
 		{"the agents once more", &parentSyncAgent, false, true},
 		// no HSYNCPARAM is no intent (the project owner, 2026-11-06): the
-		// copy gives no parameters, and the owner syncs. This rig keeps no
-		// serials; the store's end of them is
-		// TestNoHSYNCPARAMEndsTheSerialsOfAZoneThatGivesNoRole's
+		// copy gives no parameters, and the owner syncs. The active serial
+		// lists one provider, so the store ends the serials (design 7;
+		// TestNoHSYNCPARAMEndsTheSerialsOfAZoneThatGivesNoRole)
 		{"no HSYNCPARAM: no intent, the owner's", nil, true, false},
 	}
 	for _, s := range steps {
