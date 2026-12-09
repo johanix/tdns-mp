@@ -501,7 +501,9 @@ func TestTheTTLsAfterTheWordCountFromTheWord(t *testing.T) {
 
 // The TTLs after the word count from the word in memory only: a restart
 // restarts the wait of a step held by the word, from the first look after it.
-// The step waits longer, never less (CodeRabbit on #363).
+// The step waits longer than from the word, unless the parent serves a lower
+// TTL after the restart: the largest TTL served is not kept across a restart
+// either (CodeRabbit on #363).
 func TestARestartAfterTheWordRestartsTheTTLWait(t *testing.T) {
 	r := newLeaverRig(t, "wordwait.remove.example.", "agent")
 	r.served(parentSeen{ns: r.parent.ns, nsTTL: 7200, ds: r.parent.ds, dsTTL: 900})
