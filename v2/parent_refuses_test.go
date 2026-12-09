@@ -734,6 +734,45 @@ func TestTheWordEndsOnlyTheWatchItWasGivenAt(t *testing.T) {
 	}
 }
 
+// A wait counts from its own transition's start. A replacement transition's
+// step of the same key starts its wait at its first look where the record is
+// gone, not at the word given in the transition before (CodeRabbit
+// 4859568766).
+func TestAReplacementTransitionCountsItsOwnWait(t *testing.T) {
+	r := newLeaverRig(t, "ownwait.remove.example.", "agent")
+	r.toDSStep()
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until the parent no longer serves its DS") {
+		t.Fatalf("the DS watch: %q", line)
+	}
+	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+		t.Fatalf("the word at the DS watch: %v", err)
+	}
+	r.aged(3 * time.Hour) // past the DS and DNSKEY TTLs from the word
+	w := removalAt(t, 43, "agent", "a,b", "a")
+	r.holdUnjudged(w, time.Now())
+	if err := r.conf.activate(r.zone, Thaw{From: sd(r.v), To: sd(w)}, roleA); err != nil {
+		t.Fatal(err)
+	}
+	r.v = w
+	// n's DS gone
+	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1}, dsTTL: 900})
+	r.next() // names
+	r.next() // ds
+	r.next() // its wait
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "42->43") || !strings.Contains(line, "for the DS and DNSKEY TTLs until") {
+		t.Fatalf("the DS step of the transition to 43: %q", line)
+	}
+	r.next()
+	if slices.Contains(r.taken(), "dnskey") {
+		t.Fatalf("the transition to 43 counted its DS wait from the word given in the one to 42: %v", r.taken())
+	}
+	r.aged(3 * time.Hour)
+	r.next()
+	if !slices.Contains(r.taken(), "dnskey") {
+		t.Errorf("the DS step of the transition to 43 did not end after its own wait: %v, %q", r.taken(), r.conf.thawLine(r.zone))
+	}
+}
+
 // The operator may name the zone in any case: the word is kept all the same,
 // and the turn it asks for comes.
 func TestTheWordIsKeptWhateverCaseTheZoneIsNamedIn(t *testing.T) {

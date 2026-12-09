@@ -540,6 +540,10 @@ func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 	return seen, !seen.at.IsZero()
 }
 
+// waitOf is the book's name of a step's wait in the transition in: a step of
+// the same key in another transition counts from its own start.
+func waitOf(step string, in SerialDigest) string { return step + " " + in.String() }
+
 // sinceFirst is when the zone's named wait was first asked of here, now if
 // never: a wait whose start is not known starts now (S17b).
 func (b *reconcileBook) sinceFirst(zone, wait string, now time.Time) time.Time {
@@ -560,14 +564,15 @@ func (b *reconcileBook) sinceFirst(zone, wait string, now time.Time) time.Time {
 // restart: the word was given on what the parent served then, and with the
 // parent not read since, a TTL it served then is not known now. The step
 // watches until the parent is read again, or until the word is given again.
-func (b *reconcileBook) unsure(zone, step string) bool {
+// wait is the step's (waitOf).
+func (b *reconcileBook) unsure(zone, wait string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	zr := b.zones[zone]
 	if zr == nil {
 		return true
 	}
-	_, counting := zr.since[step]
+	_, counting := zr.since[wait]
 	return !counting
 }
 
@@ -695,12 +700,12 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 	step := removalKey(label, "ns")
 	word := conf.InternalMp.Instructions.parentWord(zone, step)
 	seen, ok := conf.parentNow(zone)
-	if !ok && (!word || rb.unsure(key, step)) {
+	wait := waitOf(step, in) // keyed by the step and its transition, so that the word starts it (goOnPastParent)
+	if !ok && (!word || rb.unsure(key, wait)) {
 		conf.askStepSync(zone, "a removal's NS step")
 		rb.watches(key, step, in)
 		return "until the parent's NS RRset is known" + conf.parentRefusalNote(zone, id, step)
 	}
-	wait := step // keyed by the step, so that the word starts it (goOnPastParent)
 	rm, _ := conf.InternalMp.Instructions.removal(zone, label, "")
 	var named []string
 	for _, n := range rm.NSNames {
@@ -749,12 +754,12 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	step := removalKey(label, "ds")
 	word := conf.InternalMp.Instructions.parentWord(zone, step)
 	seen, ok := conf.parentNow(zone)
-	if !ok && (!word || rb.unsure(key, step)) {
+	wait := waitOf(step, in) // keyed by the step and its transition, so that the word starts it (goOnPastParent)
+	if !ok && (!word || rb.unsure(key, wait)) {
 		conf.askStepSync(zone, "a removal's DS step")
 		rb.watches(key, step, in)
 		return "until the parent's DS RRset is known" + conf.parentRefusalNote(zone, id, step)
 	}
-	wait := step // keyed by the step, so that the word starts it (goOnPastParent)
 	if !word && !dsLeft(conf, zone, seen) {
 		conf.askStepSync(zone, "a removal's DS step")
 		rb.forgetWait(key, wait)
@@ -961,8 +966,8 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 	rb.unwatch(key, step, active)
 	// what follows the watch counts from the word (decision 110): the step's
 	// wait is next read only once every voting member holds the step
-	rb.forgetWait(key, step)
-	rb.sinceFirst(key, step, time.Now())
+	rb.forgetWait(key, waitOf(step, active))
+	rb.sinceFirst(key, waitOf(step, active), time.Now())
 	seen, _ := conf.parentNow(zone)
 	lg.Warn("the leader's operator gave the word: a removal's step no longer watches the parent", "zone", zone, "step", step, "parent_ns", seen.ns, "parent_ds", seen.ds)
 	conf.askThaw(zone)
