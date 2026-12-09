@@ -493,6 +493,7 @@ type zoneReconcile struct {
 	watching  string       // the step held, while it watches the parent: its key (goOnPastParent)
 	watchedIn SerialDigest // the transition that step is of
 	warnedAt  time.Time
+	lookWord  map[string]bool // by step: its look last passed by the word, the parent not read (removalDSLook)
 }
 
 func (b *reconcileBook) zone(zone string) *zoneReconcile {
@@ -518,6 +519,13 @@ func (b *reconcileBook) sayOnce(zone, key string) bool {
 	}
 	zr.said[key] = true
 	return true
+}
+
+// unsay takes back the zone's mark keyed by key: what it marked is not done.
+func (b *reconcileBook) unsay(zone, key string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.zone(zone).said, key)
 }
 
 // noLeader keeps since when the zone has reconciled here with no leader: none
@@ -618,8 +626,8 @@ func (conf *Config) reconcileTurn(zone string, now time.Time) {
 	}
 	// a new leader, that did not take the removal's first step, owes the roll
 	// of the zone's key all the same (S17b)
-	if len(in.removals) > 0 && conf.InternalMp.reconciles.sayOnce(key, removalRollOwed) {
-		oweRemovalRoll(conf, ZoneName(in.name))
+	if len(in.removals) > 0 && conf.InternalMp.reconciles.sayOnce(key, removalRollOwed) && !oweRemovalRoll(conf, ZoneName(in.name)) {
+		conf.InternalMp.reconciles.unsay(key, removalRollOwed) // owed again at the next turn
 	}
 	for _, id := range v.excuse {
 		if err := s.excuse(in.name, id); err == nil {
@@ -845,7 +853,8 @@ func (conf *Config) stepWaits(in reconcileInputs, told map[string]toldStamp, vot
 		}
 	}
 	for _, r := range removals {
-		if !isAmong(votersV, AgentId(r.Identity)) {
+		// nor once the removal's names step keeps its removal
+		if !isAmong(votersV, AgentId(r.Identity)) && zoneStanding(in.active.Reading, r.Identity) != standingAuditor {
 			leaving[canonicalName(r.Identity)] = true
 		}
 	}
