@@ -9,6 +9,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -173,6 +174,44 @@ func TestADSTTLNeverSeenIsAnHourAndTheDelay(t *testing.T) {
 	r.next()
 	if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
 		t.Errorf("its DNSKEY did not go after them: %v, steps %v", r.withdrawals, r.taken())
+	}
+}
+
+// A DS served with TTL 0 has a TTL seen, 0, also once it is gone: the step waits
+// the delay alone, not the hour that stands for a TTL never seen (CodeRabbit on
+// #373).
+func TestADSTTLOfZeroServedIsATTLSeen(t *testing.T) {
+	seen, err := parentAtEveryServer([]string{parentA}, func(_ string, rrtype uint16) ([]dns.RR, error) {
+		if rrtype == dns.TypeNS {
+			return []dns.RR{&dns.NS{Hdr: dns.RR_Header{Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 600}, Ns: "ns1.a.example."}}, nil
+		}
+		return []dns.RR{&dns.DS{Hdr: dns.RR_Header{Rrtype: dns.TypeDS, Class: dns.ClassINET}, KeyTag: 2, Algorithm: 15, DigestType: dns.SHA256, Digest: "0002"}}, nil
+	})
+	if err != nil || seen.dsTTL != 0 || !seen.dsTTLKnown() {
+		t.Fatalf("a DS served at TTL 0: TTL %d, known %v, err %v", seen.dsTTL, seen.dsTTLKnown(), err)
+	}
+	logs := captureLog(t)
+	r := newSweepRig(t, "dszero.remove.example.")
+	r.toDSStep()
+	r.newLook()
+	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{2}, dsServed: true})
+	r.next()
+	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, dsTold: true}) // no DS at all
+	r.next()
+	for _, term := range []string{"outcome=ds-seen", "parent_ds_ttl=0s", "ttl_seen=true"} {
+		if !strings.Contains(logs.String(), term) {
+			t.Errorf("no %s in the log", term)
+		}
+	}
+	r.aged(4 * time.Minute) // within the delay
+	r.next()
+	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Fatalf("its DNSKEY went within the delay: %v", r.withdrawals)
+	}
+	r.aged(2 * time.Minute)
+	r.next()
+	if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Errorf("its DNSKEY did not go after the TTL of 0 and the delay: %v, steps %v", r.withdrawals, r.taken())
 	}
 }
 
@@ -564,6 +603,47 @@ func TestTheWordAtTheLookKeepsTheHour(t *testing.T) {
 	}
 }
 
+// The word given at the DS step's look, the parent not read, and a parent that
+// drops the leaver's DS with its CDS and then answers at every server: what it
+// served before the CDS went was never read, so the hour stays. A look that read
+// the parent before the CDS went keeps the step's end at once
+// (TestALeaversDSNeverSeenEndsTheStepAtOnce; CodeRabbit on #373).
+func TestTheWordAtTheLookWithTheParentReadOnlyAfterKeepsTheHour(t *testing.T) {
+	logs := captureLog(t)
+	r := newLeaverRigAt(t, "lookread.remove.example.", removalAt(t, 41, "agent", "a,b", "a,n"), removalAt(t, 42, "agent", "a,b", "a"),
+		parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1, 2}, dsTTL: 120, dsTold: true})
+	r.newLook()
+	r.parentErr = errors.New("no answer")
+	for range 3 {
+		r.next()
+		r.served(r.parent)
+	}
+	r.confirmed = true
+	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+		t.Fatal(err)
+	}
+	r.next()
+	if !slices.Contains(r.withdrawals, "n.role.example CDS") {
+		t.Fatalf("the step was not taken at the word: %v, steps %v", r.withdrawals, r.taken())
+	}
+	r.parentErr = nil
+	r.served(parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1}, dsTTL: 120, dsTold: true})
+	for range 3 {
+		r.next()
+	}
+	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") || strings.Contains(logs.String(), "outcome=never-seen") {
+		t.Fatalf("its DNSKEY went at once, the parent read only after its CDS went: %v", r.withdrawals)
+	}
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "for the hour, as the parent was not read before its CDS went, until ") {
+		t.Errorf("the status: %q", line)
+	}
+	r.aged(66 * time.Minute)
+	r.next()
+	if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Errorf("its DNSKEY did not go after the hour and the delay: %v, steps %v", r.withdrawals, r.taken())
+	}
+}
+
 // leaverDS on real keys, by the same matching as dsLeft, of a provider's that told
 // them and of this agent's own signer's.
 func TestLeaverDSMatchesAsDSLeftDoes(t *testing.T) {
@@ -936,6 +1016,97 @@ func TestALookReadsEveryServerThatAnswers(t *testing.T) {
 	}
 	if _, err := parentAtEveryServer(nil, ask); err == nil {
 		t.Error("no server gave a look")
+	}
+}
+
+// truncatingParent serves zone's NS RRset over UDP, and its DS RRset truncated
+// with no DS over UDP. Over TCP the DS reply is ds, a NODATA with the parent's
+// SOA when ds is empty, or truncated again when tcpTruncated.
+func truncatingParent(t *testing.T, zone string, ds []string, tcpTruncated bool) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	pc, err := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", port))
+	if err != nil {
+		ln.Close()
+		t.Fatalf("listen udp on the tcp port: %v", err)
+	}
+	rr := func(s string) dns.RR {
+		got, err := dns.NewRR(s)
+		if err != nil {
+			t.Error(err)
+		}
+		return got
+	}
+	serve := func(overTCP bool) dns.HandlerFunc {
+		return func(w dns.ResponseWriter, q *dns.Msg) {
+			m := new(dns.Msg)
+			m.SetReply(q)
+			switch {
+			case q.Question[0].Qtype == dns.TypeNS:
+				m.Ns = []dns.RR{rr(zone + " 300 IN NS ns1.a.example.")}
+			case !overTCP || tcpTruncated:
+				m.Authoritative, m.Truncated = true, true
+			default:
+				m.Authoritative = true
+				for _, one := range ds {
+					m.Answer = append(m.Answer, rr(zone+" 600 IN DS "+one))
+				}
+				if len(ds) == 0 {
+					m.Ns = []dns.RR{rr("remove.example. 300 IN SOA ns. hostmaster. 1 1 1 1 1")}
+				}
+			}
+			_ = w.WriteMsg(m)
+		}
+	}
+	var started sync.WaitGroup
+	started.Add(2)
+	tcpSrv := &dns.Server{Listener: ln, Handler: serve(true), NotifyStartedFunc: started.Done}
+	udpSrv := &dns.Server{PacketConn: pc, Handler: serve(false), NotifyStartedFunc: started.Done}
+	go func() { _ = tcpSrv.ActivateAndServe() }()
+	go func() { _ = udpSrv.ActivateAndServe() }()
+	started.Wait()
+	t.Cleanup(func() { _ = tcpSrv.Shutdown(); _ = udpSrv.Shutdown() })
+	return ln.Addr().String()
+}
+
+// A DS reply truncated over UDP is asked again over TCP: the truncated reply
+// holds no DS, and read as one it told the leaver's DS was not served. Truncated
+// over TCP as well, the server has not told its DS; a whole reply with none
+// still tells it (CodeRabbit on #373).
+func TestATruncatedDSReplyIsNotReadAsNoDS(t *testing.T) {
+	const zone = "tc.remove.example."
+	const leaver = "2 15 2 " + "bb00000000000000000000000000000000000000000000000000000000000000"
+	ask := func(server string, rrtype uint16) ([]dns.RR, error) { return askParent(zone, server, rrtype) }
+
+	holds := truncatingParent(t, zone, []string{leaver}, false)
+	seen, err := parentAtEveryServer([]string{holds}, ask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(seen.ds, 2) || !seen.dsTold {
+		t.Errorf("the DS over TCP: %v, told %v; want the leaver's DS, told", seen.ds, seen.dsTold)
+	}
+
+	silent := truncatingParent(t, zone, []string{leaver}, true)
+	seen, err = parentAtEveryServer([]string{holds, silent}, ask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seen.dsTold || len(seen.each) != 2 || !seen.each[1].noDS {
+		t.Errorf("truncated over TCP as well: told %v, each %+v; want that server's DS not told", seen.dsTold, seen.each)
+	}
+
+	none := truncatingParent(t, zone, nil, false)
+	seen, err = parentAtEveryServer([]string{none}, ask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seen.ds) != 0 || !seen.dsTold {
+		t.Errorf("a whole reply with no DS: %v, told %v; want none, told", seen.ds, seen.dsTold)
 	}
 }
 

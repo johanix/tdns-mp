@@ -190,6 +190,7 @@ type fetchMark struct {
 	serial uint32
 	at     time.Time
 	since  time.Time // when this agent came to be behind what it is told
+	target uint32    // the highest serial told since then: since starts over only once the copy holds it
 	warned bool      // copyStuck is told of this
 }
 
@@ -751,8 +752,10 @@ func (t *stampTable) toldNameservers(id string) []string {
 	return nil
 }
 
-// othersNameservers are the NS names every other member tells in its beats.
-func (t *stampTable) othersNameservers(id string) []string {
+// othersNameservers are the NS names every other member that tells a stamp of
+// zone (folded) tells in its beats: a beat carries the sender's names whatever
+// zone it serves, and one of another zone alone has none at this one's parent.
+func (t *stampTable) othersNameservers(id, zone string) []string {
 	if t == nil {
 		return nil
 	}
@@ -760,7 +763,7 @@ func (t *stampTable) othersNameservers(id string) []string {
 	defer t.mu.Unlock()
 	var out []string
 	for _, m := range t.kept {
-		if !core.EqualNames(m.Identity, id) {
+		if _, ok := m.Instr[zone]; ok && !core.EqualNames(m.Identity, id) {
 			out = append(out, m.Nameservers...)
 		}
 	}
@@ -945,9 +948,12 @@ func (t *stampTable) fetchIfNewer(zone string, m *memberStamp) {
 	t.mu.Lock()
 	f, seen := t.fetched[zone]
 	due := !seen || CompareSerial(st.Newest, f.serial) > 0 || now.Sub(f.at) >= fetchInterval
-	mark := fetchMark{serial: st.Newest, at: now, since: now}
-	if seen && (!ok || CompareSerial(f.serial, own.highest) > 0) {
+	mark := fetchMark{serial: st.Newest, at: now, since: now, target: st.Newest}
+	if seen && (!ok || CompareSerial(f.target, own.highest) > 0) {
 		mark.since, mark.warned = f.since, f.warned // still behind what it was told
+		if CompareSerial(f.target, st.Newest) > 0 {
+			mark.target = f.target // a lower serial told later does not lower it
+		}
 	}
 	stuck := due && !mark.warned && now.Sub(mark.since) >= copyStuckAfter
 	mark.warned = mark.warned || stuck

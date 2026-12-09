@@ -518,15 +518,18 @@ func makePublishedKey(kdb *tdns.KeyDB, zone ZoneName, alg uint8, creator string)
 // under way: a removal's obligation, not a gate (design 5.2, plan S17b). The
 // passes make the new key, on the roll's own schedule, and find whether the
 // zone uses a key at all. An agent that loses the lead ends it (endRollHere),
-// and the new leader owes its own.
-func (conf *Config) oweRoll(zone ZoneName) {
+// and the new leader owes its own. It reports whether the debt is kept: one
+// that is not is owed again at the next turn.
+func (conf *Config) oweRoll(zone ZoneName) bool {
 	// the debt first: it outlives this agent's lead and its roll
+	kept := true
 	if err := conf.InternalMp.Instructions.noteRollDebt(string(zone), time.Now(), time.Time{}); err != nil {
 		lgAgent.Error("the roll owed could not be kept with the zone's serials", "zone", zone, "err", err)
+		kept = false
 	}
 	kdb := conf.zoneKeyDB(zone)
 	if kdb == nil {
-		return
+		return kept
 	}
 	err := conf.keySetupLocked(zone, func() error {
 		if r, err := loadRoll(kdb, zone); err != nil || r != nil {
@@ -536,9 +539,10 @@ func (conf *Config) oweRoll(zone ZoneName) {
 	})
 	if err != nil {
 		lgAgent.Error("the roll a removal owes could not be kept", "zone", zone, "err", err)
-		return
+		return kept
 	}
 	lgAgent.Info("rolling the zone's SIG(0) key", "zone", zone, "phase", rollOwed)
+	return kept
 }
 
 // rollDebtTurn is the zone's owed roll at this agent's turn (plan S17b; the
