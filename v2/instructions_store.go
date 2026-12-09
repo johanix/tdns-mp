@@ -77,10 +77,13 @@ type zoneSerials struct {
 	// noted; ErrorAt nil: nothing was held when it was noted. Conflict is
 	// the digests seen at ErrorAt for "one serial, two digests": the last
 	// maxConflictDigests of them, and ConflictMore counts those dropped.
+	// ErrorFrom is the owner error the hold began with: a later one
+	// overwrites OwnerError, and the hold stays the first one's.
 	OwnerError   string   `json:"owner_error,omitempty"`
 	ErrorAt      *uint32  `json:"error_at,omitempty"`
 	Conflict     []string `json:"conflict,omitempty"`
 	ConflictMore int      `json:"conflict_more,omitempty"`
+	ErrorFrom    string   `json:"error_from,omitempty"`
 	// Step and Sets are the reconciliation's step and the sets the parts
 	// hold at it, each provider by label and identity, as Roles in JSON
 	// (S12): nil at rest, and while this agent holds no step's sets
@@ -459,6 +462,9 @@ func (z *zoneSerials) ownerError(zone, msg string) {
 	if z.OwnerError != msg {
 		lg.Warn("owner error in the zone's instructions", "zone", zone, "error", msg)
 	}
+	if z.OwnerError == "" {
+		z.ErrorFrom = msg
+	}
 	z.OwnerError = msg
 	if z.ErrorAt == nil {
 		if h := z.highest(); h != nil {
@@ -541,16 +547,44 @@ func (s *InstructionStore) Note(zone string, in *Instructions, readErr error) (e
 	// No HSYNCPARAM, with HSYNC3 records or without: the owner expresses no
 	// intent, and there is no serial to keep (the project owner, 2026-11-06).
 	noIntent := readErr == nil && (in == nil || !in.HasParam)
-	if noIntent {
-		s.mu.Lock()
-		_, kept := s.zones[zone]
-		s.mu.Unlock()
-		if !kept {
-			return false
-		}
-	}
+	// An HSYNCPARAM without serial= that gives no role is a benign owner
+	// error: reported, and holding nothing while the active serial gives no
+	// role, or, with none known, no serial held gives one (activeOrHeld; the
+	// project owner, 2026-11-06). A newer serial held that gives roles does
+	// not count while an active serial is known: the transition to it goes
+	// on (his ruling (a), 2026-11-06).
+	var ns noSerialError
+	benign := errors.As(readErr, &ns) && !ns.roles
+	noteBeforeUpdate(zone)
 	err := s.update(zone, func(z *zoneSerials) error {
+		// A copy with no intent, or a benign one, keeps nothing for a zone
+		// not kept. It is looked up here, under update's lock: looked up
+		// before it, a Forget between the two left the copy's error kept with
+		// no serial (CodeRabbit on #384).
+		if (noIntent || benign) && s.zones[zone] == nil {
+			return errNotKept
+		}
 		switch {
+		case benign && !givesRoles(activeOrHeld(z)):
+			// the hold an earlier copy without serial= that gave a role
+			// started ends with it. Any other owner error ends only at a
+			// serial above it (design 3.6), a conflict too: one whose
+			// message a copy without serial= overwrote keeps its hold
+			// (ErrorFrom).
+			ended := z.ErrorFrom == readErr.Error() && z.OwnerError == readErr.Error() && len(z.Conflict) == 0
+			if z.CopyError != readErr.Error() || ended {
+				lg.Warn("a benign owner error in the zone's instructions: no role is given, and nothing is held", "zone", zone, "error", readErr.Error())
+			}
+			if ended {
+				z.OwnerError, z.ErrorAt, z.ErrorFrom = "", nil, ""
+				if z.Active == nil && len(z.Held) == 0 {
+					// the copy that started it came at a first load: nothing
+					// is kept, as for a first load of this copy
+					return errNothingKept
+				}
+			}
+			z.Copy, z.CopyError = SerialDigest{}, readErr.Error()
+			return nil
 		case readErr != nil:
 			z.Copy, z.CopyError = SerialDigest{}, readErr.Error()
 			z.ownerError(zone, readErr.Error())
@@ -609,7 +643,7 @@ func (s *InstructionStore) Note(zone string, in *Instructions, readErr error) (e
 		// A newer serial. An owner error ends at a serial above the one it
 		// was noted at.
 		if z.OwnerError != "" && (z.ErrorAt == nil || CompareSerial(in.Serial, *z.ErrorAt) > 0) {
-			z.OwnerError, z.ErrorAt, z.Conflict, z.ConflictMore = "", nil, nil, 0
+			z.OwnerError, z.ErrorAt, z.Conflict, z.ConflictMore, z.ErrorFrom = "", nil, nil, 0, ""
 		}
 		h := heldSerial{SerialDigest: cp, Reading: in, Since: time.Now()}
 		// With no active serial known the copy is held, unjudged, until the
@@ -621,6 +655,10 @@ func (s *InstructionStore) Note(zone string, in *Instructions, readErr error) (e
 		return nil
 	})
 	switch {
+	case errors.Is(err, errNotKept):
+		// nothing to tell: nothing was kept
+	case errors.Is(err, errNothingKept):
+		lg.Info("the zone's copy without serial= gives no role any more; the hold ends, and nothing is kept", "zone", zone)
 	case errors.Is(err, errEndOfService):
 		// The end of multi-provider service (design 7): update dropped the
 		// zone's serials.
@@ -634,10 +672,42 @@ func (s *InstructionStore) Note(zone string, in *Instructions, readErr error) (e
 
 var errEndOfService = errors.New("the zone's instructions are gone")
 
+// errNothingKept is errEndOfService for a zone a first load's copy without
+// serial= that gave a role put in the store, once a copy that gives no role
+// ends its hold: nothing was held, and nothing is kept (decision 107a).
+var errNothingKept = fmt.Errorf("%w: a copy without serial= gives no role", errEndOfService)
+
+// errNotKept: a copy with no intent, or a benign one, for a zone the store
+// does not keep. Nothing is kept, and nothing ends.
+var errNotKept = errors.New("the zone's serials are not kept")
+
+// noteBeforeUpdate runs in Note before update takes the store's lock: the
+// window a Forget can land in. A test puts a Forget there.
+var noteBeforeUpdate = func(zone string) {}
+
 // givesRoles: an ON record's label is in servers= or signers= under in, as
 // participantsOf counts the voting members.
 func givesRoles(in *Instructions) bool {
 	return in != nil && len(identities(in.providers(slices.Concat(in.Servers, in.Signers)))) > 0
+}
+
+// activeOrHeld is a reading that gives roles among the zone's active serial
+// or, with none known, the serials it holds, if any does; the active reading
+// or nil otherwise. With an active serial known the serials held above it
+// are not read: a copy without serial= that gives no role is benign under an
+// active serial that gives none, whatever a newer serial held gives, and the
+// transition to that serial goes on (the project owner's ruling (a),
+// 2026-11-06). Called inside update.
+func activeOrHeld(z *zoneSerials) *Instructions {
+	if z.Active != nil {
+		return z.Active.Reading
+	}
+	for i := range z.Held {
+		if givesRoles(z.Held[i].Reading) {
+			return z.Held[i].Reading
+		}
+	}
+	return nil
 }
 
 // Activate makes the thaw's target the zone's active serial (S7). It
@@ -1086,7 +1156,11 @@ func (st *InstructionsStatus) Line() string {
 	if st.Newest != nil && (st.Active == nil || *st.Newest != *st.Active) {
 		parts = append(parts, "newest "+st.Newest.String())
 	}
-	parts = append(parts, fmt.Sprintf("copy %d", st.Copy.Serial))
+	if st.CopyError != "" {
+		parts = append(parts, "copy: "+st.CopyError+", nothing held") // a benign owner error (decision 107a)
+	} else {
+		parts = append(parts, fmt.Sprintf("copy %d", st.Copy.Serial))
+	}
 	line := strings.Join(parts, ", ")
 	if r := st.refusedLine(); r != "" {
 		line = r + "; " + line
@@ -1120,6 +1194,9 @@ func (s *InstructionStore) fillMPZoneInfo(zone string, info *MPZoneInfo) {
 	info.Refused = st.refusedLine()
 	if info.OwnerError == "" {
 		info.OwnerError = st.OwnerError
+	}
+	if info.CopyError == info.OwnerError {
+		info.CopyError = "" // the store holds it: an owner error after all
 	}
 }
 
