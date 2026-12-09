@@ -825,19 +825,28 @@ func (conf *Config) sendDelegationSync(ctx context.Context, kdb *tdns.KeyDB, not
 }
 
 // parentRefusesKey: the parent's last word on the key this agent holds as the
-// zone's is a refusal: which key, and the word. It reads the keystore only.
+// zone's is a refusal: which key, and the word. With several KEYs at the apex
+// that is this agent's one active key, the one the parent is asked about
+// (severalKEYsHold). It reads the keystore only.
 func (conf *Config) parentRefusesKey(zone ZoneName) (uint16, string, bool) {
 	kdb := conf.zoneKeyDB(zone)
 	if kdb == nil {
 		return 0, "", false
 	}
 	zk, err := readZoneKey(kdb, zone)
-	if err != nil || zk.held == nil {
+	if err != nil {
 		return 0, "", false
 	}
-	switch zk.held.parentState {
+	key := zk.held
+	if zk.several() && len(zk.active) == 1 {
+		key = &zk.active[0]
+	}
+	if key == nil {
+		return 0, "", false
+	}
+	switch key.parentState {
 	case edns0.KeyStateRefused, edns0.KeyStateInvalid:
-		return zk.held.keyid, edns0.KeyStateToString(zk.held.parentState), true
+		return key.keyid, edns0.KeyStateToString(key.parentState), true
 	}
 	return 0, "", false
 }

@@ -91,6 +91,25 @@ func TestTheDSWatchSaysThatTheParentRefusesTheKey(t *testing.T) {
 	}
 }
 
+// With several KEYs at the apex the parent is asked about this agent's one
+// active key (severalKEYsHold): a refusal of it is told. With two active keys
+// here none is the one, and nothing is told.
+func TestARefusalOfTheOneActiveKeyIsToldWhileTheApexCarriesSeveralKEYs(t *testing.T) {
+	const zone = "several.refused.example."
+	kdb := newMPTestKeyDB(t)
+	mine := testSig0Key(t, kdb, zone)
+	keyZone(t, zone, mine, testSig0Key(t, newMPTestKeyDB(t), zone)).KeyDB = kdb
+	tdns.UpdateParentState(kdb, zone, mine.keyid, edns0.KeyStateRefused)
+	conf := &Config{}
+	if keyid, state, refused := conf.parentRefusesKey(zone); !refused || keyid != mine.keyid {
+		t.Errorf("two KEYs at the apex, key %d refused: told %v, key %d (%s)", mine.keyid, refused, keyid, state)
+	}
+	testSig0Key(t, kdb, zone)
+	if keyid, _, refused := conf.parentRefusesKey(zone); refused {
+		t.Errorf("a refusal of key %d told with two active keys", keyid)
+	}
+}
+
 // The join: the parent refuses the zone's key and offers no NOTIFY, so the
 // step's sync is held and nothing reaches the parent. The names leave the parent
 // by hand, and the step's look at the parent, over the wire, goes on to its TTL.
