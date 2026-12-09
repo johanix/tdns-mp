@@ -29,6 +29,7 @@ package tdnsmp
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -437,27 +438,40 @@ func (one parentSeen) toldNS() bool { return !one.noNS }
 func (one parentSeen) toldDS() bool { return !one.noDS }
 
 // parentLook asks the parent what it serves for the zone; a test stands in
-// for it. It asks the servers AnalyseZoneDelegation asks.
+// for it. It asks every address of the parent's servers, found again at every
+// look (parentServersNow). A server whose address could not be looked up has
+// not told, as one that does not answer: the look has not heard every server
+// tell of its DS (dsTold), so it ends no step at once.
 var parentLook = func(conf *Config, zone string) (parentSeen, error) {
 	mpzd, ok := Zones.Get(zone)
 	if !ok || mpzd == nil || mpzd.ZoneData == nil {
 		return parentSeen{}, fmt.Errorf("zone %s is not here", zone)
 	}
-	zd := mpzd.ZoneData
-	if conf.Config == nil || conf.Config.Internal.ImrEngine == nil {
-		return parentSeen{}, fmt.Errorf("no resolver to ask the parent of %s with yet", zone)
-	}
-	if err := zd.FetchParentData(conf.Config.Internal.ImrEngine); err != nil {
-		return parentSeen{}, err
-	}
-	seen, err := parentAtEveryServer(zd.ParentServers, func(server string, rrtype uint16) ([]dns.RR, error) {
-		return askParent(zd.ZoneName, server, rrtype)
-	})
+	name := mpzd.ZoneName
+	ctx, cancel := context.WithTimeout(context.Background(), parentServersBound)
+	ps, err := parentServersNow(ctx, conf, name)
+	cancel()
 	if err != nil {
-		return seen, fmt.Errorf("zone %s: %w", zd.ZoneName, err)
+		return parentSeen{}, fmt.Errorf("zone %s: %w", name, err)
+	}
+	if len(ps.Failed) > 0 && conf.InternalMp.reconciles.sayOnce(canonicalName(name), "parent servers not found "+strings.Join(ps.Failed, " ")) {
+		lg.Warn("the address of a server of the parent could not be looked up; a removal's look has not heard every server", "zone", name, "parent", ps.Parent, "servers", ps.Failed)
+	}
+	seen, err := parentAtEveryServer(ps.hostPorts(), func(server string, rrtype uint16) ([]dns.RR, error) {
+		return parentAsk(name, server, rrtype)
+	})
+	if len(ps.Failed) > 0 {
+		seen.dsTold = false
+	}
+	if err != nil {
+		return seen, fmt.Errorf("zone %s: %w", name, err)
 	}
 	return seen, nil
 }
+
+// parentAsk asks one parent server for the zone's RRset of rrtype; a test
+// stands in for it.
+var parentAsk = askParent
 
 // askParent asks one parent server for the zone's RRset of rrtype, as a look
 // asks it. The DS goes by askParentDS, over TCP when the reply is truncated:
@@ -886,13 +900,13 @@ func (conf *Config) removalDSLook(zone, step string, in SerialDigest) string {
 // TTL, as last served, plus parent-publish-delay, and no sooner than a longer TTL
 // it lowered has run out (parentSeen.after). Never seen there, with every server
 // telling it does not serve it, the step ends at once. With a server that has not
-// told, or none of its KSKs held here, what is left cannot be read: an hour plus
-// the delay, and with its KSKs not held the watch goes by dsLeft. So too past a
-// look the word passed, the parent not read: the parent may have dropped its DS
-// with its CDS, before any read here. The leader's operator's word ends the
-// watch, not what follows it; a word kept from before a restart waits for the
-// parent to be read again (unsure); in is the transition the step is of. ""
-// once passed.
+// told, or its KSKs not held here (none of them, or not every one it names:
+// leaverDS), what is left cannot be read: an hour plus the delay, and with its
+// KSKs not held the watch goes by dsLeft. So too past a look the word passed,
+// the parent not read: the parent may have dropped its DS with its CDS, before
+// any read here. The leader's operator's word ends the watch, not what follows
+// it; a word kept from before a restart waits for the parent to be read again
+// (unsure); in is the transition the step is of. "" once passed.
 func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) string {
 	if !conf.removalWithdrawn(zone, id, "CDS") {
 		// nothing counts before the withdrawal, a word given earlier included
@@ -933,7 +947,7 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 			ttl = time.Duration(seen.dsTTL) * time.Second
 		}
 	case !keysHeld:
-		outcome, said = "keys-unknown", "for the hour, as this agent holds none of its KSKs,"
+		outcome, said = "keys-unknown", "for the hour, as this agent does not hold its KSKs,"
 	case !seen.dsTold:
 		outcome, said = "server-silent", "for the hour, as a server of the parent has not told of its DS,"
 	case rb.lookByWord(key, step):
@@ -964,7 +978,7 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 // dsLeft: every DS the parent serves is one of the step's DS set: the leaving
 // provider's is gone. With the set not known it cannot be told, and the step
 // waits, as the syncher leaves the parent's DS alone then. The watch goes by this
-// only with none of the leaver's KSKs held (leaverDS). A test stands in.
+// only with the leaver's KSKs not held (leaverDS). A test stands in.
 var dsLeft = func(conf *Config, zone string, seen parentSeen) bool {
 	return dsAllIntended(seen.dsRRs, func(digest uint8) ([]dns.RR, bool) {
 		intent, err := conf.computedDSIntent(zone, digest)
@@ -974,10 +988,11 @@ var dsLeft = func(conf *Config, zone string, seen parentSeen) bool {
 
 // leaverDS tells the leaving provider's DS from others', matched as dsLeft
 // matches (dsInSet) against what its KSKs give. False with none of them held here,
-// when it cannot be told. A test stands in.
+// or with a key it names not held (leaverKeysWhole), when it cannot be told. A
+// test stands in.
 var leaverDS = func(conf *Config, zone, id string) (func(*dns.DS) bool, bool) {
 	keys := conf.leaverKSKs(zone, id)
-	if len(keys) == 0 {
+	if len(keys) == 0 || !conf.leaverKeysWhole(zone, id) {
 		return nil, false
 	}
 	intended := func(digest uint8) ([]dns.RR, bool) {
@@ -1030,6 +1045,34 @@ func (conf *Config) leaverKSKs(zone, id string) []*dns.DNSKEY {
 		}
 	}
 	return keys
+}
+
+// leaverKeysWhole: every key the leaving provider names that can have a DS, its
+// ds=1 or undecided, has its DNSKEY record here, as the computed DS set asks
+// (computedDSSet, dsWaitNoRecord). A key named without its record gives no DS to
+// match, so a DS of it would read as not the leaver's, and with only that one
+// served the step would end at once. What its other KSKs give is then not all of
+// its DS (CodeRabbit on #373). This agent's own provider's keys are its signer's
+// inventory, each with its record.
+func (conf *Config) leaverKeysWhole(zone, id string) bool {
+	if slices.ContainsFunc(ourHsyncIdentities(conf.MpConfig()), func(us string) bool { return core.EqualNames(us, id) }) {
+		return true
+	}
+	tm := conf.InternalMp.MPTransport
+	if tm == nil {
+		return true
+	}
+	for agent, share := range tm.foreignSharesFor(ZoneName(dns.Fqdn(zone))) {
+		if !core.EqualNames(string(agent), id) {
+			continue
+		}
+		for _, st := range share.states {
+			if (st.DS == nil || *st.DS) && !dnskeyRecordKnown(share.dnskeys, st.KeyTag) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // dsAllIntended: every DS served is one of the set (dsInSet).
