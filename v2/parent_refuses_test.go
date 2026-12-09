@@ -654,6 +654,37 @@ func TestAWordAtAReplacedTransitionsWatchIsNotKept(t *testing.T) {
 	}
 }
 
+// A step taken from a member's stamp is not the one whose watch was noted: the
+// word is refused until the step held notes a watch of its own, and nothing is
+// kept for the step before (CodeRabbit 4859568738).
+func TestAStepTakenFromAMemberEndsTheWatchOfTheStepBefore(t *testing.T) {
+	r := newLeaverRig(t, "takenfrom.remove.example.", "agent")
+	r.next() // names
+	r.next() // ns
+	r.next() // its wait
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until the parent no longer names") {
+		t.Fatalf("the NS watch: %q", line)
+	}
+	st := r.own()
+	further := *st.Step
+	further.Number++
+	further.Taken = append(slices.Clone(further.Taken), removalKey("n", "confirmers"))
+	st.Step = &further
+	r.seq++
+	r.stamps.note(&GossipMessage{GroupHash: stampGroupHash, Members: map[string]*MemberState{
+		roleB: {Identity: roleB, Timestamp: time.Now(), Epoch: 1, Seq: r.seq, Crypto: true, Nameservers: r.bNS, Instr: map[string]InstrStamp{r.zone: st}}}}, roleB, "DNS")
+	r.turn(time.Now())
+	if held, _ := r.step(); held.Number != further.Number {
+		t.Fatalf("b's step %d was not taken: %+v", further.Number, held)
+	}
+	if _, err := r.conf.goOnPastParent(r.zone); err == nil {
+		t.Error("the word was taken at the NS step's watch, the step held being b's")
+	}
+	if r.store.parentWord(r.zone, removalKey("n", "ns")) {
+		t.Error("the word was kept for a step no longer held")
+	}
+}
+
 // The operator may name the zone in any case: the word is kept all the same,
 // and the turn it asks for comes.
 func TestTheWordIsKeptWhateverCaseTheZoneIsNamedIn(t *testing.T) {

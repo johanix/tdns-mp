@@ -986,6 +986,9 @@ func (conf *Config) takeFrom(in reconcileInputs, st *toldStamp, why string) {
 		lg.Warn("a step a member tells is not taken", "zone", in.name, "step", st.Step.Number, "member", st.identity, "err", err)
 		return
 	}
+	// a watch on the parent was the step before's: the step held notes its own
+	// when its wait is read, and until then a go-on is refused (goOnPastParent)
+	conf.InternalMp.reconciles.watches(canonicalName(in.name), "", SerialDigest{})
 	lg.Info("taking the zone's step from a member", "zone", in.name, "step", st.Step.Number, "member", st.identity, "why", why)
 	if mpzd, ok := Zones.Get(in.name); ok && mpzd != nil {
 		conf.onSetsChanged(mpzd, true)
