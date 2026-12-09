@@ -524,7 +524,7 @@ func TestALeaverWithItsKeysUnknownKeepsTheHour(t *testing.T) {
 			t.Errorf("no %s in the log", term)
 		}
 	}
-	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "waiting for the hour, as this agent holds none of its KSKs, until ") {
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "waiting for the hour, as this agent does not hold its KSKs, until ") {
 		t.Errorf("the status: %q", line)
 	}
 	r.aged(62 * time.Minute)
@@ -716,6 +716,109 @@ func TestLeaverDSMatchesAsDSLeftDoes(t *testing.T) {
 	}
 	if keys := r.conf.leaverKSKs(z, ourID); len(keys) != 1 || keys[0].KeyTag() != own.KeyTag() {
 		t.Errorf("our signer's KSKs alone: %v", keys)
+	}
+}
+
+// otherKSK is a KSK whose tag is not key's.
+func otherKSK(t *testing.T, zone string, key *dns.DNSKEY) *dns.DNSKEY {
+	t.Helper()
+	for {
+		if k := testDnskey(t, zone, 257); k.KeyTag() != key.KeyTag() {
+			return k
+		}
+	}
+}
+
+// A leaver whose share names a key that can have a DS, ds=1 or undecided,
+// without its DNSKEY record has its KSKs not held, as the computed DS set reads
+// such a share (dsWaitNoRecord): a DS of that key would read as not its
+// (CodeRabbit 4561216244 on #373). A key named with ds=0 holds nothing back.
+func TestALeaversKeyNamedWithoutItsRecordLeavesItsKSKsNotHeld(t *testing.T) {
+	yes, no := true, false
+	r := newComputedDSRig(t, "norecord.ds.example.", []string{"us", "p2"})
+	z := r.mpzd.ZoneName
+	const leaver = "agent.p2.example."
+	held := testDnskey(t, z, 257)
+	named := otherKSK(t, z, held)
+	share := func(ds *bool, records ...*dns.DNSKEY) {
+		op := core.RROperation{Operation: "replace", RRtype: "DNSKEY",
+			KeyStates: []core.KeyState{{KeyTag: held.KeyTag(), State: KeyStateActive, DS: &yes}, {KeyTag: named.KeyTag(), State: KeyStateStandby, DS: ds}}}
+		for _, k := range records {
+			op.Records = append(op.Records, k.String())
+		}
+		r.conf.noteForeignDistribution(r.ctx, ZoneName(z), leaver, []core.RROperation{op})
+	}
+	for _, c := range []struct {
+		name    string
+		ds      *bool
+		records []*dns.DNSKEY
+		held    bool
+	}{
+		{"ds=1, no record", &yes, []*dns.DNSKEY{held}, false},
+		{"ds undecided, no record", nil, []*dns.DNSKEY{held}, false},
+		{"ds=0, no record", &no, []*dns.DNSKEY{held}, true},
+		{"ds=1, its record too", &yes, []*dns.DNSKEY{held, named}, true},
+	} {
+		share(c.ds, c.records...)
+		theirs, ok := leaverDS(r.conf, z, leaver)
+		if ok != c.held {
+			t.Errorf("%s: its KSKs held %v, want %v", c.name, ok, c.held)
+			continue
+		}
+		if ok && !theirs(held.ToDS(dns.SHA256)) {
+			t.Errorf("%s: the held key's DS is not its", c.name)
+		}
+	}
+}
+
+// The same at the DS step: the parent serves only the DS of the key named
+// without its record. The step watches by dsLeft until that DS is gone, and then
+// keeps the hour; it does not end at once.
+func TestALeaversDSOfAKeyWithoutItsRecordHoldsTheStep(t *testing.T) {
+	logs := captureLog(t)
+	realLeaverDS := leaverDS
+	r := newSweepRig(t, "dsnorecord.remove.example.")
+	r.toDSStep()
+	leaverDS = realLeaverDS // the rig's own restores it
+	yes := true
+	held := testDnskey(t, r.zone, 257)
+	named := otherKSK(t, r.zone, held)
+	tm := r.conf.InternalMp.MPTransport
+	tm.foreignKeyStatesMu.Lock()
+	tm.foreignKeyStates = map[ZoneName]map[AgentId][]core.KeyState{ZoneName(r.zone): {AgentId(roleN): {
+		{KeyTag: held.KeyTag(), State: KeyStateActive, DS: &yes}, {KeyTag: named.KeyTag(), State: KeyStateActive, DS: &yes}}}}
+	tm.foreignDnskeys = map[ZoneName]map[AgentId][]*dns.DNSKEY{ZoneName(r.zone): {AgentId(roleN): {held}}}
+	tm.foreignKeyStatesMu.Unlock()
+	namedDS := named.ToDS(dns.SHA256)
+	r.dsThere = func(seen parentSeen) bool { // dsLeft: the named key's DS is in no set
+		return !slices.ContainsFunc(seen.dsRRs, func(ds *dns.DS) bool { return dns.IsDuplicate(ds, namedDS) })
+	}
+
+	r.newLook()
+	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{named.KeyTag()}, dsRRs: []*dns.DS{namedDS}, dsTTL: 120, dsTold: true})
+	r.next()
+	r.next()
+	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Fatalf("its DNSKEY went with the DS of its key named without a record still served: steps %v", r.taken())
+	}
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until the parent no longer serves its DS") {
+		t.Errorf("the status: %q", line)
+	}
+	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1}, dsTTL: 120, dsTold: true})
+	r.next()
+	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Fatalf("its DNSKEY went at once: steps %v", r.taken())
+	}
+	if !strings.Contains(logs.String(), "outcome=keys-unknown") || strings.Contains(logs.String(), "a removal's DS step ends at once") {
+		t.Errorf("not the hour: %s", logs)
+	}
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "waiting for the hour, as this agent does not hold its KSKs, until ") {
+		t.Errorf("the status: %q", line)
+	}
+	r.aged(66 * time.Minute)
+	r.next()
+	if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Errorf("its DNSKEY did not go after the hour and the delay: %v, steps %v", r.withdrawals, r.taken())
 	}
 }
 
