@@ -254,16 +254,14 @@ func (conf *Config) queueKeyForSignalNames(zone string) error {
 		lgAgent.Info("the zone's KEY is not published yet: it goes to the _signal names when it is", "zone", zone)
 		return nil
 	}
-	// where the KEY goes and the lead it goes in are read before the send, as
-	// the leader's other sends do (S17a)
-	lem := conf.InternalMp.LeaderElectionManager
-	locations := publishLocations(z)
+	// the lead and the locations are read before the send (noteKeySent)
 	var lead uint64
-	if lem != nil {
+	if lem := conf.InternalMp.LeaderElectionManager; lem != nil {
 		lead = lem.LeadStart(z)
 	}
+	locations := publishLocations(z)
 	_, _, agentsErr, err := sendZoneKEYAt(conf.InternalMp.MPTransport, z, zk.held.key, "", locations)
-	if err == nil && lem != nil {
+	if err == nil {
 		conf.noteKeySent(z, zk.held.keyid, lead, locations)
 	}
 	return errors.Join(err, agentsErr)

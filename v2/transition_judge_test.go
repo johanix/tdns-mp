@@ -250,14 +250,15 @@ func TestANewSignerIsNotCaughtByTheRefusalOfAServer(t *testing.T) {
 
 // A server that moves into signers= and names no upstream any more is refused for
 // the move alone: the rig's R cells make this edit, and a second reason for it
-// would read as a step still to come. Any other change of an upstream has its
-// own step (S21, built).
+// would read as a step still to come. Any other change of an upstream is its own
+// step (S21).
 func TestAServerThatDropsItsUpstreamAsItMovesIntoSignersIsRefusedOnce(t *testing.T) {
 	const a, b = `3600 IN HSYNC3 ON a a.role.example. .`, `3600 IN HSYNC3 ON b b.role.example. a`
 	from := jAt(t, 41, `servers="a,b" signers="a"`, a, b)
 	to := jAt(t, 42, `servers="a,b" signers="a,b"`, a, `3600 IN HSYNC3 ON b b.role.example. .`)
 	wantRefusals(t, "the move", judgeTransition(from, to), Refusal{RefusedServerToSigner, "moves the server b.role.example. into signers="})
 	stays := jAt(t, 42, `servers="a,b" signers="a"`, a, `3600 IN HSYNC3 ON b b.role.example. .`)
+	wantRefusals(t, "no move, before S21", judge(from, stays, builtKinds, carriedKinds&^kindUpstream), Refusal{RefusedStepMissing, "changes the upstream of b.role.example., a step that cannot be carried out yet"})
 	wantRefusals(t, "no move", judgeTransition(from, stays))
 }
 
