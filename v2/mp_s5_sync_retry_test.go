@@ -100,6 +100,40 @@ func TestARetryAsksNothingOnceTheLeadershipIsLost(t *testing.T) {
 	}
 }
 
+// The owner takes the sync over after a leader sync last looked at its run,
+// and before the sync books its failure (a CSYNC that could not be
+// distributed): the takeover ends the chain and cancels the run under the
+// chains' lock. The failure finds the run cancelled under that lock and
+// makes no chain again, so no ask waits for a zone whose owner syncs it. A
+// run that goes on books its failure as before.
+func TestAFailureBookedAfterTheTakeoverMakesNoChain(t *testing.T) {
+	r := newLeaderSyncRig(t, "takeover.failed.example.")
+	z := r.mpzd.ZoneName
+	r.leader("agent.us.example.")
+	chained := func() bool {
+		c := &r.conf.InternalMp.delegationSyncChains
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.zones[z] != nil
+	}
+	cause := errors.New("the zone's CSYNC could not be distributed")
+
+	run, done := r.conf.delegationSyncRun(r.ctx, z) // a sync under way, past its last look
+	defer done()
+	r.conf.delegationSyncOwnerSyncs(z)
+	r.conf.delegationSyncRunFailed(r.ctx, run, z, cause)
+	if chained() {
+		t.Error("a failure booked after the takeover made the zone's chain again")
+	}
+
+	next, end := r.conf.delegationSyncRun(r.ctx, z)
+	defer end()
+	r.conf.delegationSyncRunFailed(r.ctx, next, z, cause)
+	if !chained() {
+		t.Error("the failure of a run that goes on made no chain")
+	}
+}
+
 // A leader that restarts inside its term holds no election: its peers tell
 // it that it leads. It asks what an election's winner asks.
 func TestLeadershipLearntFromGossipAsksLikeAnElectionWon(t *testing.T) {

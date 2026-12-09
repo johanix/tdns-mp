@@ -446,9 +446,26 @@ func (conf *Config) delegationSyncFailed(ctx context.Context, zone string, cause
 	conf.delegationSyncFailedWith(ctx, zone, cause, delegationSyncFailureDelays)
 }
 
+// delegationSyncRunFailed is delegationSyncFailed for a leader sync whose
+// run (delegationSyncRun) is given. The run is looked at under the chains'
+// lock: a takeover ends the chain and cancels the run under that lock
+// (delegationSyncOwnerSyncs), so a run cancelled after the sync last looked
+// makes no chain again.
+func (conf *Config) delegationSyncRunFailed(ctx, run context.Context, zone string, cause error) {
+	conf.delegationSyncFailedIn(ctx, run, zone, cause, delegationSyncFailureDelays)
+}
+
 func (conf *Config) delegationSyncFailedWith(ctx context.Context, zone string, cause error, delays []time.Duration) {
+	conf.delegationSyncFailedIn(ctx, nil, zone, cause, delays)
+}
+
+func (conf *Config) delegationSyncFailedIn(ctx, run context.Context, zone string, cause error, delays []time.Duration) {
 	c := &conf.InternalMp.delegationSyncChains
 	c.mu.Lock()
+	if run != nil && run.Err() != nil {
+		c.mu.Unlock()
+		return
+	}
 	ch := c.of(zone)
 	if ch.waiting {
 		c.mu.Unlock()
@@ -732,7 +749,7 @@ func (conf *Config) delegationSyncNotLeading(zone string, quiet bool) {
 // Both happen under the chains' lock at once: a sync that hands its NOTIFY
 // over takes that lock, and finds either the chain it may use or its run
 // cancelled (delegationSyncNotifiedWith), never a chain ended and its run
-// still going.
+// still going. So does a sync that books its failure (delegationSyncRunFailed).
 func (conf *Config) delegationSyncOwnerSyncs(zone string) {
 	c := &conf.InternalMp.delegationSyncChains
 	c.mu.Lock()
