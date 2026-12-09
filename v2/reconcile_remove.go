@@ -863,7 +863,7 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 		rb.watches(key, step, in)
 		return "until the parent's DS RRset is known" + conf.parentRefusalNote(zone, id, step)
 	}
-	wait := "ds " + id
+	wait := step // keyed by the step, so that the word starts it (goOnPastParent)
 	theirs, keysHeld := leaverDS(conf, zone, id)
 	gone := func(one parentSeen) bool {
 		if keysHeld {
