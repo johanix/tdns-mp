@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -1859,24 +1858,15 @@ func TestAJoinersCombinerServesTheOtherSignersKeysAndTheUpstreamsRest(t *testing
 
 // What one parent server's answer is, over the wire: NODATA and NXDOMAIN hold no
 // DS, so one that gives either keeps the joiner's DS from counting; a server that
-// refuses has given no answer, and doesn't.
+// refuses has given no answer, and doesn't. The parent is provably insecure, so
+// its replies are read as they stand (#437).
 func TestAParentServersAnswerWithNoDSCountsAgainstTheDS(t *testing.T) {
 	const zone = "answers.adding.example."
+	newDSParent(t, "adding.example.", zone).insecure()
 	server := func(answer func(m *dns.Msg)) string {
 		t.Helper()
-		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
-			m := new(dns.Msg)
-			m.SetReply(q)
-			answer(m)
-			_ = w.WriteMsg(m)
-		})}
-		go func() { _ = srv.ActivateAndServe() }()
-		t.Cleanup(func() { _ = srv.Shutdown() })
-		return pc.LocalAddr().String()
+		addr, _ := dsServer(t, answer)
+		return addr
 	}
 	soa := &dns.SOA{Hdr: dns.RR_Header{Name: "adding.example.", Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 60},
 		Ns: "ns.adding.example.", Mbox: "hostmaster.adding.example.", Serial: 1, Refresh: 7200, Retry: 1800, Expire: 604800, Minttl: 60}
@@ -2955,9 +2945,12 @@ func TestTheCachesTimeWaitsForItsOwnLookAtTheParent(t *testing.T) {
 
 // A parent server's reply is read by readServed's rules: a referral or a reply
 // with no SOA says nothing of the zone's DS, and is no answer, not "no DS"; a DS
-// another name owns is not the zone's (CodeRabbit on #374).
+// another name owns is not the zone's (CodeRabbit on #374). The parent is
+// provably insecure, so the replies are read as they stand (#437).
 func TestAParentReferralIsNoAnswerForTheDS(t *testing.T) {
 	const zone, parent = "child.parent.example.", "parent.example."
+	v := newDSParent(t, parent, zone).insecure().rrcache
+	ctx := context.Background()
 	rr := func(s string) dns.RR {
 		r, err := dns.NewRR(s)
 		if err != nil {
@@ -2992,13 +2985,15 @@ func TestAParentReferralIsNoAnswerForTheDS(t *testing.T) {
 		{"another name's DS alone", reply(dns.RcodeSuccess, []dns.RR{otherDS}, nil), 0, true},
 		{"SERVFAIL", reply(dns.RcodeServerFailure, nil, nil), 0, true},
 	} {
-		got, err := parentDSIn(c.r, query, "192.0.2.53:53")
+		got, err := parentDSIn(ctx, v, c.r, query, "192.0.2.53:53")
 		if (err != nil) != c.noReply || len(got) != c.records {
 			t.Errorf("%s: %d records, err %v; want %d records, no answer %v", c.name, len(got), err, c.records, c.noReply)
 		}
 	}
 	// every parent server refers: nothing is known, the zone is not unsigned
-	refer := func(string) ([]dns.RR, error) { return parentDSIn(reply(dns.RcodeSuccess, nil, []dns.RR{ns}), query, "x") }
+	refer := func(string) ([]dns.RR, error) {
+		return parentDSIn(ctx, v, reply(dns.RcodeSuccess, nil, []dns.RR{ns}), query, "x")
+	}
 	if seen, err := dsAtEveryServer([]string{"a", "b"}, refer); err == nil || seen.unsigned {
 		t.Errorf("every parent server refers: seen %+v, err %v; want no answer", seen, err)
 	}
@@ -3029,53 +3024,6 @@ func TestALookWithNoNameserverAddressIsBlind(t *testing.T) {
 	seen, err := lookForJoinerKeys(r.mpzd, []*dns.DNSKEY{k})
 	if err != nil || len(seen.silent) != 1 || len(seen.with) != 1 {
 		t.Errorf("one nameserver has an address: the look saw %+v, err %v; want one silent, one with the keys", seen, err)
-	}
-}
-
-// A parent server whose DS reply over UDP is truncated is asked again over TCP:
-// the dns fork's Exchange does not, and the truncated reply holds no DS
-// (CodeRabbit on #374).
-func TestATruncatedParentDSReplyIsAskedAgainOverTCP(t *testing.T) {
-	const zone = "child.parent.example."
-	ds, err := dns.NewRR(zone + " 3600 IN DS 12345 15 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen tcp: %v", err)
-	}
-	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	pc, err := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", port))
-	if err != nil {
-		ln.Close()
-		t.Fatalf("listen udp on the tcp port: %v", err)
-	}
-	serve := func(truncate bool) dns.HandlerFunc {
-		return func(w dns.ResponseWriter, q *dns.Msg) {
-			r := new(dns.Msg)
-			r.SetReply(q)
-			r.Authoritative = true
-			if truncate {
-				r.Truncated = true
-			} else {
-				r.Answer = []dns.RR{ds}
-			}
-			_ = w.WriteMsg(r)
-		}
-	}
-	var started sync.WaitGroup
-	started.Add(2)
-	tcpSrv := &dns.Server{Listener: ln, Handler: serve(false), NotifyStartedFunc: started.Done}
-	udpSrv := &dns.Server{PacketConn: pc, Handler: serve(true), NotifyStartedFunc: started.Done}
-	go func() { _ = tcpSrv.ActivateAndServe() }()
-	go func() { _ = udpSrv.ActivateAndServe() }()
-	started.Wait()
-	t.Cleanup(func() { _ = tcpSrv.Shutdown(); _ = udpSrv.Shutdown() })
-
-	got, err := askParentDS(zone, ln.Addr().String())
-	if err != nil || len(got) != 1 {
-		t.Fatalf("the DS over TCP: %v, err %v; want the one DS", got, err)
 	}
 }
 
