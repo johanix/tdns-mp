@@ -52,6 +52,19 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 			}
 		}()
 
+		// Before the zone lookup, so that the refusal is the same whether
+		// the zone is configured or not.
+		if amp.Command == "send-rfi" {
+			id, known := tdns.ApiIdentityFrom(r.Context())
+			if why := sig0KeyRfiRefusal(id, known, &amp); why != "" {
+				lgApi.Info("agent send-rfi refused: the zone's SIG(0) key needs admin", "client", id.Name, "role", id.Role, "zone", amp.Zone)
+				status = http.StatusForbidden
+				resp.Error = true
+				resp.ErrorMsg = why
+				return
+			}
+		}
+
 		var zd *MPZoneData
 		var exist bool
 		noZoneCommands := map[string]bool{
@@ -531,14 +544,7 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 			resp.Status = "ok"
 
 		case "send-rfi":
-			id, known := tdns.ApiIdentityFrom(r.Context())
-			if why := sig0KeyRfiRefusal(id, known, &amp); why != "" {
-				lgApi.Info("agent send-rfi refused: the zone's SIG(0) key needs admin", "client", id.Name, "role", id.Role, "zone", amp.Zone)
-				status = http.StatusForbidden
-				resp.Error = true
-				resp.ErrorMsg = why
-				return
-			}
+			// CONFIG sig0key was refused to a non-admin above.
 			switch amp.MessageType {
 			case AgentMsgRfi:
 				conf.InternalMp.MsgQs.Command <- &AgentMgmtPostPlus{

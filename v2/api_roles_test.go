@@ -866,6 +866,37 @@ func TestSig0KeyRfiOverTCPNeedsAdmin(t *testing.T) {
 	}
 }
 
+// /agent refuses a read-write client send-rfi CONFIG sig0key before it looks
+// the zone up: 403 for a zone it does not have too, so the refusal does not
+// say which zones it has (CodeRabbit on #422). The admin on the local socket
+// still learns that the zone is unknown. Neither reaches the engine.
+func TestSig0KeyRfiForAnUnknownZoneNeedsAdminFirst(t *testing.T) {
+	registerMPRouteRoles()
+	const zone = "sig0known.api.example."
+	const unknown = "sig0unknown.api.example."
+	const secret = "the-zone-sig0-private-key"
+	rig := newAgentAPIRig(t, roleA, zone)
+	reached := fakeRfiEngine(t, rig, secret)
+	mount := func(sr *mux.Router) {
+		sr.HandleFunc("/agent", rig.conf.APIagent(t.Context(), nil, nil)).Methods("POST")
+	}
+
+	tcp := mpAPIOverTLS(t, mount)
+	for _, z := range []string{zone, unknown} {
+		st, body := tcp("writer", "/api/v1/agent", rfiPost(t, z, "CONFIG", "sig0key"))
+		if st != http.StatusForbidden || !strings.Contains(body, "needs admin") || strings.Contains(body, "unknown") {
+			t.Errorf("writer send-rfi CONFIG sig0key for %s: %d %q, want 403 saying needs admin, whether the zone is known or not", z, st, body)
+		}
+	}
+	sock := mpAPIOnSocket(t, mount)
+	if st, body := sock("/api/v1/agent", rfiPost(t, unknown, "CONFIG", "sig0key")); st != http.StatusOK || !strings.Contains(body, "Zone "+unknown+" is unknown") {
+		t.Errorf("local socket send-rfi CONFIG sig0key for %s: %d %q, want 200 saying the zone is unknown", unknown, st, body)
+	}
+	if n := len(reached); n != 0 {
+		t.Errorf("%d requests reached the engine, want none", n)
+	}
+}
+
 // mpAPIOnSocket serves tdns's API router on the local admin socket as a
 // daemon serves it: tdns.APIdispatcher with apiserver.socket set and no TCP
 // address, so that each request carries tdns.FromLocalSocket and tdns's role
