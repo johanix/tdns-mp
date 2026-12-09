@@ -190,6 +190,7 @@ type fetchMark struct {
 	serial uint32
 	at     time.Time
 	since  time.Time // when this agent came to be behind what it is told
+	target uint32    // the highest serial told since then: since starts over only once the copy holds it
 	warned bool      // copyStuck is told of this
 }
 
@@ -945,9 +946,12 @@ func (t *stampTable) fetchIfNewer(zone string, m *memberStamp) {
 	t.mu.Lock()
 	f, seen := t.fetched[zone]
 	due := !seen || CompareSerial(st.Newest, f.serial) > 0 || now.Sub(f.at) >= fetchInterval
-	mark := fetchMark{serial: st.Newest, at: now, since: now}
-	if seen && (!ok || CompareSerial(f.serial, own.highest) > 0) {
+	mark := fetchMark{serial: st.Newest, at: now, since: now, target: st.Newest}
+	if seen && (!ok || CompareSerial(f.target, own.highest) > 0) {
 		mark.since, mark.warned = f.since, f.warned // still behind what it was told
+		if CompareSerial(f.target, st.Newest) > 0 {
+			mark.target = f.target // a lower serial told later does not lower it
+		}
 	}
 	stuck := due && !mark.warned && now.Sub(mark.since) >= copyStuckAfter
 	mark.warned = mark.warned || stuck

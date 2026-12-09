@@ -774,6 +774,37 @@ func TestACopyThatDoesNotMoveIsWarnedOfOnce(t *testing.T) {
 	}
 }
 
+// A lower serial told after a higher one does not start the count over once
+// the copy holds it: the higher one has still not come (CodeRabbit on #373).
+func TestALowerSerialToldDoesNotStartTheCountOver(t *testing.T) {
+	seven, eight, ten := stampAt(t, 7, "a"), stampAt(t, 8, "a"), stampAt(t, 10, "a")
+	bob := stampTableAt(t, stampBeta, seven)
+	bob.fetch = func(zone string) (string, bool) { return zone, true }
+	var warned []uint32
+	bob.copyStuck = func(_ string, told uint32, _ string) { warned = append(warned, told) }
+	seq := uint64(0)
+	hear := func(from string, in *Instructions) {
+		seq++
+		bob.note(told(from, 1, seq, tells(seven, in)), from, "DNS")
+	}
+	aged := func(d time.Duration) {
+		bob.mu.Lock()
+		defer bob.mu.Unlock()
+		f := bob.fetched[canonicalName(stampZone)]
+		f.since, f.at = f.since.Add(-d), f.at.Add(-d)
+		bob.fetched[canonicalName(stampZone)] = f
+	}
+	hear(stampAlpha, ten)
+	aged(copyStuckAfter - time.Minute)
+	hear(stampDelta, eight)
+	bob.store.Note(stampZone, eight, nil)
+	aged(2 * time.Minute)
+	hear(stampAlpha, ten)
+	if !slices.Equal(warned, []uint32{10}) {
+		t.Errorf("10 told for longer than copyStuckAfter, the copy at 8: warned %v, want 10", warned)
+	}
+}
+
 // soaServer answers for zone's SOA with serial; the address it listens on is
 // what it returns.
 func soaServer(t *testing.T, zone string, serial uint32) string {
