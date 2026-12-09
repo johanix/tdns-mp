@@ -524,6 +524,46 @@ func TestTheLeavingTimeoutTakesTheNewestThatOnlyAnUnlistedPeerTells(t *testing.T
 	}
 }
 
+// restartView reads the restart count before newestReading, its first read
+// of the store: the zone pruned and added again right after that read gets no
+// wait put back with the time the rule was asked at.
+func TestTheRuleReadsTheRestartCountBeforeTheStore(t *testing.T) {
+	p := newThawRig(t, "countfirst.restart.example.", "")
+	p.noRecord(p.n, freezeAt(t, 92, "none", "", ""))
+	zd, ok := tdns.Zones.Get(p.zone)
+	if !ok {
+		t.Fatal("the zone is not among tdns's zones")
+	}
+	pruned := false
+	restartReadHook = func(zone string) {
+		if pruned || !core.EqualNames(zone, p.zone) {
+			return
+		}
+		pruned = true
+		was := zd.Options[tdns.OptMultiProvider]
+		zd.Options[tdns.OptMultiProvider] = false // the zone left the configuration
+		p.conf.pruneInstructions()
+		zd.Options[tdns.OptMultiProvider] = was
+		p.store.Note(p.zone, p.n, nil)
+		p.store.Note(p.zone, freezeAt(t, 92, "none", "", ""), nil)
+	}
+	t.Cleanup(func() { restartReadHook = nil })
+	p.conf.restartView(p.zone, time.Now())
+	if !pruned {
+		t.Fatal("precondition: the hook did not run")
+	}
+	if !p.store.keeps(p.zone) {
+		t.Fatal("precondition: the zone was not added again")
+	}
+	b := &p.conf.InternalMp.thaws
+	b.mu.Lock()
+	since, kept := b.restartWaits[canonicalName(p.zone)]
+	b.mu.Unlock()
+	if kept {
+		t.Errorf("a wait put back by a rule that read the store before the prune, since %s", since.Format(time.TimeOnly))
+	}
+}
+
 // A member with no record does not take the active serial of a member that
 // neither leads nor votes under it.
 func TestAMemberWithNoRecordIgnoresAnotherMembersActive(t *testing.T) {

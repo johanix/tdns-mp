@@ -123,6 +123,9 @@ func (conf *Config) restartView(zone string, now time.Time) (restartView, bool) 
 	// (restartWaitSince)
 	gen := conf.InternalMp.thaws.restartGen(zone)
 	name, newest, ownerError := s.newestReading(zone)
+	if restartReadHook != nil {
+		restartReadHook(zone)
+	}
 	mp := conf.MpConfig()
 	if newest == nil || mp == nil {
 		return restartView{}, false
@@ -302,6 +305,10 @@ func (s *InstructionStore) listedHeld(zone, id string) bool {
 	}
 	return slices.ContainsFunc(z.Held, func(h heldSerial) bool { return listsAgent(h.Reading, AgentId(id)) })
 }
+
+// restartReadHook, when set, runs in restartView right after newestReading,
+// its first read of the store (a seam for tests).
+var restartReadHook func(zone string)
 
 // restartWaitHook, when set, runs in noVoterWord between rolesHeld and
 // restartWaitSince (a seam for tests).
