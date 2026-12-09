@@ -907,17 +907,21 @@ func (conf *Config) publishRolledKEY(zone ZoneName, newKey *sig0Row) error {
 // again as the take-up's key (MPSig0TakeUp), which it kept before the KEY
 // went out. A roll whose new key is no longer the rolling one sends nothing,
 // nor does a take-up's key once the step that took the parent sync up is
-// no longer taken.
+// no longer taken. A roll that cannot be read sends nothing and keeps n
+// booked: the engine's tick tries again.
 func (conf *Config) rollKEYAgain(zone ZoneName, n *notYet) bool {
 	tm := conf.InternalMp.MPTransport
 	if st, ok := tm.rollKEYs.state(zone); !ok || st.distID != n.distID {
 		return false
 	}
-	tm.notYets.drop(zone, n.peer, n.distID)
 	var key *sig0Row
 	what := "the roll's new KEY"
 	if kdb := conf.zoneKeyDB(zone); kdb != nil {
-		key, _, _ = rollingKey(kdb, zone)
+		var err error
+		if key, _, err = rollingKey(kdb, zone); err != nil {
+			lgEngine.Warn("the roll of a KEY a peer answered \"not yet\" cannot be read: not sent again yet; the engine's tick tries again", "zone", zone, "peer", n.peer, "distrib", n.distID, "err", err)
+			return true
+		}
 		if key == nil && conf.parentSyncTakenUp(string(zone)) {
 			if keyid, _, ok := loadTakeUpKey(kdb, zone); ok {
 				what = "the take-up's KEY"
@@ -929,6 +933,7 @@ func (conf *Config) rollKEYAgain(zone ZoneName, n *notYet) bool {
 			}
 		}
 	}
+	tm.notYets.drop(zone, n.peer, n.distID)
 	if key == nil || key.key == nil {
 		lgEngine.Info("a KEY a peer answered \"not yet\" is neither the roll's new key nor the take-up's key now: not sent again", "zone", zone, "peer", n.peer, "distrib", n.distID)
 		return true
