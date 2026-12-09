@@ -1014,6 +1014,49 @@ func TestAgentReportsCarryNoApiKey(t *testing.T) {
 	}
 }
 
+// The API serves before SetupAgent reads the agent API's certificate and
+// private key into the live config (StartMPAgent starts the dispatcher
+// first), so config and dump-agentregistry, read-only over TCP, may run
+// while it writes them. Neither reads the live config: run under -race (make
+// test-race), a report that copied it would race with the writes below
+// (CodeRabbit on #422).
+func TestAgentReportsDoNotReadTheConfigSetupAgentWrites(t *testing.T) {
+	const self = "agent.setup.api.example."
+	conf := &Config{Config: &tdns.Config{}}
+	mp := &MultiProviderConf{Role: "agent", Identity: self}
+	conf.SetMpConfig(mp)
+	conf.InternalMp.MsgQs = &MsgQs{DebugCommand: make(chan *AgentMgmtPostPlus, 1)}
+	conf.InternalMp.AgentRegistry = conf.NewAgentRegistry()
+	agent := conf.APIagent(t.Context(), nil, nil)
+	debug := conf.APIagentDebug()
+
+	stop, written := make(chan struct{}), make(chan struct{})
+	go func() { // as SetupAgent does, for as long as the reports run
+		defer close(written)
+		for {
+			mp.Api.CertData = "the-agent-api-certificate"
+			mp.Api.KeyData = "the-agent-api-private-key"
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+	for _, tc := range []struct {
+		cmd string
+		h   http.HandlerFunc
+	}{{"config", agent}, {"dump-agentregistry", debug}} {
+		rec := httptest.NewRecorder()
+		tc.h(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"command":"`+tc.cmd+`"}`)))
+		if body := rec.Body.String(); rec.Code != http.StatusOK || !strings.Contains(body, self) || strings.Contains(body, "the-agent-api-") {
+			t.Errorf("%s: %d %q, want 200 with the local agent's config and no API certificate or key", tc.cmd, rec.Code, body)
+		}
+	}
+	close(stop)
+	<-written
+}
+
 // testMPClientCert makes a self-signed client certificate and returns it with
 // its certificate pin.
 func testMPClientCert(t *testing.T, cn string) (tls.Certificate, string) {
