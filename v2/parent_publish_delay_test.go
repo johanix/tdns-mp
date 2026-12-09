@@ -565,6 +565,47 @@ func TestTheWordAtTheLookKeepsTheHour(t *testing.T) {
 	}
 }
 
+// The word given at the DS step's look, the parent not read, and a parent that
+// drops the leaver's DS with its CDS and then answers at every server: what it
+// served before the CDS went was never read, so the hour stays. A look that read
+// the parent before the CDS went keeps the step's end at once
+// (TestALeaversDSNeverSeenEndsTheStepAtOnce; CodeRabbit on #373).
+func TestTheWordAtTheLookWithTheParentReadOnlyAfterKeepsTheHour(t *testing.T) {
+	logs := captureLog(t)
+	r := newLeaverRigAt(t, "lookread.remove.example.", removalAt(t, 41, "agent", "a,b", "a,n"), removalAt(t, 42, "agent", "a,b", "a"),
+		parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1, 2}, dsTTL: 120, dsTold: true})
+	r.newLook()
+	r.parentErr = errors.New("no answer")
+	for range 3 {
+		r.next()
+		r.served(r.parent)
+	}
+	r.confirmed = true
+	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+		t.Fatal(err)
+	}
+	r.next()
+	if !slices.Contains(r.withdrawals, "n.role.example CDS") {
+		t.Fatalf("the step was not taken at the word: %v, steps %v", r.withdrawals, r.taken())
+	}
+	r.parentErr = nil
+	r.served(parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1}, dsTTL: 120, dsTold: true})
+	for range 3 {
+		r.next()
+	}
+	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") || strings.Contains(logs.String(), "outcome=never-seen") {
+		t.Fatalf("its DNSKEY went at once, the parent read only after its CDS went: %v", r.withdrawals)
+	}
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "for the hour, as the parent was not read before its CDS went, until ") {
+		t.Errorf("the status: %q", line)
+	}
+	r.aged(66 * time.Minute)
+	r.next()
+	if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Errorf("its DNSKEY did not go after the hour and the delay: %v, steps %v", r.withdrawals, r.taken())
+	}
+}
+
 // leaverDS on real keys, by the same matching as dsLeft, of a provider's that told
 // them and of this agent's own signer's.
 func TestLeaverDSMatchesAsDSLeftDoes(t *testing.T) {

@@ -666,6 +666,14 @@ func (b *reconcileBook) unsure(zone, step string) bool {
 	return !counting && !zr.lookWord[step]
 }
 
+// lookByWord: the step's look last passed by the word, the parent not read.
+func (b *reconcileBook) lookByWord(zone, step string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	zr := b.zones[zone]
+	return zr != nil && zr.lookWord[step]
+}
+
 // passedLook keeps how the step's look passed: by the word, the parent not
 // read, or by a read.
 func (b *reconcileBook) passedLook(zone, step string, byWord bool) {
@@ -873,10 +881,12 @@ func (conf *Config) removalDSLook(zone, step string, in SerialDigest) string {
 // it lowered has run out (parentSeen.after). Never seen there, with every server
 // telling it does not serve it, the step ends at once. With a server that has not
 // told, or none of its KSKs held here, what is left cannot be read: an hour plus
-// the delay, and with its KSKs not held the watch goes by dsLeft. The leader's
-// operator's word ends the watch, not what follows it; a word kept from before
-// a restart waits for the parent to be read again (unsure); in is the
-// transition the step is of. "" once passed.
+// the delay, and with its KSKs not held the watch goes by dsLeft. So too past a
+// look the word passed, the parent not read: the parent may have dropped its DS
+// with its CDS, before any read here. The leader's operator's word ends the
+// watch, not what follows it; a word kept from before a restart waits for the
+// parent to be read again (unsure); in is the transition the step is of. ""
+// once passed.
 func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) string {
 	if !conf.removalWithdrawn(zone, id, "CDS") {
 		// nothing counts before the withdrawal, a word given earlier included
@@ -920,6 +930,8 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 		outcome, said = "keys-unknown", "for the hour, as this agent holds none of its KSKs,"
 	case !seen.dsTold:
 		outcome, said = "server-silent", "for the hour, as a server of the parent has not told of its DS,"
+	case rb.lookByWord(key, step):
+		outcome, said = "unread-before", "for the hour, as the parent was not read before its CDS went,"
 	default:
 		if rb.sayOnce(key, wait+" at once") {
 			lg.Info("a removal's DS step ends at once", "zone", zone, "provider", id, "outcome", "never-seen", "parent_servers", len(seen.each))
