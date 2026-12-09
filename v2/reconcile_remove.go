@@ -859,6 +859,16 @@ func (b *reconcileBook) watches(zone, step string, in SerialDigest) {
 	zr.watching, zr.watchedIn = step, in
 }
 
+// unwatch ends the watch the word was given at: step, in transition in. A
+// watch noted since, of another step or transition, is not the word's.
+func (b *reconcileBook) unwatch(zone, step string, in SerialDigest) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if zr := b.zones[zone]; zr != nil && zr.watching == step && zr.watchedIn == in {
+		zr.watching, zr.watchedIn = "", SerialDigest{}
+	}
+}
+
 // parentRefusalNote is what a watch on the parent adds to the step's status
 // while the parent refuses the zone's key: no UPDATE goes (design 6), so the
 // parent moves by another route or the leader's operator gives the word. Past
@@ -948,7 +958,7 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 	if err := conf.InternalMp.Instructions.giveParentWord(zone, step, active); err != nil && !errors.Is(err, errToldUnchanged) {
 		return "", fmt.Errorf("zone %s: the word for step %q could not be kept: %w", zone, step, err)
 	}
-	rb.watches(key, "", SerialDigest{})
+	rb.unwatch(key, step, active)
 	// what follows the watch counts from the word (decision 110): the step's
 	// wait is next read only once every voting member holds the step
 	rb.forgetWait(key, step)

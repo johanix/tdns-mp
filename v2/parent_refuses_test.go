@@ -685,6 +685,55 @@ func TestAStepTakenFromAMemberEndsTheWatchOfTheStepBefore(t *testing.T) {
 	}
 }
 
+// The watch may be noted again while the word is being kept: a replacement
+// transition's step of the same key notes its own. The word ends only the
+// watch it was given at (CodeRabbit 4859568753).
+func TestTheWordEndsOnlyTheWatchItWasGivenAt(t *testing.T) {
+	r := newLeaverRig(t, "rewatched.remove.example.", "agent")
+	r.next() // names
+	r.next() // ns
+	r.next() // its wait
+	rb := &r.conf.InternalMp.reconciles
+	key, step := canonicalName(r.zone), removalKey("n", "ns")
+	replaced := SerialDigest{Serial: 43, Digest: "replacement"}
+	// the database held, the word waits to be kept with the store's lock
+	// held, the watch read by then
+	r.hdb.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.conf.goOnPastParent(r.zone)
+		done <- err
+	}()
+	for held, deadline := 0, time.Now().Add(5*time.Second); held < 10; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			r.hdb.Unlock()
+			t.Fatal("the word is not being kept")
+		}
+		if r.store.mu.TryLock() {
+			r.store.mu.Unlock()
+			held = 0
+		} else {
+			held++
+		}
+	}
+	rb.watches(key, step, replaced)
+	r.hdb.Unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("the word: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the word was not kept")
+	}
+	rb.mu.Lock()
+	watching, in := rb.zones[key].watching, rb.zones[key].watchedIn
+	rb.mu.Unlock()
+	if watching != step || in != replaced {
+		t.Errorf("the watch noted while the word was kept is gone: %q in %v", watching, in)
+	}
+}
+
 // The operator may name the zone in any case: the word is kept all the same,
 // and the turn it asks for comes.
 func TestTheWordIsKeptWhateverCaseTheZoneIsNamedIn(t *testing.T) {
