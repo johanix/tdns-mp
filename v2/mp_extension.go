@@ -130,7 +130,9 @@ type MPState struct {
 	// publishes them (publishHeldDsbootNames), after the syncs that load
 	// posted. A combine before then, the load's own re-apply of the _signal
 	// KEYs among them, served the names the restart restored, a CDS those
-	// syncs withdraw among them (CodeRabbit on #365).
+	// syncs withdraw among them (CodeRabbit on #365). Set when the zone is
+	// registered, before its first load (RegisterCombinerOnFirstLoad), and
+	// again at its re-apply (serveDsbootNamesAtFirstLoad).
 	dsbootHeldBack atomic.Bool
 }
 

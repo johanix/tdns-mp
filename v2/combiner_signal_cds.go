@@ -340,7 +340,8 @@ func (provider *MPZoneData) replaceDsboot(origin, owner string, rrtype uint16, r
 // the re-apply of the _signal KEYs that follows this, and whatever else
 // combines the zone off the loop, served them as the restart restored them,
 // a CDS the syncs withdraw among them (CodeRabbit on #365). Held back before
-// the posts, so that the loop's publish cannot come first.
+// the posts, so that the loop's publish cannot come first; for the combines
+// before this one, from the zone's registration (RegisterCombinerOnFirstLoad).
 func (mpzd *MPZoneData) serveDsbootNamesAtFirstLoad() {
 	mpzd.holdDsbootBack(true)
 	store := actingHeld.Load()

@@ -1240,6 +1240,56 @@ func TestAProviderZonesReapplyServesNoDsbootNameBeforeTheLoopsTurn(t *testing.T)
 	}
 }
 
+// A provider zone's combines from its first load on, before its re-apply
+// (cubic on #365): an update's combine once the zone is served, and the
+// first-load combine of a provider zone that allows edits, which runs before
+// the re-apply's callback. Each leaves the restored _dsboot names out; the
+// hold began at the re-apply, and they served the names as the restart
+// restored them, a CDS a hand-over had withdrawn.
+func TestAProviderZonesCombinesBeforeItsReapplyServeNoDsbootName(t *testing.T) {
+	const params = `servers="alpha" signers="alpha" nsmgmt="agent" parentsync="agent" pubcds`
+	for _, tc := range []struct {
+		name    string
+		combine func(t *testing.T, prov *MPZoneData, callbacks func())
+	}{
+		{"a combine once the zone is served", func(t *testing.T, prov *MPZoneData, callbacks func()) {
+			if _, err := prov.CombineWithLocalChanges(); err != nil {
+				t.Fatalf("the combine: %v", err)
+			}
+		}},
+		{"the first-load combine of a zone that allows edits", func(t *testing.T, prov *MPZoneData, callbacks func()) {
+			prov.Lock()
+			prov.MPOptions[tdns.OptAllowEdits] = true
+			prov.Unlock()
+			callbacks()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const zone = "early.dsboot.example."
+			d := newDsbootCombiner(t, zone, params, okCDNSKEY)
+			d.hand(params, 1, false, true)
+			d.cds(okCDS)
+			if got := d.served(consentNS1, dns.TypeCDS); len(got) != 1 {
+				t.Fatalf("the CDS before the restart: %v", got)
+			}
+			// a restart: the customer zone loads, and a hand-over withdraws
+			// the names before the provider zone has loaded
+			d.start(consentProviderZone, zone)
+			withActing(t, d.hdb)
+			d.load(zone, d.customerText(params, okCDNSKEY)).Ready = true
+			syncPostedDsbootNames()
+			d.hand(params, 2, false, false)
+			prov, callbacks := d.loadUntilCallbacks(consentProviderZone, consentProviderText())
+			tc.combine(t, prov, callbacks)
+			for _, rrtype := range dsbootTypes {
+				if got := d.served(consentNS1, rrtype); got != nil {
+					t.Errorf("a _dsboot %s served before the loop's turn: %v", dns.TypeToString[rrtype], got)
+				}
+			}
+		})
+	}
+}
+
 // A provider zone that does not allow a type does not get it, and says so.
 func TestADsbootNameNeedsTheProviderZonesAllowedRRtypes(t *testing.T) {
 	const zone = "allowed.dsboot.example."
