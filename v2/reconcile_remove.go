@@ -527,7 +527,7 @@ func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 			rb.mu.Unlock()
 			if err != nil {
 				if rb.sayOnce(key, "parent look "+err.Error()) {
-					lg.Warn("what the parent serves for the zone could not be read; a removal's step waits", "zone", zone, "err", err)
+					lg.Warn("what the parent serves for the zone could not be read", "zone", zone, "err", err)
 				}
 				return
 			}

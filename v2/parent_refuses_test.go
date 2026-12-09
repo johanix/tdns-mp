@@ -773,6 +773,34 @@ func TestAReplacementTransitionCountsItsOwnWait(t *testing.T) {
 	}
 }
 
+// With the transition done no removal's step waits: a look at the parent that
+// fails, as for the leaving provider's status, says only that it failed
+// (CodeRabbit 4859568783).
+func TestAFailedLookAtTheParentAfterTheTransitionSaysNoStepWaits(t *testing.T) {
+	r := newLeaverRig(t, "donelook.remove.example.", "agent")
+	r.run()
+	if st := status(t, r.store, r.zone); st.Phase != PhaseSteady {
+		t.Fatalf("the removal did not end: %+v", st)
+	}
+	mp := r.conf.MpConfig()
+	id, names := mp.Identity, mp.Local.Nameservers
+	mp.Identity, mp.Local.Nameservers = roleN, []string{"ns1.n.example."}
+	defer func() { mp.Identity, mp.Local.Nameservers = id, names }()
+	r.conf.InternalMp.reconciles.forget(canonicalName(r.zone))
+	r.parentErr = fmt.Errorf("no answer")
+	logbuf := &lockedBuffer{}
+	logTo(t, lg, slog.NewJSONHandler(logbuf, nil))
+	if line := r.conf.thawLine(r.zone); !strings.HasSuffix(line, "; safe to remove (what the parent names has not been read yet)") {
+		t.Fatalf("n's status with the parent not read: %q", line)
+	}
+	if !strings.Contains(logbuf.String(), "could not be read") {
+		t.Fatalf("the failed look is not logged:\n%s", logbuf)
+	}
+	if strings.Contains(logbuf.String(), "step waits") {
+		t.Errorf("a failed look after the transition says a step waits:\n%s", logbuf)
+	}
+}
+
 // The operator may name the zone in any case: the word is kept all the same,
 // and the turn it asks for comes.
 func TestTheWordIsKeptWhateverCaseTheZoneIsNamedIn(t *testing.T) {
