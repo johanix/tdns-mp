@@ -1201,6 +1201,45 @@ func TestTheDsbootSyncsAFirstLoadPostsRunOnceTheLoopStarts(t *testing.T) {
 	}
 }
 
+// A provider zone's first load with _signal KEYs to put back (CodeRabbit on
+// #365): its re-apply combines the zone off the message loop, before the
+// syncs the load posted have run there. That combine serves the KEY and
+// leaves the _dsboot names out until the loop publishes them; it served them
+// as the restart restored them, a CDS a hand-over had withdrawn.
+func TestAProviderZonesReapplyServesNoDsbootNameBeforeTheLoopsTurn(t *testing.T) {
+	const zone = "reapply.dsboot.example."
+	const params = `servers="alpha" signers="alpha" nsmgmt="agent" parentsync="agent" pubkey pubcds`
+	d := newDsbootCombiner(t, zone, params, okCDNSKEY)
+	d.hand(params, 1, true, true)
+	d.sendKey(zone)
+	d.cds(okCDS)
+	d.wantSignalKey("before the restart", zone, consentNS1)
+	if got := d.served(consentNS1, dns.TypeCDS); len(got) != 1 {
+		t.Fatalf("the CDS before the restart: %v", got)
+	}
+	// a restart: the customer zone loads, and a hand-over withdraws the
+	// names before the provider zone has loaded
+	d.start(consentProviderZone, zone)
+	withActing(t, d.hdb)
+	d.load(zone, d.customerText(params, okCDNSKEY)).Ready = true
+	syncPostedDsbootNames()
+	d.hand(params, 2, true, false)
+	d.load(consentProviderZone, consentProviderText())
+	d.wantSignalKey("at the provider zone's first load", zone, consentNS1)
+	for _, rrtype := range dsbootTypes {
+		if got := d.served(consentNS1, rrtype); got != nil {
+			t.Errorf("a _dsboot %s served by the re-apply, before the loop's turn: %v", dns.TypeToString[rrtype], got)
+		}
+	}
+	syncPostedDsbootNames() // the message loop's turn for what the first load posted
+	d.wantSignalKey("after the loop's turn", zone, consentNS1)
+	for _, rrtype := range dsbootTypes {
+		if got := d.served(consentNS1, rrtype); got != nil {
+			t.Errorf("a _dsboot %s served after the loop's turn, the hand-over withdrew it: %v", dns.TypeToString[rrtype], got)
+		}
+	}
+}
+
 // A provider zone that does not allow a type does not get it, and says so.
 func TestADsbootNameNeedsTheProviderZonesAllowedRRtypes(t *testing.T) {
 	const zone = "allowed.dsboot.example."

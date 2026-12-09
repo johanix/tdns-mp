@@ -1266,7 +1266,9 @@ func (mpzd *MPZoneData) ApplyPendingSignalKeys(hdb *HsyncDB) {
 	// One publish for the whole re-apply, after the loop: a name whose zone
 	// lacks consent has been retracted by then and is not put back here. The
 	// combine leaves an RRset alone that already reads as the contributions
-	// have it, so a zone that has the names publishes nothing.
+	// have it, so a zone that has the names publishes nothing. It leaves out
+	// the _dsboot names the zone holds: the message loop publishes them after
+	// the syncs posted above (serveDsbootNamesAtFirstLoad).
 	if _, err := mpzd.CombineWithLocalChanges(); err != nil {
 		lgCombiner.Error("startup re-apply: publishing the combiner state failed", "zone", mpzd.ZoneName, "err", err)
 	}

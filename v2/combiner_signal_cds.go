@@ -335,8 +335,14 @@ func (provider *MPZoneData) replaceDsboot(origin, owner string, rrtype uint16, r
 // before the restart until it has.
 //
 // The syncs and the publish run on the combiner's message loop, which this
-// posts them to (postDsbootSync), the publish after the syncs.
+// posts them to (postDsbootSync), the publish after the syncs. Until the
+// publish, every combine of the zone leaves the names out (dsbootHeldBack):
+// the re-apply of the _signal KEYs that follows this, and whatever else
+// combines the zone off the loop, served them as the restart restored them,
+// a CDS the syncs withdraw among them (CodeRabbit on #365). Held back before
+// the posts, so that the loop's publish cannot come first.
 func (mpzd *MPZoneData) serveDsbootNamesAtFirstLoad() {
+	mpzd.holdDsbootBack(true)
 	store := actingHeld.Load()
 	for _, zone := range append(store.zoneNames(), store.zonesHandedNone()...) {
 		child, ok := Zones.Get(zone)
@@ -352,14 +358,27 @@ func (mpzd *MPZoneData) serveDsbootNamesAtFirstLoad() {
 // at its first load. A failure is kept, and the combiner tries again every
 // minute (syncOwedDsbootNames): a customer zone that has not loaded, or
 // holds no hand-over, syncs nothing that would publish them, and they are
-// not served until some later combine of the provider zone.
+// not served until some later combine of the provider zone. From here on the
+// zone's combines take the names in (dsbootHeldBack).
 func (mpzd *MPZoneData) publishHeldDsbootNames() (err error) {
 	defer func() { actingHeld.Load().oweDsboot(mpzd.ZoneName, err != nil) }()
+	mpzd.holdDsbootBack(false)
 	if !mpzd.holdsDsbootNames() {
 		return nil
 	}
 	_, err = mpzd.CombineWithLocalChanges()
 	return err
+}
+
+// holdDsbootBack keeps the zone's _dsboot names out of its combines, or lets
+// them in again (MPState.dsbootHeldBack). A zone with no MP state holds none.
+func (mpzd *MPZoneData) holdDsbootBack(held bool) {
+	mpzd.Lock()
+	mp := mpzd.MP
+	mpzd.Unlock()
+	if mp != nil {
+		mp.dsbootHeldBack.Store(held)
+	}
 }
 
 // holdsDsbootNames: some origin contributes a _dsboot name to this zone.
