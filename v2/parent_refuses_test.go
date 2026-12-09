@@ -5,6 +5,7 @@ package tdnsmp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -428,6 +429,29 @@ func TestTheOperatorsWordEndsTheWatchAndNotWhatFollowsIt(t *testing.T) {
 	r.parentErr = fmt.Errorf("no answer")
 	if line := r.conf.thawLine(r.zone); !strings.HasSuffix(line, "; safe to remove (what the parent names has not been read yet)") {
 		t.Errorf("n's status with the parent not read: %q", line)
+	}
+}
+
+// A word is kept for the transition its watch was read in. A transition
+// activated since, which may watch a step of the same key, keeps none: its
+// watch ends only by a word given for it.
+func TestAWordReadInAnotherTransitionIsNotKept(t *testing.T) {
+	r := newLeaverRig(t, "moved.remove.example.", "agent")
+	r.next() // names
+	r.next() // ns
+	r.next() // its wait
+	step := removalKey("n", "ns")
+	if err := r.store.giveParentWord(r.zone, step, sd(r.n)); err == nil || errors.Is(err, errToldUnchanged) {
+		t.Errorf("a word read in the transition to %d, with the one to %d under way: %v", r.n.Serial, r.v.Serial, err)
+	}
+	if r.store.parentWord(r.zone, step) {
+		t.Fatal("a word read in another transition was kept")
+	}
+	if err := r.store.giveParentWord(r.zone, step, sd(r.v)); err != nil {
+		t.Fatalf("the word in the transition under way: %v", err)
+	}
+	if !r.store.parentWord(r.zone, step) {
+		t.Error("the word in the transition under way was not kept")
 	}
 }
 

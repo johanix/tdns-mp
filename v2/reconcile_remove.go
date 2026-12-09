@@ -865,8 +865,10 @@ func (b *reconcileBook) warnDue(zone string, now time.Time) bool {
 }
 
 // giveParentWord keeps the leader's operator's word for a step's watch, the
-// zone named in any case.
-func (s *InstructionStore) giveParentWord(zone, step string) error {
+// zone named in any case, in the transition to active, the one the watch was
+// read in. A step's key names no transition, so a word for another's keeps
+// nothing: that one's watch would end with no word given for it.
+func (s *InstructionStore) giveParentWord(zone, step string, active SerialDigest) error {
 	s.mu.Lock()
 	name, _ := s.zoneLocked(zone)
 	s.mu.Unlock()
@@ -874,6 +876,9 @@ func (s *InstructionStore) giveParentWord(zone, step string) error {
 		return fmt.Errorf("zone %s: no serials kept", zone)
 	}
 	return s.update(name, func(z *zoneSerials) error {
+		if z.Active == nil || z.Active.SerialDigest != active {
+			return fmt.Errorf("zone %s: the transition to serial %d is no longer the one under way", zone, active.Serial)
+		}
 		if !z.reconciling() || slices.Contains(z.ParentWords, step) {
 			return errToldUnchanged
 		}
@@ -901,13 +906,18 @@ func (s *InstructionStore) parentWord(zone, step string) bool {
 func (conf *Config) goOnPastParent(zone string) (string, error) {
 	rb := &conf.InternalMp.reconciles
 	key := canonicalName(zone)
+	// the transition, read before the watch: one activated since keeps no word
+	var active SerialDigest
+	if a, _ := conf.InternalMp.Instructions.activeSerial(zone); a != nil {
+		active = *a
+	}
 	rb.mu.Lock()
 	step := rb.zone(key).watching
 	rb.mu.Unlock()
 	if step == "" {
 		return "", fmt.Errorf("no removal's step here watches the parent of zone %s", zone)
 	}
-	if err := conf.InternalMp.Instructions.giveParentWord(zone, step); err != nil && !errors.Is(err, errToldUnchanged) {
+	if err := conf.InternalMp.Instructions.giveParentWord(zone, step, active); err != nil && !errors.Is(err, errToldUnchanged) {
 		return "", fmt.Errorf("zone %s: the word for step %q could not be kept: %w", zone, step, err)
 	}
 	rb.watches(key, "")
