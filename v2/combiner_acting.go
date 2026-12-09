@@ -37,7 +37,9 @@ type actingStore struct {
 	hdb   *HsyncDB // nil: in memory only
 	zones map[string]*heldHandover
 	owed  map[string]bool // zones whose combine by the hand-over held failed
-	// zones whose _dsboot names the last sync left behind, by key: their names
+	// zones whose _dsboot names the last sync left behind, and provider zones
+	// whose first load did not publish the names they hold, by key: their
+	// names
 	dsbootOwed map[string]string
 	// zones whose agent handed no instructions since the last hand-over of
 	// some, by key: their _dsboot names go (handedNone). Kept on hdb too

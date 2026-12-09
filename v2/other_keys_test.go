@@ -1061,6 +1061,55 @@ func TestTheDsbootNamesAreServedAgainAfterARestart(t *testing.T) {
 	}
 }
 
+// A provider zone whose first load could not publish the _dsboot names it
+// holds (CodeRabbit on #365), the customer zone yet to load: no sync of the
+// customer's publishes them, and the combiner's loop tries again.
+func TestAProviderZonesFirstLoadPublishThatFailedIsTriedAgain(t *testing.T) {
+	const zone = "firstload.dsboot.example."
+	const params = `servers="alpha" signers="alpha" nsmgmt="agent" parentsync="agent" pubcds`
+	d := newDsbootCombiner(t, zone, params, okCDNSKEY)
+	d.hand(params, 1, false, true)
+	d.cds(okCDS)
+	if got := d.served(consentNS1, dns.TypeCDS); len(got) != 1 {
+		t.Fatalf("the CDS before the restart: %v", got)
+	}
+	d.start(consentProviderZone, zone)
+	withActing(t, d.hdb)
+	// the provider zone's first load, as load has it, with its publish failing
+	zd, _ := tdns.Zones.Get(consentProviderZone)
+	if _, _, err := zd.ReadZoneData(consentProviderText(), true); err != nil {
+		t.Fatal(err)
+	}
+	prov, _ := Zones.Get(consentProviderZone)
+	prov.snapshotUpstreamData(zd)
+	prov.populateMPdata(d.mp, prov.roles())
+	zd.InstallInitialSnapshot()
+	zd.ZoneStore = tdns.XfrZone
+	callbacks := zd.OnFirstLoad
+	zd.OnFirstLoad = nil
+	for _, cb := range callbacks {
+		cb(zd)
+	}
+	zd.ZoneStore = tdns.MapZone
+	store := actingHeld.Load()
+	if got := store.zonesOwingDsboot(); !slices.Equal(got, []string{consentProviderZone}) {
+		t.Fatalf("the zones owing their names after the publish failed: %v", got)
+	}
+	if got := d.served(consentNS1, dns.TypeCDS); got != nil {
+		t.Fatalf("the CDS served, the publish failed: %v", got)
+	}
+	if err := prov.syncDsbootNames(); err != nil || !slices.Equal(store.zonesOwingDsboot(), []string{consentProviderZone}) {
+		t.Fatalf("a sync of the provider zone, as its refresh makes, took it off the zones owing their names: %v %v", err, store.zonesOwingDsboot())
+	}
+	syncOwedDsbootNames()
+	if got := d.served(consentNS1, dns.TypeCDS); len(got) != 1 {
+		t.Errorf("the CDS once tried again: %v", got)
+	}
+	if got := store.zonesOwingDsboot(); len(got) != 0 {
+		t.Errorf("the zones owing their names once tried again: %v", got)
+	}
+}
+
 // A provider zone that does not allow a type does not get it, and says so.
 func TestADsbootNameNeedsTheProviderZonesAllowedRRtypes(t *testing.T) {
 	const zone = "allowed.dsboot.example."
@@ -1202,6 +1251,68 @@ func TestADsbootWithdrawalWhosePublishFailedIsPublishedWhenTriedAgain(t *testing
 			}
 			if got := store.zonesOwingDsboot(); len(got) != 0 {
 				t.Errorf("the zones owing their names once tried again: %v", got)
+			}
+		})
+	}
+}
+
+// A change of a zone's _dsboot names whose save failed (CodeRabbit on #365):
+// a withdrawal, and a replacement. The sync is owed until the store holds
+// the change, and a reapply, which reloads the store, serves what the sets
+// and the apex say, not the name as it was before.
+func TestADsbootChangeWhoseSaveFailedIsSavedWhenTriedAgain(t *testing.T) {
+	const params = `servers="alpha" signers="alpha" nsmgmt="agent" parentsync="agent" pubcds`
+	for _, tc := range []struct {
+		name   string
+		change func(d *dsbootCombiner)
+		want   string // in the CDS served at the end; "" for none
+	}{
+		{"a withdrawal", func(d *dsbootCombiner) {
+			h := handoverFor(d.t, d.zone, d.records(params)...)
+			h.Step, h.Sets.Pubcds = 2, false
+			if resp := handTo(d.conf, h, consentAgent); resp.Status != "partial" {
+				d.t.Fatalf("the withdrawal whose save fails: %s: %s", resp.Status, resp.Message)
+			}
+		}, ""},
+		{"a replacement", func(d *dsbootCombiner) { d.cds(okCDSRolled) }, "54321"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const zone = "unsaved.dsboot.example."
+			d := newDsbootCombiner(t, zone, params)
+			d.hand(params, 1, false, true)
+			d.cds(okCDS)
+			if got := d.served(consentNS1, dns.TypeCDS); len(got) != 1 {
+				t.Fatalf("the CDS before the change: %v", got)
+			}
+			prov, _ := Zones.Get(consentProviderZone)
+			prov.Lock()
+			persist := prov.MP.PersistContributions
+			prov.MP.PersistContributions = func(string, string, map[string]map[uint16]core.RRset) error {
+				return errors.New("the store fails")
+			}
+			prov.Unlock()
+			tc.change(d)
+			store := actingHeld.Load()
+			if got := store.zonesOwingDsboot(); !slices.Equal(got, []string{zone}) {
+				t.Fatalf("the zones owing their names while the save fails: %v", got)
+			}
+
+			prov.Lock()
+			prov.MP.PersistContributions = persist
+			prov.Unlock()
+			syncOwedDsbootNames()
+			if got := store.zonesOwingDsboot(); len(got) != 0 {
+				t.Errorf("the zones owing their names once tried again: %v", got)
+			}
+			if _, err := CombinerReapplyContributions(consentProviderZone, d.hdb); err != nil {
+				t.Fatal(err)
+			}
+			got := d.served(consentNS1, dns.TypeCDS)
+			switch {
+			case tc.want == "" && len(got) != 0:
+				t.Errorf("the withdrawn CDS served again by a reapply: %v", got)
+			case tc.want != "" && (len(got) != 1 || !strings.Contains(got[0], tc.want)):
+				t.Errorf("the CDS after a reapply: %v, want %s", got, tc.want)
 			}
 		})
 	}
