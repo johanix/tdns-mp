@@ -203,7 +203,7 @@ func dsServer(t *testing.T, answer func(r *dns.Msg)) (string, *dsAsked) {
 func TestTheParentIsAskedForTheDSOverTCPAloneWithDNSSECOK(t *testing.T) {
 	p := newDSParent(t, "parent.example.", "child.parent.example.")
 	server, asked := dsServer(t, func(r *dns.Msg) { r.Answer = p.sign(t, p.ds(t, 1)) })
-	got, err := askParentDS(p.child, server)
+	got, err := askParentDS(p.child, p.zone, server)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("the signed DS over TCP: %v, err %v; want the one DS", got, err)
 	}
@@ -211,7 +211,7 @@ func TestTheParentIsAskedForTheDSOverTCPAloneWithDNSSECOK(t *testing.T) {
 		t.Errorf("asked over UDP %d times and over TCP %d, DO %v, RD %v; want TCP once, DO set, RD clear", udp, tcp, do, rd)
 	}
 	truncated, _ := dsServer(t, func(r *dns.Msg) { r.Truncated = true })
-	if got, err := askParentDS(p.child, truncated); err == nil {
+	if got, err := askParentDS(p.child, p.zone, truncated); err == nil {
 		t.Errorf("a reply truncated over TCP: %v, want no answer", got)
 	}
 }
@@ -267,7 +267,7 @@ func TestAParentServersDSReplyCountsOnlyAsItValidates(t *testing.T) {
 		{"SERVFAIL", dns.RcodeServerFailure, nil, nil, 0, false},
 	} {
 		server, _ := dsServer(t, func(r *dns.Msg) { r.Rcode, r.Answer, r.Ns = c.rcode, c.answer, c.auth })
-		got, err := askParentDS(child, server)
+		got, err := askParentDS(child, parent, server)
 		if (err == nil) != c.answered || len(got) != c.records {
 			t.Errorf("%s: %d records, err %v; want %d records, answered %v", c.name, len(got), err, c.records, c.answered)
 		}
@@ -287,7 +287,7 @@ func TestTheChildsOwnDenialAtEveryParentServerTellsNothing(t *testing.T) {
 	auth := slices.Concat(signedBy(t, child, childKey, childPriv, childSOA), signedBy(t, child, childKey, childPriv, childNSEC))
 	a, _ := dsServer(t, func(r *dns.Msg) { r.Ns = auth })
 	b, _ := dsServer(t, func(r *dns.Msg) { r.Ns = auth })
-	seen, err := dsAtEveryServer([]string{a, b}, func(s string) ([]dns.RR, error) { return askParentDS(child, s) })
+	seen, err := dsAtEveryServer([]string{a, b}, func(s string) ([]dns.RR, error) { return askParentDS(child, parent, s) })
 	if err == nil || seen.unsigned {
 		t.Errorf("the child's denial at every server: seen %+v, err %v; want nothing known", seen, err)
 	}
@@ -313,7 +313,7 @@ func TestAProvablyInsecureParentIsReadAsItStands(t *testing.T) {
 		{"a referral", nil, []dns.RR{dsTestRR(t, child+" 3600 IN NS ns1."+child)}, 0, false},
 	} {
 		server, _ := dsServer(t, func(r *dns.Msg) { r.Answer, r.Ns = c.answer, c.auth })
-		got, err := askParentDS(child, server)
+		got, err := askParentDS(child, parent, server)
 		if (err == nil) != c.answered || len(got) != c.records {
 			t.Errorf("%s: %d records, err %v; want %d records, answered %v", c.name, len(got), err, c.records, c.answered)
 		}
@@ -335,7 +335,7 @@ func TestEachServersDSReplyIsValidatedOnItsOwn(t *testing.T) {
 		t.Fatalf("the cache's verdict on the DS RRset is %s; the test wants it Secure", cache.ValidationStateToString[state])
 	}
 	server, _ := dsServer(t, func(r *dns.Msg) { r.Answer = served })
-	if got, err := askParentDS(child, server); err == nil {
+	if got, err := askParentDS(child, parent, server); err == nil {
 		t.Errorf("a DS RRset no key validates: %v, want no answer, not the cache's Secure verdict", got)
 	}
 }
@@ -351,7 +351,7 @@ func TestAStaleSignedDSRRsetAtOneServerKeepsTheJoinersDSFromCounting(t *testing.
 	fresh, _ := dsServer(t, func(r *dns.Msg) { r.Answer = freshSet })
 	stale, _ := dsServer(t, func(r *dns.Msg) { r.Answer = p.sign(t, p.ds(t, 1)) })
 	look := func(servers ...string) (parentDSSeen, error) {
-		return dsAtEveryServer(servers, func(s string) ([]dns.RR, error) { return askParentDS(child, s) })
+		return dsAtEveryServer(servers, func(s string) ([]dns.RR, error) { return askParentDS(child, parent, s) })
 	}
 	seen, err := look(fresh, stale)
 	switch {
@@ -368,5 +368,38 @@ func TestAStaleSignedDSRRsetAtOneServerKeepsTheJoinersDSFromCounting(t *testing.
 		t.Fatalf("an older RRset whose signature fails: silent %v, err %v; want that server silent", seen.silent, err)
 	case !seen.records[p.record(t, 1)] || !seen.records[p.record(t, 2)]:
 		t.Errorf("the records at every server that answered %v; want both DS", seen.records)
+	}
+}
+
+// A denial counts only by the parent zone's own SOA, the parent the agent's
+// resolver finds, never a zone the reply names. An unsigned denial with the SOA
+// of a zone above the parent that the validator holds Insecure is no answer from
+// a Secure parent, and nor is a DS RRset signed by that zone (CodeRabbit on
+// #438).
+func TestADenialFromAZoneAboveTheParentIsNoAnswer(t *testing.T) {
+	const grand, parent, child = "example.", "parent.example.", "child.parent.example."
+	p := newDSParent(t, parent, child)
+	p.rrcache.ZoneMap.Set(grand, &cache.Zone{ZoneName: grand, State: cache.ValidationStateInsecure})
+	grandKey, grandPriv := signingKey(t, grand)
+	grandSOA := dsTestRR(t, grand+" 3600 IN SOA ns1."+grand+" hostmaster."+grand+" 1 7200 1800 604800 300")
+	for _, c := range []struct {
+		name   string
+		answer []dns.RR
+		auth   []dns.RR
+	}{
+		{"an unsigned denial by the SOA above the parent", nil, []dns.RR{grandSOA}},
+		{"a signed denial by the SOA above the parent", nil, signedBy(t, grand, grandKey, grandPriv, grandSOA)},
+		{"a DS RRset signed by the zone above the parent", signedBy(t, grand, grandKey, grandPriv, p.ds(t, 1)), nil},
+	} {
+		server, _ := dsServer(t, func(r *dns.Msg) { r.Answer, r.Ns = c.answer, c.auth })
+		if got, err := askParentDS(child, parent, server); err == nil {
+			t.Errorf("%s: %d records, want no answer", c.name, len(got))
+		}
+	}
+	a, _ := dsServer(t, func(r *dns.Msg) { r.Ns = []dns.RR{grandSOA} })
+	b, _ := dsServer(t, func(r *dns.Msg) { r.Ns = []dns.RR{grandSOA} })
+	seen, err := dsAtEveryServer([]string{a, b}, func(s string) ([]dns.RR, error) { return askParentDS(child, parent, s) })
+	if err == nil || seen.unsigned {
+		t.Errorf("that denial at every server: seen %+v, err %v; want nothing known", seen, err)
 	}
 }

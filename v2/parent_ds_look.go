@@ -14,9 +14,11 @@
  *   - A denial from the parent zone that validates Secure: it serves no DS. That
  *     is an NSEC or NSEC3 at the delegation with no DS in its bitmap, or an
  *     NSEC3 opt-out span, which validates Insecure.
- *   - Bogus or Indeterminate, a referral, a denial from the child's own zone (a
- *     server that hosts both and answers the DS from the child's side), or a
- *     server that does not answer: it has not answered.
+ *   - Bogus or Indeterminate, a referral, a denial by any SOA but the parent's
+ *     (the child's own, from a server that hosts both and answers the DS from
+ *     the child's side, or a zone's above the parent), or a server that does
+ *     not answer: it has not answered. The parent is the zone the agent's
+ *     resolver finds, never the one a reply names.
  *   - A provably insecure parent, with no secure chain to it or an algorithm the
  *     IMR cannot verify, validates Insecure: the reply is read as it stands.
  *     No validator reaches the child's DS through such a parent anyway.
@@ -70,13 +72,18 @@ const (
 	parentDSValidateBound = 10 * time.Second
 )
 
-// askParentDS asks one parent server for the zone's DS RRset, over TCP with
-// DNSSEC OK, and reads its reply as parentDSIn does: the records it serves, none
-// for a denial that validates, or an error when it has not answered.
-func askParentDS(zone, server string) ([]dns.RR, error) {
+// askParentDS asks one server of the zone's parent for the zone's DS RRset,
+// over TCP with DNSSEC OK, and reads its reply as parentDSIn does: the records
+// it serves, none for a denial that validates, or an error when it has not
+// answered. parent is the parent zone as the agent's resolver finds it, never
+// as a reply names it.
+func askParentDS(zone, parent, server string) ([]dns.RR, error) {
 	v := parentDSValidator()
-	if v == nil {
+	switch {
+	case v == nil:
 		return nil, fmt.Errorf("%s: %w", server, errNoDSValidator)
+	case parent == "":
+		return nil, fmt.Errorf("%s: the parent of %s is not known", server, zone)
 	}
 	m := new(dns.Msg)
 	m.SetQuestion(dns.Fqdn(zone), dns.TypeDS)
@@ -93,18 +100,21 @@ func askParentDS(zone, server string) ([]dns.RR, error) {
 	}
 	vctx, vcancel := context.WithTimeout(context.Background(), parentDSValidateBound)
 	defer vcancel()
-	return parentDSIn(vctx, v, r, m, server)
+	return parentDSIn(vctx, v, r, m, parent, server)
 }
 
 // parentDSIn is the zone's DS records in a parent server's reply r to query, as
 // v validates them. Only DS records the zone owns count, with the RRSIGs over
-// them (readServed). A DS RRset that validates Secure or Insecure is served; a
-// denial from a zone above the child that validates Secure or Insecure serves
-// none. Anything else is no answer, not "no DS": a referral, a reply with no
-// SOA, a denial from the child's own zone, and whatever validates Bogus or
-// Indeterminate. The TTLs are those served: a validation that lowers them to
-// what is left of a signature works on a copy.
-func parentDSIn(ctx context.Context, v dsValidator, r, query *dns.Msg, server string) ([]dns.RR, error) {
+// them (readServed). A DS RRset that validates Secure or Insecure is served. A
+// denial serves none when it validates Secure or Insecure and comes with the
+// SOA of parent, the zone the agent's resolver finds: the validator judges a
+// denial by the zone its SOA names, so a reply that names another, the child
+// or a zone above the parent held Insecure, would be judged by that zone.
+// Anything else is no answer, not "no DS": a referral, a reply with no SOA, a
+// denial by another zone's SOA, and whatever validates Bogus or Indeterminate.
+// The TTLs are those served: a validation that lowers them to what is left of
+// a signature works on a copy.
+func parentDSIn(ctx context.Context, v dsValidator, r, query *dns.Msg, parent, server string) ([]dns.RR, error) {
 	zone := query.Question[0].Name
 	served, _, err := readServed(r, query, dns.TypeDS)
 	switch {
@@ -121,9 +131,11 @@ func parentDSIn(ctx context.Context, v dsValidator, r, query *dns.Msg, server st
 	switch {
 	case soa == "":
 		return nil, fmt.Errorf("%s: no DS and no SOA in its reply (%s)", server, dns.RcodeToString[r.Rcode])
-	case !dns.IsSubDomain(soa, zone) || sameName(soa, zone):
-		// a server that hosts both zones, answering the DS from the child's side
-		return nil, fmt.Errorf("%s: no DS, by the SOA of %s, not of a zone above %s (%s)", server, soa, zone, dns.RcodeToString[r.Rcode])
+	case !sameName(soa, parent):
+		// the child's own, from a server that hosts both zones and answers
+		// the DS from the child's side; or a zone's above the parent, whose
+		// verdict would say nothing of the parent's
+		return nil, fmt.Errorf("%s: no DS, by the SOA of %s, not of the parent %s (%s)", server, soa, parent, dns.RcodeToString[r.Rcode])
 	}
 	got, verr := v.ValidateServedDenial(ctx, zone, dns.TypeDS, uint8(r.Rcode), imrcore.AuthorityRRsets(r.Ns))
 	if ok, why := dsVerdictTells(got.State, got.EDEText, verr); !ok {

@@ -1887,12 +1887,12 @@ func TestAParentServersAnswerWithNoDSCountsAgainstTheDS(t *testing.T) {
 		{"NXDOMAIN beside it", []string{holds, nxdomain}, false},
 		{"a refusal beside it", []string{holds, refused}, true},
 	} {
-		seen, err := dsAtEveryServer(c.servers, func(s string) ([]dns.RR, error) { return askParentDS(zone, s) })
+		seen, err := dsAtEveryServer(c.servers, func(s string) ([]dns.RR, error) { return askParentDS(zone, "adding.example.", s) })
 		if err != nil || seen.records[parentDSRecord{7, dns.ED25519, dns.SHA256, "00"}] != c.tagged {
 			t.Errorf("%s: the records %v (%v), want the DS counted %v", c.name, seen.records, err, c.tagged)
 		}
 	}
-	if _, err := dsAtEveryServer([]string{refused}, func(s string) ([]dns.RR, error) { return askParentDS(zone, s) }); err == nil {
+	if _, err := dsAtEveryServer([]string{refused}, func(s string) ([]dns.RR, error) { return askParentDS(zone, "adding.example.", s) }); err == nil {
 		t.Error("a server that refuses, and no other: nothing should be known")
 	}
 }
@@ -2985,14 +2985,14 @@ func TestAParentReferralIsNoAnswerForTheDS(t *testing.T) {
 		{"another name's DS alone", reply(dns.RcodeSuccess, []dns.RR{otherDS}, nil), 0, true},
 		{"SERVFAIL", reply(dns.RcodeServerFailure, nil, nil), 0, true},
 	} {
-		got, err := parentDSIn(ctx, v, c.r, query, "192.0.2.53:53")
+		got, err := parentDSIn(ctx, v, c.r, query, parent, "192.0.2.53:53")
 		if (err != nil) != c.noReply || len(got) != c.records {
 			t.Errorf("%s: %d records, err %v; want %d records, no answer %v", c.name, len(got), err, c.records, c.noReply)
 		}
 	}
 	// every parent server refers: nothing is known, the zone is not unsigned
 	refer := func(string) ([]dns.RR, error) {
-		return parentDSIn(ctx, v, reply(dns.RcodeSuccess, nil, []dns.RR{ns}), query, "x")
+		return parentDSIn(ctx, v, reply(dns.RcodeSuccess, nil, []dns.RR{ns}), query, parent, "x")
 	}
 	if seen, err := dsAtEveryServer([]string{"a", "b"}, refer); err == nil || seen.unsigned {
 		t.Errorf("every parent server refers: seen %+v, err %v; want no answer", seen, err)

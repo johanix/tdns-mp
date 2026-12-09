@@ -391,7 +391,7 @@ var parentDSLook = func(conf *Config, zone string) (parentDSSeen, error) {
 		return parentDSSeen{}, err
 	}
 	return dsAtEveryServer(mpzd.ParentServers, func(server string) ([]dns.RR, error) {
-		return askParentDS(mpzd.ZoneName, server)
+		return askParentDS(mpzd.ZoneName, mpzd.GetParent(), server)
 	})
 }
 
