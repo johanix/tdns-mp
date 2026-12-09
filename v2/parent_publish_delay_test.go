@@ -177,6 +177,44 @@ func TestADSTTLNeverSeenIsAnHourAndTheDelay(t *testing.T) {
 	}
 }
 
+// A DS served with TTL 0 has a TTL seen, 0, also once it is gone: the step waits
+// the delay alone, not the hour that stands for a TTL never seen (CodeRabbit on
+// #373).
+func TestADSTTLOfZeroServedIsATTLSeen(t *testing.T) {
+	seen, err := parentAtEveryServer([]string{parentA}, func(_ string, rrtype uint16) ([]dns.RR, error) {
+		if rrtype == dns.TypeNS {
+			return []dns.RR{&dns.NS{Hdr: dns.RR_Header{Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 600}, Ns: "ns1.a.example."}}, nil
+		}
+		return []dns.RR{&dns.DS{Hdr: dns.RR_Header{Rrtype: dns.TypeDS, Class: dns.ClassINET}, KeyTag: 2, Algorithm: 15, DigestType: dns.SHA256, Digest: "0002"}}, nil
+	})
+	if err != nil || seen.dsTTL != 0 || !seen.dsTTLKnown() {
+		t.Fatalf("a DS served at TTL 0: TTL %d, known %v, err %v", seen.dsTTL, seen.dsTTLKnown(), err)
+	}
+	logs := captureLog(t)
+	r := newSweepRig(t, "dszero.remove.example.")
+	r.toDSStep()
+	r.newLook()
+	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{2}, dsServed: true})
+	r.next()
+	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, dsTold: true}) // no DS at all
+	r.next()
+	for _, term := range []string{"outcome=ds-seen", "parent_ds_ttl=0s", "ttl_seen=true"} {
+		if !strings.Contains(logs.String(), term) {
+			t.Errorf("no %s in the log", term)
+		}
+	}
+	r.aged(4 * time.Minute) // within the delay
+	r.next()
+	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Fatalf("its DNSKEY went within the delay: %v", r.withdrawals)
+	}
+	r.aged(2 * time.Minute)
+	r.next()
+	if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Errorf("its DNSKEY did not go after the TTL of 0 and the delay: %v, steps %v", r.withdrawals, r.taken())
+	}
+}
+
 // The project owner's rule: this DS not in the parent's DS RRset, the step ends at
 // once. Never seen here and every server telling so: no TTL, no delay, whatever
 // other providers' DS the parent serves.

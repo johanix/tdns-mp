@@ -382,6 +382,7 @@ type parentSeen struct {
 	ds       []uint16     // the key tags of its DS RRset
 	dsRRs    []*dns.DS    // the same RRset, whole
 	dsTTL    uint32       // the largest, as last served
+	dsServed bool         // a DS was served, so dsTTL is a TTL seen, 0 included (dsTTLKnown)
 	noNS     bool         // of one server: its NS query failed, so it tells nothing of them; of a look: no server told them
 	noDS     bool         // of one server: it tells nothing of its DS (parentAtEveryServer); of a look: no server told it
 	dsTold   bool         // every server asked told of its DS, in this look
@@ -396,8 +397,8 @@ type parentSeen struct {
 // to this look, so what it gave may be held that long from here. That is a time,
 // not a TTL, so it runs out by itself.
 func (seen *parentSeen) after(last parentSeen) {
-	if seen.dsTTL == 0 {
-		seen.dsTTL = last.dsTTL // as last served
+	if !seen.dsTTLKnown() {
+		seen.dsTTL, seen.dsServed = last.dsTTL, last.dsServed // as last served
 	}
 	seen.dsEver = last.dsEver
 	for _, ds := range seen.dsRRs {
@@ -425,9 +426,12 @@ func (seen *parentSeen) keepUntold(last parentSeen) {
 		seen.ns, seen.nsTTL, seen.nsServer = last.ns, last.nsTTL, last.nsServer
 	}
 	if seen.noDS {
-		seen.ds, seen.dsRRs, seen.dsTTL = last.ds, last.dsRRs, last.dsTTL
+		seen.ds, seen.dsRRs, seen.dsTTL, seen.dsServed = last.ds, last.dsRRs, last.dsTTL, last.dsServed
 	}
 }
+
+// dsTTLKnown: the DS TTL was seen, a TTL of 0 included.
+func (seen parentSeen) dsTTLKnown() bool { return seen.dsTTL != 0 || seen.dsServed }
 
 func (one parentSeen) toldNS() bool { return !one.noNS }
 func (one parentSeen) toldDS() bool { return !one.noDS }
@@ -519,6 +523,7 @@ func serverSeen(server string, nsrrs, dsrrs []dns.RR) parentSeen {
 			seen.ds = append(seen.ds, ds.KeyTag)
 			seen.dsRRs = append(seen.dsRRs, ds)
 			seen.dsTTL = max(seen.dsTTL, ds.Hdr.Ttl)
+			seen.dsServed = true
 		}
 	}
 	return seen
@@ -542,6 +547,7 @@ func (seen *parentSeen) add(one parentSeen) {
 		seen.nsTTL, seen.nsServer = one.nsTTL, one.nsServer
 	}
 	seen.dsTTL = max(seen.dsTTL, one.dsTTL)
+	seen.dsServed = seen.dsServed || one.dsServed
 }
 
 // behind are the servers holding what holds asks of, while another that told of
@@ -923,7 +929,7 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	outcome, said := "ds-seen", "for the DS TTL"
 	switch {
 	case keysHeld && slices.ContainsFunc(seen.dsEver, theirs):
-		if seen.dsTTL != 0 {
+		if seen.dsTTLKnown() {
 			ttl = time.Duration(seen.dsTTL) * time.Second
 		}
 	case !keysHeld:
@@ -946,7 +952,7 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	}
 	// the wait's terms as they are read, and again if one of them changes
 	if rb.sayOnce(key, fmt.Sprintf("%s terms %s %s %s %s %s", wait, outcome, ttl, publish, since, until)) {
-		lg.Info("a removal's DS step counts its wait", "zone", zone, "provider", id, "outcome", outcome, "parent_ds_ttl", ttl, "ttl_seen", outcome == "ds-seen" && seen.dsTTL != 0, "parent_publish_delay", publish,
+		lg.Info("a removal's DS step counts its wait", "zone", zone, "provider", id, "outcome", outcome, "parent_ds_ttl", ttl, "ttl_seen", outcome == "ds-seen" && seen.dsTTLKnown(), "parent_publish_delay", publish,
 			"since", since.UTC().Format(time.RFC3339), "until", until.UTC().Format(time.RFC3339))
 	}
 	if time.Now().Before(until) {
