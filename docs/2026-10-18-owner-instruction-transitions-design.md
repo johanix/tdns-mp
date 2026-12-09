@@ -1,6 +1,6 @@
 # Changes to the zone owner's instructions: numbered by the owner, agreed before they act, carried out by the leader
 
-**Status:** PROPOSAL, 2026-10-18, revision 6 (2026-10-26); rule 2 amended 2026-10-28 and 2026-11-06; 3.2 amended 2026-11-02; 3.6 amended 2026-11-07.
+**Status:** PROPOSAL, 2026-10-18, revision 6 (2026-10-26); rule 2 amended 2026-10-28 and 2026-11-06; 3.2 amended 2026-11-02; 3.6 amended 2026-11-07; 3.9 added 2026-12-09.
 
 This document describes how tdns-mp handles a change of a zone owner's instructions: every edit of the zone's HSYNC3 or HSYNCPARAM records. It describes the design as it is meant to stand. The difference from today's code and the steps of the work are in the plan beside it, `2026-10-18-owner-instruction-transitions-plan.md`, whose section 6 lists the decisions this design rests on and the parts of the membership design it changes.
 
@@ -177,6 +177,19 @@ What no rule between agents covers is the owner's own action at the parent and i
 - A voting member that cannot be heard, or that is stuck on an old copy, holds the zone at N for as long, unless it is a leaving member that is not the leader and whose telling has not counted for the configured time. A heard, stuck leaving leader holds the zone until its operator stops it.
   *Amended 2026-11-02 (the project owner):* only an acknowledged beat shows that a member can be reached. A send that does not reach a member counts against that mechanism's own reading, not against the member, so it neither takes the group out of mutual OPERATIONAL nor costs the group its leader. A zone that reconciles with no leader says so in its status, with the cells of the group's matrix that are not OPERATIONAL, and it is logged at warn once the leaving time-out has passed. A member that really cannot be reached still holds the zone (plan S12, its status item 10; tdns-mp #337).
 - The owner raises the serial at every edit, follows the order of records and roles, does not revoke a leaving provider's access before "done", and waits for "done" before the next edit.
+
+### 3.9 Reading the parent's DS
+
+*Added 2026-12-09 (tdns-mp #437; the project owner, 2026-12-09).* Two steps read what the parent serves of the zone's DS RRset at every server of the parent: a new signer's DS step waits until each serves the joiner's DS (5.1), and a removal's DS step until none serves the leaver's (5.2 step 3). These queries are rare, and they decide when keys may be added or removed, so both read a server's reply the same way.
+
+- **Over TCP alone,** with DNSSEC OK. No UDP, so no reply is truncated, and none is asked again.
+- **Each server's reply is validated on its own,** against the parent zone's keys, chained from the trust anchor through the agent's resolver. A verdict the resolver already holds for the zone's DS RRset is not taken: another server may serve another RRset, and the resolver's verdict is for what it fetched.
+- **A DS RRset that validates** says that the server serves those records.
+- **A denial that validates** says that the server serves no DS: from the parent zone, an NSEC or NSEC3 at the delegation with no DS in its bitmap, an NSEC3 opt-out span over the child's name, or a name error.
+- **Bogus or indeterminate, a referral, or a server that does not answer:** that server has not answered. So has one that hosts both the parent and the child and answers the DS from the child's side: the child's own SOA comes with that denial, and it is signed by the child, so it does not validate as the parent's. A denial with no SOA of a zone above the child is no answer, signed or not.
+- **A provably insecure parent,** with no secure chain to it or an algorithm the agent cannot verify, is read as it stands, over TCP. No validator reaches the child's DS through it either.
+
+What stays: validation proves that a reply is genuine, not that it is current. A lagging server serves an older DS RRset whose signatures are still valid. So both steps still ask every server, a record counts only if every server that answers holds it (or, for a removal, none does), and the DS TTL wait after the step stays. The removal's look at the parent's NS RRset (5.2 step 2) stays a plain reading over TCP: a parent's NS records for a child are not signed.
 
 ## 4. Members that do not vote
 
