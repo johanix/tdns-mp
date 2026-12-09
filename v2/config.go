@@ -56,8 +56,11 @@ func (conf *Config) SetMpConfig(mp *MultiProviderConf) {
 func (conf *Config) RegisterMPRefreshCallbacks() {
 	// A zone that leaves the configuration takes its serials with it
 	// (design rule 3): at the start, and after every zone reload, which
-	// has removed it from tdns's zones by now.
+	// has removed it from tdns's zones by now. What its turns kept of its
+	// reconciliation goes too, even if its serials could not be dropped: a
+	// zone added back starts afresh.
 	conf.pruneInstructions()
+	conf.InternalMp.reconciles.prune(inMPConfig)
 	// the zones this parse found (#401), and nothing of tdns-mp's keeps a
 	// removed or replaced ZoneData alive
 	conf.InternalMp.mpZones.refresh()
@@ -71,6 +74,14 @@ func (conf *Config) RegisterMPRefreshCallbacks() {
 			conf.registerRefreshCallbacks(zd)
 		}
 	}
+}
+
+// inMPConfig: tdns holds the zone as multi-provider, so it is in this
+// agent's configuration. A zone a reload removed is not, even while its
+// serials outlive it because they could not be dropped.
+func inMPConfig(zone string) bool {
+	zd, ok := tdns.Zones.Get(zone)
+	return ok && zd.Option(tdns.OptMultiProvider)
 }
 
 // registerRefreshCallbacks appends tdns-mp's PreRefresh/PostRefresh closures
@@ -126,7 +137,7 @@ func (conf *Config) registerRefreshCallbacks(zd *MPZoneData) {
 func (conf *Config) pruneInstructions() {
 	var left []string
 	conf.InternalMp.Instructions.Prune(func(zone string) bool {
-		if zd, ok := tdns.Zones.Get(zone); ok && zd.Options[tdns.OptMultiProvider] {
+		if inMPConfig(zone) {
 			return true
 		}
 		left = append(left, zone)
@@ -396,6 +407,13 @@ type InternalMpConf struct {
 	// that run in this process, and what the hold of the leader's sync for
 	// the key needs besides (step 7b, key_hold.go).
 	keyPolls keyPollBook
+	// sig0Rolls: the passes of the leader's rolls of a zone's SIG(0) key
+	// that run (plan S17a, parentsync_roll.go); rollParent stands in for the
+	// parent in a test. Nil asks the parent through tdns.
+	sig0Rolls  rollBook
+	rollParent rollParent
+	// keyTrust: the parent's word a KEY drop waits for (parentsync_roll.go)
+	keyTrust keyTrustBook
 	// ownReads counts the re-reads of the agents' own state under way
 	// (own_read.go), until each has handed its answer back.
 	ownReads sync.WaitGroup
