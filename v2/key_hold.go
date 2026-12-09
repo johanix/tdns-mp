@@ -909,7 +909,10 @@ func (conf *Config) releaseKeyHold(ctx context.Context, zone ZoneName) {
 // owedSyncTakesNotify: a sync is owed for the zone's key, and the parent gives
 // a NOTIFY target now. That sync needs no key (holdForZoneKey), though its own
 // look found no target, or failed, and nothing else looks again while the
-// key's hold stands: retestKeyHolds asks here every 30 s.
+// key's hold stands: retestKeyHolds asks here every 30 s. With several KEYs at
+// the apex and one active, the parent's word at the send owes a sync too, one
+// that may have gone by NOTIFY (trustBeforeSigning); the owed mark cannot tell
+// the two apart, so there the sync waits for the hold to end, as it did.
 func (conf *Config) owedSyncTakesNotify(ctx context.Context, zone ZoneName) bool {
 	owed := slices.ContainsFunc(conf.InternalMp.CatchUp.keyOwedZones(), func(z ZoneName) bool {
 		return core.EqualNames(string(z), string(zone))
@@ -923,6 +926,11 @@ func (conf *Config) owedSyncTakesNotify(ctx context.Context, zone ZoneName) bool
 	}
 	if !owed {
 		return false
+	}
+	if kdb := conf.zoneKeyDB(zone); kdb != nil {
+		if zk, err := readZoneKey(kdb, zone); err == nil && zk.several() && len(zk.active) == 1 {
+			return false
+		}
 	}
 	mpzd, ok := Zones.Get(string(zone))
 	return ok && mpzd != nil && parentNotifyTarget(ctx, conf, mpzd.ZoneData) != nil

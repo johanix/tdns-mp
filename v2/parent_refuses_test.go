@@ -304,6 +304,44 @@ func TestASyncOwedWhenTheNotifyLookFailedIsAskedForOnceATargetIsFound(t *testing
 	}
 }
 
+// With several KEYs at the apex the parent's word at the send can refuse the
+// key while a NOTIFY goes: that sync is owed for the key all the same, until
+// the parent trusts it. The owed mark cannot tell it from one whose look for a
+// target failed, so the retest asks for neither while the hold stands: no other
+// NOTIFY, and no look for a target (the reviewer's run of CodeRabbit
+// 4830362998).
+func TestASyncOwedAtTheSendWithSeveralKEYsWaitsForTheParentsTrust(t *testing.T) {
+	saved := parentNotifyTarget
+	t.Cleanup(func() { parentNotifyTarget = saved })
+	r := newSeveralRig(t, "several.notified.example.")
+	if _, sent := r.explicitSync(t); !sent {
+		t.Fatal("no UPDATE went out while the parent trusted the key")
+	}
+	r.parentForgets(r.old.keyid)
+	var looks atomic.Int32
+	parentNotifyTarget = func(context.Context, *Config, *tdns.ZoneData) *tdns.DsyncTarget {
+		looks.Add(1)
+		return &tdns.DsyncTarget{}
+	}
+	if got, sent := r.explicitSync(t); sent {
+		t.Fatalf("an UPDATE went with a key the parent does not trust: %q", got)
+	}
+	owed := func() bool { return slices.Contains(r.conf.InternalMp.CatchUp.keyOwedZones(), r.zone) }
+	if !owed() {
+		t.Fatal("the sync the parent's word refused is not owed for the key")
+	}
+	before := looks.Load()
+	r.conf.retestKeyHolds(r.ctx)
+	r.conf.retestKeyHolds(r.ctx)
+	if !owed() {
+		t.Error("the retest released the sync owed until the parent trusts the key")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := looks.Load() - before; n != 0 {
+		t.Errorf("the retest looked for a NOTIFY target %d times while the key's hold stood", n)
+	}
+}
+
 // A parent that takes both: a NOTIFY needs no key, so the sync is not held. It
 // goes alone: no UPDATE signed with the refused key goes first, though the parent
 // takes UPDATE, and nothing is owed for the key.
