@@ -116,16 +116,18 @@ func serverRoleStatus(conf *Config, zone string, step heldStep, now time.Time) s
 	}
 	line := fmt.Sprintf("waiting for %s's nameservers to serve the zone from its upstream at serial %d or later", id, copySerial(zone))
 	if self && now.Sub(step.at) >= transferHelpAfter {
-		line += operatorMustPoint(mp, zone, id)
+		line += operatorMustPoint(mp, in, id)
 	}
 	return line
 }
 
 // operatorMustPoint is what the provider id's status adds for its operator:
-// what to point where, for the zone's transfer from its upstream.
-func operatorMustPoint(mp *MultiProviderConf, zone, id string) string {
+// what to point where, for the zone's transfer from its upstream, by the
+// reading in that the rest of the status is made from. Looked up again, one
+// status line could mix two readings of the zone (cubic on #365).
+func operatorMustPoint(mp *MultiProviderConf, in *Instructions, id string) string {
 	return fmt.Sprintf("; its operator must point %s at %s for the zone's transfer",
-		strings.Join(mp.Local.Nameservers, ", "), strings.Join(upstreamOf(instructionsFor(ZoneName(zone)), id), " or "))
+		strings.Join(mp.Local.Nameservers, ", "), strings.Join(upstreamOf(in, id), " or "))
 }
 
 // toldStepHeld: id's first-hand stamp tells that it holds step, of the

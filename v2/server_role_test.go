@@ -391,6 +391,26 @@ func TestTheStatusSaysWhatTheOperatorMustPoint(t *testing.T) {
 	}
 }
 
+// What the operator must point at is the upstream of the reading the rest of
+// the status is made from (cubic on #365). Looked up again, one status line
+// could mix two readings of the zone: its wait by one, the upstream by the
+// next. The zone's own reading has the newcomer's upstream a; the reading
+// handed, b.
+func TestWhatTheOperatorMustPointAtIsByTheStatussReading(t *testing.T) {
+	r := newServingRig(t, "reading.serving.example.", srNewcomer)
+	const later = "later.reading.serving.example."
+	instrTestZone(t, later, `3600 IN HSYNC3 ON a `+srUpstream+` .`, `3600 IN HSYNC3 ON b b.role.example. .`,
+		`3600 IN HSYNC3 ON n `+srNewcomer+` b`, `3600 IN HSYNCPARAM `+numberedText(`servers="a,b,n" signers="a,b"`))
+	in := instructionsFor(ZoneName(later))
+	if in == nil {
+		t.Fatal("no reading of the later instructions")
+	}
+	want := "; its operator must point ns1.n.example., ns2.n.example. at b.role.example. for the zone's transfer"
+	if got := operatorMustPoint(r.conf.MpConfig(), in, srNewcomer); got != want {
+		t.Errorf("by the reading handed: %q, want %q", got, want)
+	}
+}
+
 // A provider that a thaw's activation puts in servers= or signers=, a list
 // it was not in, is asked for the zone's state by every agent: peer-role
 // (design 5.1), as at a refresh.
