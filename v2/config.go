@@ -129,7 +129,7 @@ func (conf *Config) registerRefreshCallbacks(zd *MPZoneData) {
 func (conf *Config) pruneInstructions() {
 	var left []string
 	conf.InternalMp.Instructions.Prune(func(zone string) bool {
-		if zd, ok := tdns.Zones.Get(zone); ok && zd.Options[tdns.OptMultiProvider] {
+		if inMPConfig(zone) {
 			return true
 		}
 		left = append(left, zone)
