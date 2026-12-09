@@ -425,6 +425,105 @@ func TestTheVotersWordComesBeforeANewestWithNoVotingMember(t *testing.T) {
 	}
 }
 
+// roleU is a peer with an HSYNC3 record only where a test gives it one.
+const roleU = "u.role.example."
+
+// recordsWithU are freezeRecords with an ON record for roleU too.
+var recordsWithU = append(slices.Clone(freezeRecords), `3600 IN HSYNC3 ON u u.role.example. .`)
+
+// With no voting member under the newest serial, a member is one that a
+// serial held lists in its HSYNC3 records (the project owner, 2026-12-09, on
+// cubic's finding on #381). u, listed in no serial held, tells 93, which has
+// no voting member, while 41, under which a and b vote, is held: 93 is not
+// fetched from it. With 93 held too, u's telling of it takes nothing either:
+// the rule waits for the fleet's word. The same with a newest that has an
+// HSYNCPARAM and no HSYNC3 record, by which every peer would vote.
+func TestAPeerNoSerialHeldListsNeitherFetchesNorTakesTheNewest(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		newest func(t *testing.T) *Instructions
+	}{
+		{name: "records", newest: func(t *testing.T) *Instructions { return freezeAt(t, 91, "none", "", "") }},
+		{name: "bare", newest: func(t *testing.T) *Instructions { return jAt(t, 91, `nsmgmt="agent" suffix="bare"`) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newThawRig(t, c.name+".unlisted.novoter.restart.example.", "")
+			told := freezeAt(t, 93, "other", "", "")
+			r.noRecord(r.n, c.newest(t))
+			r.hear(roleU, tells(told, told), true)
+			v, _ := r.conf.restartView(r.zone, time.Now())
+			if len(v.fetch) != 0 || v.take != nil {
+				t.Fatalf("a peer no serial held lists tells 93: fetch %+v, take %+v", v.fetch, v.take)
+			}
+			if len(v.waits) == 0 {
+				t.Errorf("nothing waited for: %s", v.line())
+			}
+
+			if err := r.store.Hold(r.zone, told); err != nil {
+				t.Fatal(err)
+			}
+			r.conf.thawTurn(r.zone)
+			if r.known() != 0 {
+				t.Fatalf("93 held, a peer no serial held lists tells it: known %d", r.known())
+			}
+			if line := r.conf.thawLine(r.zone); !strings.Contains(line, "waiting for the word of a member, as a serial held gives roles") {
+				t.Errorf("the status while it waits: %q", line)
+			}
+		})
+	}
+}
+
+// u, listed in the HSYNC3 records of 41 alone, is a member by a serial held:
+// its telling of 93, which has no voting member, is fetched from it, and once
+// held, taken on its word.
+func TestAPeerASerialHeldListsIsAMemberForTheNewest(t *testing.T) {
+	r := newThawRig(t, "listed.novoter.restart.example.", "")
+	held := jAt(t, 41, `servers="a,b" nsmgmt="agent" suffix="u"`, recordsWithU...)
+	told := freezeAt(t, 93, "other", "", "")
+	r.noRecord(held, freezeAt(t, 91, "none", "", ""))
+	r.hear(roleU, tells(told, told), true)
+	v, _ := r.conf.restartView(r.zone, time.Now())
+	if len(v.fetch) != 1 || v.fetch[0].member != roleU || v.fetch[0].sd != sd(told) {
+		t.Fatalf("41 lists u, u tells 93: fetch %+v", v.fetch)
+	}
+	if err := r.store.Hold(r.zone, told); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := r.conf.restartView(r.zone, time.Now()); v.take == nil || *v.take != sd(told) || v.from != knownFromNoVoter {
+		t.Fatalf("93 held, u tells it: take %+v from %q: %s", v.take, v.from, v.line())
+	}
+	r.conf.thawTurn(r.zone)
+	if r.known() != 93 {
+		t.Errorf("after the turn: known %d", r.known())
+	}
+}
+
+// The leaving timeout still bounds the wait when only a peer no serial held
+// lists tells the newest: nothing is taken on its word, and once the timeout
+// has passed the newest is taken all the same.
+func TestTheLeavingTimeoutTakesTheNewestThatOnlyAnUnlistedPeerTells(t *testing.T) {
+	r := newThawRig(t, "timeout.unlisted.novoter.restart.example.", "")
+	newest := freezeAt(t, 93, "none", "", "")
+	r.noRecord(r.n, newest)
+	r.hear(roleU, tells(newest, newest), true)
+	r.conf.thawTurn(r.zone)
+	if r.known() != 0 {
+		t.Fatalf("taken on the word of a peer no serial held lists: known %d", r.known())
+	}
+	b := &r.conf.InternalMp.thaws
+	b.mu.Lock()
+	if _, ok := b.restartWaits[canonicalName(r.zone)]; !ok {
+		b.mu.Unlock()
+		t.Fatal("the rule does not wait")
+	}
+	b.restartWaits[canonicalName(r.zone)] = time.Now().Add(-leavingTimeoutFor(r.conf.MpConfig()))
+	b.mu.Unlock()
+	r.conf.thawTurn(r.zone)
+	if r.known() != 93 {
+		t.Errorf("the leaving timeout passed: known %d: %s", r.known(), r.conf.thawLine(r.zone))
+	}
+}
+
 // A member with no record does not take the active serial of a member that
 // neither leads nor votes under it.
 func TestAMemberWithNoRecordIgnoresAnotherMembersActive(t *testing.T) {

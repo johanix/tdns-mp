@@ -225,9 +225,12 @@ func (conf *Config) restartView(zone string, now time.Time) (restartView, bool) 
 // vetoes nothing. Otherwise the newest is taken: when a member heard within
 // the leaving timeout tells it active; when no serial held gives a role, so
 // there was no fleet with roles to hear; or once the leaving timeout has
-// passed since the rule first waited for that fleet's word. gen is
-// restartGen, read before the rule read the store.
+// passed since the rule first waited for that fleet's word. A member is one
+// listed in the HSYNC3 records of a serial this agent holds (listedHeld, the
+// project owner, 2026-12-09): the telling of a peer listed in none takes
+// nothing. gen is restartGen, read before the rule read the store.
 func (conf *Config) noVoterWord(v *restartView, newest *heldSerial, told map[string]toldStamp, gen uint64, now time.Time) {
+	s := conf.InternalMp.Instructions
 	timeout := leavingTimeoutFor(conf.MpConfig())
 	fresh := map[string]toldStamp{}
 	for k, st := range told {
@@ -243,9 +246,9 @@ func (conf *Config) noVoterWord(v *restartView, newest *heldSerial, told map[str
 	if v.take != nil {
 		return
 	}
-	take := !conf.InternalMp.Instructions.rolesHeld(v.zone)
+	take := !s.rolesHeld(v.zone)
 	for _, st := range fresh {
-		if st.Known && (SerialDigest{Serial: st.Active, Digest: st.ActiveDigest}) == newest.SerialDigest {
+		if st.Known && (SerialDigest{Serial: st.Active, Digest: st.ActiveDigest}) == newest.SerialDigest && s.listedHeld(v.zone, st.identity) {
 			take = true
 		}
 	}
@@ -277,6 +280,27 @@ func (s *InstructionStore) rolesHeld(zone string) bool {
 	return slices.ContainsFunc(z.Held, func(h heldSerial) bool {
 		return h.Reading != nil && len(identities(h.Reading.providers(slices.Concat(h.Reading.Servers, h.Reading.Signers)))) > 0
 	})
+}
+
+// listedHeld: id has an ON HSYNC3 record, with a role or without, in a
+// serial held of zone, active or not. It is what makes a peer a member for
+// the restart rule while no voting member is under the newest serial (the
+// project owner, 2026-12-09, on cubic's finding on #381): a peer that no
+// serial held lists has its telling neither fetched nor taken.
+func (s *InstructionStore) listedHeld(zone, id string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, z := s.zoneLocked(zone)
+	if z == nil {
+		return false
+	}
+	if z.Active != nil && listsAgent(z.Active.Reading, AgentId(id)) {
+		return true
+	}
+	return slices.ContainsFunc(z.Held, func(h heldSerial) bool { return listsAgent(h.Reading, AgentId(id)) })
 }
 
 // restartWaitHook, when set, runs in noVoterWord between rolesHeld and
@@ -352,7 +376,9 @@ func (b *thawBook) restartWaitPruned(zone string) {
 // election records heard first hand (plan 7.2). A serial told that this agent
 // does not hold is fetched from the zone's leader or a voting member under
 // its newest serial; or, with no voting member under the newest, from the
-// member that tells it.
+// member that tells it: one listed in the HSYNC3 records of a serial this
+// agent holds (listedHeld, the project owner, 2026-12-09). A peer listed in
+// none is asked nothing, whatever it tells.
 func (conf *Config) leadersWord(v *restartView, newest *heldSerial, told map[string]toldStamp) {
 	s := conf.InternalMp.Instructions
 	var leader string
@@ -360,8 +386,10 @@ func (conf *Config) leadersWord(v *restartView, newest *heldSerial, told map[str
 		l, _ := lem.ZoneLeader(ZoneName(v.zone))
 		leader = string(l)
 	}
-	in := newest.Reading
-	anyone := len(identities(in.providers(slices.Concat(in.Servers, in.Signers)))) == 0
+	// the voting members under the newest, as the records give them: not
+	// votesIn, by which every peer votes in a reading with no HSYNC3 record
+	_, voters, _ := participantsOf(newest.Reading)
+	anyone := len(voters) == 0
 	for _, key := range slices.Sorted(maps.Keys(told)) {
 		st := told[key]
 		id := st.identity
@@ -371,7 +399,7 @@ func (conf *Config) leadersWord(v *restartView, newest *heldSerial, told map[str
 		sd := SerialDigest{Serial: st.Active, Digest: st.ActiveDigest}
 		reading := s.readingAt(v.zone, sd)
 		if reading == nil {
-			if core.EqualNames(id, leader) || votesIn(newest.Reading, AgentId(id)) || anyone {
+			if core.EqualNames(id, leader) || isAmong(voters, AgentId(id)) || (anyone && s.listedHeld(v.zone, id)) {
 				v.fetch = append(v.fetch, restartFetch{sd: sd, member: id, why: "a member tells it active"})
 			}
 			continue
