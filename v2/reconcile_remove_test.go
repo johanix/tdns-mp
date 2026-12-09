@@ -557,6 +557,30 @@ func TestWithNoServerTellingTheTTLTheDSStepGoesByTheOneHeld(t *testing.T) {
 	}
 }
 
+// A look at the parent that ends after the transition is done does not write
+// into the next one's book: what it saw was before that book (CodeRabbit on
+// #352).
+func TestALookThatOutlivesItsTransitionIsDropped(t *testing.T) {
+	r := newLeaverRig(t, "stalelook.remove.example.", "agent")
+	var look func()
+	parentLookGo = func(f func()) { look = f }
+	if _, ok := r.conf.parentNow(r.zone); ok || look == nil {
+		t.Fatalf("known before a look: %v, look asked %v", ok, look != nil)
+	}
+	rb := &r.conf.InternalMp.reconciles
+	key := canonicalName(r.zone)
+	rb.forget(key) // the transition is done
+	rb.sayOnce(key, "the next transition's book")
+	look()
+	rb.mu.Lock()
+	zr := rb.zones[key]
+	stale, looking := zr != nil && !zr.parent.at.IsZero(), zr != nil && zr.looking
+	rb.mu.Unlock()
+	if stale || looking {
+		t.Errorf("the next book took the look: parent known %v, looking %v", stale, looking)
+	}
+}
+
 // A lower TTL that the parent serves later shortens neither wait: a resolver
 // may hold the RRset it served before (CodeRabbit on #352).
 func TestALowerTTLServedLaterShortensNoRemovalWait(t *testing.T) {

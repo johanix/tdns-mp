@@ -489,7 +489,8 @@ var parentLookGo = func(look func()) { go look() }
 
 // parentNow is what the parent last served for the zone, false when no look
 // has found out yet. A look is asked when the last is older than
-// parentLookEvery; its answer brings a turn.
+// parentLookEvery; its answer brings a turn. A look whose book is gone when it
+// ends, its transition done, is dropped: it is not the next one's.
 func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 	rb := &conf.InternalMp.reconciles
 	key := canonicalName(zone)
@@ -505,7 +506,10 @@ func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 		parentLookGo(func() {
 			got, err := parentLook(conf, zone)
 			rb.mu.Lock()
-			zr := rb.zone(key)
+			if rb.zones[key] != zr {
+				rb.mu.Unlock()
+				return
+			}
 			zr.looking = false
 			if err == nil {
 				got.at = time.Now()
