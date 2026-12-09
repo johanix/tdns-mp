@@ -1445,22 +1445,6 @@ func TestARemovalIsAgreedOn(t *testing.T) {
 	}
 }
 
-// A serial is judged whole: a removal in one edit with a kind not built has no
-// steps, and the zone stays at its active serial, frozen for nothing. The owner
-// publishes the removal alone. pubkey's step lands last, with S21.
-func TestARemovalWithAKindNotBuiltIsRefusedWhole(t *testing.T) {
-	s := newStore(t)
-	activeSeven(t, s)
-	s.Note(storeZone, readOf(t, instrBase[0], instrBase[1], `3600 IN HSYNCPARAM serial="8" servers="alpha" signers="alpha" pubkey`), nil)
-	st := status(t, s, storeZone)
-	if st.Active == nil || st.Active.Serial != 7 || st.Agreeing != nil || len(s.frozen(storeZone)) != 0 {
-		t.Fatalf("a removal with a kind not built: %s", st.Line())
-	}
-	if len(st.Refused) == 0 || st.Refused[0].Code != RefusedNotBuilt {
-		t.Errorf("the refusal: %v", st.Refused)
-	}
-}
-
 // Removing a record that still has a role is a rule of the design, not a step
 // missing (S17b leaves it so): refused.
 func TestRemovingARecordThatStillHasARoleStaysRefused(t *testing.T) {

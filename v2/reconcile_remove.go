@@ -29,10 +29,8 @@ package tdnsmp
 
 import (
 	"cmp"
-	"context"
 	"errors"
 	"fmt"
-	"net"
 	"slices"
 	"strings"
 	"time"
@@ -493,29 +491,6 @@ func parentAtEveryServer(servers []string, ask func(server string, rrtype uint16
 		last = errors.New("no parent server gave an NS RRset")
 	}
 	return seen, last
-}
-
-// serverAddrs are the addresses of the named servers, found as FetchParentData
-// finds the parent's. A name that does not resolve gives none.
-func serverAddrs(imr *tdns.Imr, names []string) []string {
-	var addrs []string
-	for _, name := range names {
-		for _, rrtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
-			resp, err := imr.ImrQuery(context.Background(), name, rrtype, dns.ClassINET)
-			if err != nil || resp == nil || resp.RRset == nil {
-				continue
-			}
-			for _, rr := range resp.RRset.RRs {
-				switch rr := rr.(type) {
-				case *dns.A:
-					addrs = append(addrs, net.JoinHostPort(rr.A.String(), "53"))
-				case *dns.AAAA:
-					addrs = append(addrs, net.JoinHostPort(rr.AAAA.String(), "53"))
-				}
-			}
-		}
-	}
-	return addrs
 }
 
 // serverSeen is what one server of the parent answered.
