@@ -369,6 +369,58 @@ func TestABenignCopyLeavesATransitionToRolesGoingOn(t *testing.T) {
 	}
 }
 
+// A copy with no intent, or a benign one, keeps nothing for a zone not kept,
+// looked up under update's lock: one that loses the race with Forget stores
+// nothing, on disk neither, and ends nothing, the Forget did (CodeRabbit on
+// #384). A first copy of the zone, or an owner error's, is kept as ever.
+func TestACopyThatLosesTheRaceWithForgetStoresNothing(t *testing.T) {
+	noRoles := readOf(t, withParam(`serial="7" nsmgmt="agent"`)...)
+	benign, benignErr := ReadInstructions(apexOf(t, append(slices.Clone(instrBase[:3]), `3600 IN HSYNCPARAM nsmgmt="agent"`)...))
+	path, hdb := storeDB(t)
+	s := loadStore(t, hdb)
+	arm := false
+	var forgot error
+	saved := noteBeforeUpdate
+	noteBeforeUpdate = func(zone string) {
+		if zone == storeZone && arm {
+			arm, forgot = false, s.Forget(zone)
+		}
+	}
+	t.Cleanup(func() { noteBeforeUpdate = saved })
+
+	for _, c := range []struct {
+		name string
+		in   *Instructions
+		err  error
+	}{
+		{"a benign copy", benign, benignErr},
+		{"a copy with no intent", nil, nil},
+	} {
+		noteKnown(t, s, storeZone, noRoles)
+		arm, forgot = true, nil
+		ended := s.Note(storeZone, c.in, c.err)
+		if arm || forgot != nil {
+			t.Fatalf("%s: the Forget before update: ran %v, err %v", c.name, !arm, forgot)
+		}
+		if s.keeps(storeZone) || loadStore(t, openStoreDB(t, path)).Status(storeZone) != nil {
+			t.Errorf("%s after a Forget before update: kept, %+v", c.name, s.Status(storeZone))
+		}
+		if ended {
+			t.Errorf("%s after a Forget before update: ended the serials again", c.name)
+		}
+	}
+
+	s.Note(storeZone, at(t, 9, "alpha,beta"), nil)
+	if st := status(t, s, storeZone); st.Phase != PhaseNotKnown || st.Newest == nil || st.Newest.Serial != 9 {
+		t.Errorf("a first copy: phase %s newest %s", st.Phase, serialOf(st.Newest))
+	}
+	first := newStore(t)
+	first.Note(storeZone, nil, errors.New("two HSYNCPARAM records"))
+	if st := status(t, first, storeZone); st.Phase != PhaseOwnerError || st.OwnerError != "two HSYNCPARAM records" {
+		t.Errorf("a first copy with an owner error: phase %s error %q", st.Phase, st.OwnerError)
+	}
+}
+
 func TestBothRecordsDroppedWithTwoProvidersIsAnOwnerError(t *testing.T) {
 	s := newStore(t)
 	noteKnown(t, s, storeZone, at(t, 7, "alpha,beta"))
