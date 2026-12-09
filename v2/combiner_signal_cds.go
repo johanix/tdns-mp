@@ -184,7 +184,7 @@ func (provider *MPZoneData) settleDsboot(zone, prefix, by string, owners []strin
 
 	var errs []error
 	for _, c := range stale {
-		_, _, changed, rerr := provider.ReplaceCombinerDataByRRtype(c.origin, c.owner, c.rrtype, nil)
+		changed, rerr := provider.replaceDsboot(c.origin, c.owner, c.rrtype, nil)
 		if rerr != nil {
 			errs = append(errs, fmt.Errorf("provider zone %s: retracting %s %s: %w", provider.ZoneName, c.owner, dns.TypeToString[c.rrtype], rerr))
 		}
@@ -202,7 +202,7 @@ func (provider *MPZoneData) settleDsboot(zone, prefix, by string, owners []strin
 				continue
 			}
 			wanted = true
-			_, _, changed, rerr := provider.ReplaceCombinerDataByRRtype(by, owner, rrtype, rrs)
+			changed, rerr := provider.replaceDsboot(by, owner, rrtype, rrs)
 			if rerr != nil {
 				errs = append(errs, fmt.Errorf("provider zone %s: publishing %s %s: %w", provider.ZoneName, owner, dns.TypeToString[rrtype], rerr))
 			}
@@ -215,6 +215,26 @@ func (provider *MPZoneData) settleDsboot(zone, prefix, by string, owners []strin
 		}
 	}
 	return published, withdrawn, errors.Join(errs...)
+}
+
+// replaceDsboot is ReplaceCombinerDataByRRtype for a _dsboot name, under one
+// lock with its undoing: a change whose save failed is put back, as the
+// store still holds what was there, for the retry to make again, as a
+// dedup's removal is. Left in memory alone, the retry found the change made
+// and saved nothing, the sync was booked as done, and a reapply, which
+// reloads the store, served the name as it was before: a withdrawn or
+// replaced CDS. changed is false for a change put back.
+func (provider *MPZoneData) replaceDsboot(origin, owner string, rrtype uint16, rrs []dns.RR) (changed bool, err error) {
+	provider.Lock()
+	defer provider.Unlock()
+	provider.EnsureMP()
+	prior := slices.Clone(provider.MP.AgentContributions[origin][owner][rrtype].RRs)
+	_, _, changed, err = provider.replaceCombinerDataByRRtypeLocked(origin, owner, rrtype, rrs)
+	if err != nil && changed {
+		provider.replaceCombinerDataByRRtypeLocked(origin, owner, rrtype, prior)
+		changed = false
+	}
+	return changed, err
 }
 
 // serveDsbootNamesAtFirstLoad is a provider zone's first load, for the
