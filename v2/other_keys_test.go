@@ -1012,6 +1012,55 @@ func TestTheDsbootNamesAreServedAgainAfterARestart(t *testing.T) {
 	}
 }
 
+// A provider zone whose first load could not publish the _dsboot names it
+// holds (CodeRabbit on #365), the customer zone yet to load: no sync of the
+// customer's publishes them, and the combiner's loop tries again.
+func TestAProviderZonesFirstLoadPublishThatFailedIsTriedAgain(t *testing.T) {
+	const zone = "firstload.dsboot.example."
+	const params = `servers="alpha" signers="alpha" nsmgmt="agent" parentsync="agent" pubcds`
+	d := newDsbootCombiner(t, zone, params, okCDNSKEY)
+	d.hand(params, 1, false, true)
+	d.cds(okCDS)
+	if got := d.served(consentNS1, dns.TypeCDS); len(got) != 1 {
+		t.Fatalf("the CDS before the restart: %v", got)
+	}
+	d.start(consentProviderZone, zone)
+	withActing(t, d.hdb)
+	// the provider zone's first load, as load has it, with its publish failing
+	zd, _ := tdns.Zones.Get(consentProviderZone)
+	if _, _, err := zd.ReadZoneData(consentProviderText(), true); err != nil {
+		t.Fatal(err)
+	}
+	prov, _ := Zones.Get(consentProviderZone)
+	prov.snapshotUpstreamData(zd)
+	prov.populateMPdata(d.mp, prov.roles())
+	zd.InstallInitialSnapshot()
+	zd.ZoneStore = tdns.XfrZone
+	callbacks := zd.OnFirstLoad
+	zd.OnFirstLoad = nil
+	for _, cb := range callbacks {
+		cb(zd)
+	}
+	zd.ZoneStore = tdns.MapZone
+	store := actingHeld.Load()
+	if got := store.zonesOwingDsboot(); !slices.Equal(got, []string{consentProviderZone}) {
+		t.Fatalf("the zones owing their names after the publish failed: %v", got)
+	}
+	if got := d.served(consentNS1, dns.TypeCDS); got != nil {
+		t.Fatalf("the CDS served, the publish failed: %v", got)
+	}
+	if err := prov.syncDsbootNames(); err != nil || !slices.Equal(store.zonesOwingDsboot(), []string{consentProviderZone}) {
+		t.Fatalf("a sync of the provider zone, as its refresh makes, took it off the zones owing their names: %v %v", err, store.zonesOwingDsboot())
+	}
+	syncOwedDsbootNames()
+	if got := d.served(consentNS1, dns.TypeCDS); len(got) != 1 {
+		t.Errorf("the CDS once tried again: %v", got)
+	}
+	if got := store.zonesOwingDsboot(); len(got) != 0 {
+		t.Errorf("the zones owing their names once tried again: %v", got)
+	}
+}
+
 // A provider zone that does not allow a type does not get it, and says so.
 func TestADsbootNameNeedsTheProviderZonesAllowedRRtypes(t *testing.T) {
 	const zone = "allowed.dsboot.example."
