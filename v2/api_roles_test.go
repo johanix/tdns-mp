@@ -481,7 +481,7 @@ func handlerCommands(t *testing.T, funcs map[string][]*ast.FuncDecl, consts pkgC
 	}
 	seen := map[string]bool{}
 	var unresolved []string
-	collect(fds[0], readsCommand, funcs, consts, seen, &unresolved, map[*ast.FuncDecl]bool{})
+	collect(fds[0], "", readsCommand, funcs, consts, seen, &unresolved, map[collectVisit]bool{})
 	for _, u := range unresolved {
 		t.Errorf("handler %s: %s; use a string, or a string constant of this package", name, u)
 	}
@@ -560,16 +560,28 @@ func (pc pkgConsts) resolve(id *ast.Ident) (string, bool) {
 	return "", false
 }
 
+// collectVisit is a function as collect scans it: for the parameter that
+// holds the command, or "" for the handler's own scan, which reads a
+// request's Command.
+type collectVisit struct {
+	fd    *ast.FuncDecl
+	param string
+}
+
 // collect adds to seen the commands fd dispatches on, where isCmd says which
 // expressions hold the command, and follows the calls that hand one to a
-// function of this package. A case or a comparison that is neither a string
-// nor one of consts goes to unresolved: a command the table cannot be held
-// to. A number is no command (len(req.Command) == 0).
-func collect(fd *ast.FuncDecl, isCmd func(ast.Expr) bool, funcs map[string][]*ast.FuncDecl, consts pkgConsts, seen map[string]bool, unresolved *[]string, visited map[*ast.FuncDecl]bool) {
-	if visited[fd] || fd.Body == nil {
+// function of this package. tracked names the parameter isCmd looks for, ""
+// in the handler: a helper given the command in two parameters is scanned
+// for each, and a call back to a function scanned for the same parameter
+// ends there. A case or a comparison that is neither a string nor one of
+// consts goes to unresolved: a command the table cannot be held to. A number
+// is no command (len(req.Command) == 0).
+func collect(fd *ast.FuncDecl, tracked string, isCmd func(ast.Expr) bool, funcs map[string][]*ast.FuncDecl, consts pkgConsts, seen map[string]bool, unresolved *[]string, visited map[collectVisit]bool) {
+	v := collectVisit{fd, tracked}
+	if visited[v] || fd.Body == nil {
 		return
 	}
-	visited[fd] = true
+	visited[v] = true
 	add := func(e ast.Expr) {
 		switch e := ast.Unparen(e).(type) {
 		case *ast.BasicLit:
@@ -621,7 +633,7 @@ func collect(fd *ast.FuncDecl, isCmd func(ast.Expr) bool, funcs map[string][]*as
 			for i, a := range n.Args {
 				if i < len(params) && params[i] != "_" && isCmd(a) {
 					p := params[i]
-					collect(cands[0], func(e ast.Expr) bool {
+					collect(cands[0], p, func(e ast.Expr) bool {
 						id, ok := e.(*ast.Ident)
 						return ok && id.Name == p
 					}, funcs, consts, seen, unresolved, visited)
@@ -1088,7 +1100,7 @@ const cmdOther = "Other-Cmd"
 	consts := stringConsts(files)
 	seen := map[string]bool{}
 	var unresolved []string
-	collect(funcs["handler"][0], readsCommand, funcs, consts, seen, &unresolved, map[*ast.FuncDecl]bool{})
+	collect(funcs["handler"][0], "", readsCommand, funcs, consts, seen, &unresolved, map[collectVisit]bool{})
 
 	var got []string
 	for c := range seen {
@@ -1106,5 +1118,59 @@ const cmdOther = "Other-Cmd"
 		if !strings.Contains(unresolved[i], "dispatches on "+w+",") {
 			t.Errorf("unresolved[%d] = %q, want it to name %s", i, unresolved[i], w)
 		}
+	}
+}
+
+// A handler may hand its command to two parameters of the same helper: the
+// helper is scanned for each, so the commands it dispatches on through the
+// second are held to the table too (CodeRabbit on #422). A call back to a
+// function already scanned for the same parameter ends the scan.
+func TestHandlerCommandsFollowEachParameterOfAHelper(t *testing.T) {
+	const src = `package p
+
+type req struct{ Command string }
+
+func handler(r req) {
+	switch r.Command {
+	case "own":
+	}
+	route(r.Command, r.Command)
+}
+
+func route(first, second string) {
+	switch first {
+	case "first":
+	}
+	switch second {
+	case "second":
+	}
+	route(second, first)
+}
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "p.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	funcs := map[string][]*ast.FuncDecl{}
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok {
+			funcs[fd.Name.Name] = append(funcs[fd.Name.Name], fd)
+		}
+	}
+	seen := map[string]bool{}
+	var unresolved []string
+	collect(funcs["handler"][0], "", readsCommand, funcs, stringConsts([]*ast.File{f}), seen, &unresolved, map[collectVisit]bool{})
+
+	var got []string
+	for c := range seen {
+		got = append(got, c)
+	}
+	sort.Strings(got)
+	if strings.Join(got, ",") != "first,own,second" {
+		t.Errorf("commands %v, want [first own second]", got)
+	}
+	if len(unresolved) != 0 {
+		t.Errorf("unresolved %q, want none", unresolved)
 	}
 }
