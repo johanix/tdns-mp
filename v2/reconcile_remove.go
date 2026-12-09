@@ -556,6 +556,21 @@ func (b *reconcileBook) sinceFirst(zone, wait string, now time.Time) time.Time {
 	return now
 }
 
+// unsure: the step's word has no wait counting from it here, as after a
+// restart: the word was given on what the parent served then, and with the
+// parent not read since, a TTL it served then is not known now. The step
+// watches until the parent is read again, or until the word is given again.
+func (b *reconcileBook) unsure(zone, step string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	zr := b.zones[zone]
+	if zr == nil {
+		return true
+	}
+	_, counting := zr.since[step]
+	return !counting
+}
+
 // forgetWait starts the zone's named wait over: what it counted from is no
 // longer so.
 func (b *reconcileBook) forgetWait(zone, wait string) {
@@ -668,8 +683,9 @@ func (b *reconcileBook) stepTaken(zone string) {
 // nsmgmt=agent the withdrawal's confirmations; then until the parent's NS
 // RRset no longer names the stored names, and from then the larger of the
 // parent's and the zone's NS TTL, plus the propagation delay. The leader's
-// operator's word ends the watch, not what follows it; in is the transition
-// the step is of. "" once passed.
+// operator's word ends the watch, not what follows it; a word kept from before
+// a restart waits for the parent to be read again (unsure); in is the
+// transition the step is of. "" once passed.
 func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in SerialDigest) string {
 	if agentNS && !conf.removalWithdrawn(zone, id, "NS") {
 		return "for the withdrawal of its NS to be confirmed"
@@ -679,7 +695,7 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 	step := removalKey(label, "ns")
 	word := conf.InternalMp.Instructions.parentWord(zone, step)
 	seen, ok := conf.parentNow(zone)
-	if !ok && !word {
+	if !ok && (!word || rb.unsure(key, step)) {
 		conf.askStepSync(zone, "a removal's NS step")
 		rb.watches(key, step, in)
 		return "until the parent's NS RRset is known" + conf.parentRefusalNote(zone, id, step)
@@ -721,8 +737,9 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 // removalDSWait is what the leaving provider's DS step waits for: its CDS
 // withdrawn, then until the parent no longer serves its DS, and from then the
 // parent's DS TTL, the largest served, and the DNSKEY TTL. The leader's
-// operator's word ends the watch, not what follows it; in is the transition the
-// step is of. "" once passed.
+// operator's word ends the watch, not what follows it; a word kept from before
+// a restart waits for the parent to be read again (unsure); in is the
+// transition the step is of. "" once passed.
 func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) string {
 	if !conf.removalWithdrawn(zone, id, "CDS") {
 		return "for the withdrawal of its CDS to be confirmed"
@@ -732,7 +749,7 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	step := removalKey(label, "ds")
 	word := conf.InternalMp.Instructions.parentWord(zone, step)
 	seen, ok := conf.parentNow(zone)
-	if !ok && !word {
+	if !ok && (!word || rb.unsure(key, step)) {
 		conf.askStepSync(zone, "a removal's DS step")
 		rb.watches(key, step, in)
 		return "until the parent's DS RRset is known" + conf.parentRefusalNote(zone, id, step)

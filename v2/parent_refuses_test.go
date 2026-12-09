@@ -499,6 +499,74 @@ func TestTheTTLsAfterTheWordCountFromTheWord(t *testing.T) {
 	}
 }
 
+// A word kept from before a restart was given on what the parent served then:
+// with the parent not read since, a TTL it served is not known, and the step
+// watches until the parent is read again, its TTL counted from then; or until
+// the word is given again. So at the NS watch and at the DS watch (CodeRabbit
+// on #363).
+func TestAWordFromBeforeARestartWaitsForTheParentToBeReadAgain(t *testing.T) {
+	r := newLeaverRig(t, "wordrestart.remove.example.", "agent")
+	r.dsThere = func(seen parentSeen) bool { return !slices.Contains(seen.ds, 2) }
+	r.served(parentSeen{ns: r.parent.ns, nsTTL: 86400, ds: r.parent.ds, dsTTL: 900})
+	restart := func() {
+		r.restart()
+		r.conf.InternalMp.reconciles.forget(canonicalName(r.zone)) // the book is gone too
+		r.unread()
+	}
+	r.next() // names
+	r.next() // ns
+	r.next() // its wait
+	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+		t.Fatalf("the word at the NS watch: %v", err)
+	}
+	restart()
+	r.next()
+	r.aged(2 * time.Hour)
+	r.next()
+	if slices.Contains(r.taken(), "confirmers") {
+		t.Fatalf("went on by the zone's NS TTL alone, the parent's not known: %v", r.taken())
+	}
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until the parent's NS RRset is known") {
+		t.Fatalf("the NS step after a restart, the parent not read: %q", line)
+	}
+	r.parentErr = nil
+	r.served(r.parent)
+	r.next()
+	r.aged(2 * time.Hour)
+	r.next()
+	if slices.Contains(r.taken(), "confirmers") {
+		t.Fatalf("the parent's NS TTL read again was not counted: %v, %q", r.taken(), r.conf.thawLine(r.zone))
+	}
+	r.aged(24 * time.Hour)
+	r.next()
+	if !slices.Contains(r.taken(), "confirmers") {
+		t.Fatalf("the NS step did not end with the parent read again: %v, %q", r.taken(), r.conf.thawLine(r.zone))
+	}
+
+	r.next() // ds
+	r.next() // its wait
+	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+		t.Fatalf("the word at the DS watch: %v", err)
+	}
+	restart()
+	r.next()
+	r.aged(3 * time.Hour)
+	r.next()
+	if slices.Contains(r.taken(), "dnskey") {
+		t.Fatalf("the DS step went on, the parent's DS TTL not known: %v", r.taken())
+	}
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until the parent's DS RRset is known") {
+		t.Fatalf("the DS step after a restart, the parent not read: %q", line)
+	}
+	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+		t.Fatalf("the word given again, the parent not read: %v", err)
+	}
+	r.next()
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "for the DS and DNSKEY TTLs until") {
+		t.Fatalf("after the word given again: %q", line)
+	}
+}
+
 // A word is kept for the transition its watch was read in. A transition
 // activated since, which may watch a step of the same key, keeps none: its
 // watch ends only by a word given for it.
