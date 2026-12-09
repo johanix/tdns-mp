@@ -172,7 +172,7 @@ func TestAStepHeldByARefusedKeyGoesOnWhenTheNamesLeaveTheParentByHand(t *testing
 	}); err != nil {
 		t.Fatal(err)
 	}
-	wait := func() string { return r.conf.removalNSWait(z, "n", roleN, false) }
+	wait := func() string { return r.conf.removalNSWait(z, "n", roleN, false, SerialDigest{}) }
 	lookAgain := func() {
 		rb := &r.conf.InternalMp.reconciles
 		rb.mu.Lock()
@@ -481,6 +481,36 @@ func TestAWordReadInAnotherTransitionIsNotKept(t *testing.T) {
 	}
 	if !r.store.parentWord(r.zone, step) {
 		t.Error("the word in the transition under way was not kept")
+	}
+}
+
+// The watch keeps the transition it was noted in. One activated since takes no
+// step at once, so the earlier one's watch stands until it does, and a word
+// given at it keeps nothing: the new one's step of the same key watches the
+// parent as ever (the reviewer's run of CodeRabbit 4830363038).
+func TestAWordAtAReplacedTransitionsWatchIsNotKept(t *testing.T) {
+	r := newLeaverRig(t, "replaced.remove.example.", "agent")
+	r.toDSStep()
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until the parent no longer serves its DS") {
+		t.Fatalf("the DS watch: %q", line)
+	}
+	w := removalAt(t, 43, "agent", "a,b", "a")
+	r.holdUnjudged(w, time.Now())
+	if err := r.conf.activate(r.zone, Thaw{From: sd(r.v), To: sd(w)}, roleA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.conf.goOnPastParent(r.zone); err == nil {
+		t.Error("the word at the watch of the transition to 42 was taken in the one to 43")
+	}
+	if r.store.parentWord(r.zone, removalKey("n", "ds")) {
+		t.Fatal("the word at the watch of the transition to 42 is kept in the one to 43")
+	}
+	r.v = w
+	for range 3 {
+		r.next()
+	}
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "42->43") || !strings.Contains(line, "until the parent no longer serves its DS") {
+		t.Errorf("the DS step of the transition to 43: %q", line)
 	}
 }
 

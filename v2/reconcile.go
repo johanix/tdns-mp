@@ -205,6 +205,7 @@ type heldStep struct {
 	InstrStep
 	sets Roles
 	at   time.Time
+	of   SerialDigest // the transition's: the active serial
 }
 
 // ttl is the TTL the step carries (InstrStep.TTL).
@@ -236,10 +237,15 @@ func (z *zoneSerials) stepHeldLocked() (heldStep, bool) {
 	if err != nil {
 		return heldStep{}, false
 	}
+	var of SerialDigest
+	if z.Active != nil {
+		of = z.Active.SerialDigest
+	}
 	return heldStep{
 		InstrStep: InstrStep{Number: z.Step, Of: z.StepOf, What: z.StepWhat, Sets: slices.Clone(z.Sets), Digest: digest, Taken: slices.Clone(z.Taken), TTL: z.StepTTL},
 		sets:      sets,
 		at:        z.StepAt,
+		of:        of,
 	}, true
 }
 
@@ -481,7 +487,8 @@ type zoneReconcile struct {
 	withdrawn map[string]bool      // by provider and type: the data engine says it is done
 	stepSync  bool                 // the step held asks the leader's sync (syncCauseFor)
 	syncAt    time.Time
-	watching  string // the step held, while it watches the parent: its key (goOnPastParent)
+	watching  string       // the step held, while it watches the parent: its key (goOnPastParent)
+	watchedIn SerialDigest // the transition that step is of
 	warnedAt  time.Time
 }
 
