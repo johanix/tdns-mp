@@ -294,10 +294,9 @@ func TestDoneWaitsForEveryVotingMembersParts(t *testing.T) {
 // with them. The last step hands V's lists.
 func TestUntilTheFirstStepThePartsKeepTheSetsTheyHold(t *testing.T) {
 	r := newReconcileRig(t, "keep.reconcile.example.", roleA)
-	// v gives n a server role (S18a) and leaves the NS to the owner, a kind
-	// of change the judge refuses until S19, here as if it did not
+	// v gives n a server role (S18a) and leaves the NS to the owner (S19)
 	r.v = jAt(t, 42, `servers="a,b,n" nsmgmt="owner" suffix="v"`, freezeRecords...)
-	r.holdUnjudged(r.v, time.Now())
+	r.agree()
 	r.hear(roleN, tells(r.n, r.v), true) // a voting member under V: its payload encryption
 	r.thawNow()
 	h := r.wanted()
@@ -314,16 +313,26 @@ func TestUntilTheFirstStepThePartsKeepTheSetsTheyHold(t *testing.T) {
 	r.holdsToo(roleB)
 	r.holdsToo(roleN)
 	r.turn(time.Now())
-	// n's server role first (S18a): its step changes no set
-	if h = r.wanted(); h.Step != 1 || !slices.Equal(providerLabels(h.Sets.Servers), []string{"a", "b"}) {
-		t.Fatalf("the server role's step: step %d, servers %v", h.Step, providerLabels(h.Sets.Servers))
+	// additions first, then role changes (design 5): n's server role, whose
+	// step changes no set, so that n's nameservers serve the zone before the
+	// owner's NS RRset, which may name them, is served
+	if h = r.wanted(); h.Step != 1 || !slices.Equal(providerLabels(h.Sets.Servers), []string{"a", "b"}) || h.Sets.NSmgmt != rolesFor(r.n, r.n, 0).NSmgmt {
+		t.Fatalf("the server role's step: step %d, servers %v, nsmgmt %d", h.Step, providerLabels(h.Sets.Servers), h.Sets.NSmgmt)
+	}
+	r.partsTake()
+	r.holdsToo(roleB)
+	r.holdsToo(roleN)
+	r.turn(time.Now())
+	// the change of nsmgmt's step, which hands nothing else
+	if h = r.wanted(); h.Step != 2 || !slices.Equal(providerLabels(h.Sets.Servers), []string{"a", "b"}) || h.Sets.NSmgmt != rolesFor(r.v, r.v, 0).NSmgmt {
+		t.Fatalf("nsmgmt's step: step %d, servers %v, nsmgmt %d", h.Step, providerLabels(h.Sets.Servers), h.Sets.NSmgmt)
 	}
 	r.partsTake()
 	r.holdsToo(roleB)
 	r.holdsToo(roleN)
 	r.turn(time.Now())
 	h = r.wanted()
-	if got := providerLabels(h.Sets.Servers); h.Step != 2 || !slices.Equal(got, []string{"a", "b", "n"}) || h.Sets.NSmgmt != rolesFor(r.v, r.v, 0).NSmgmt {
+	if got := providerLabels(h.Sets.Servers); h.Step != 3 || !slices.Equal(got, []string{"a", "b", "n"}) || h.Sets.NSmgmt != rolesFor(r.v, r.v, 0).NSmgmt {
 		t.Errorf("the last step's sets: step %d, servers %v, nsmgmt %d", h.Step, got, h.Sets.NSmgmt)
 	}
 }
@@ -1144,6 +1153,33 @@ func TestAMemberWithNoRecordFollowsTheLeadersReconciliation(t *testing.T) {
 	r.conf.thawTurn(r.zone)
 	if s := status(t, r.store, r.zone); s.Phase != PhaseSteady {
 		t.Errorf("not done on the leader's word: %+v", s)
+	}
+}
+
+// A voting member with no record whose newest serial has another make-up
+// holds no group of the serial the leader reconciles to, so the leader's word
+// cannot be checked, and the leader has no time-out for it (tdns-mp #353).
+// It takes the serial from the voting members under it, reconciling, and
+// once placed by it hears the election and takes the step.
+func TestAVoterInAnotherGroupFollowsTheLeadersReconciliation(t *testing.T) {
+	r := newReconcileRig(t, "othergroup.reconcile.example.", roleB)
+	newest := voters3(t, 43, "y")
+	r.noRecord(r.n, newest)
+	st := r.leaderStep(1, rolesFor(r.n, r.n, 0), []string{lastStepKey})
+	st.Active, st.ActiveDigest, st.Newest, st.NewestDigest = r.n.Serial, r.n.Digest(), newest.Serial, newest.Digest()
+	st.Thaw = &Thaw{From: SerialDigest{Serial: 40, Digest: "x"}, To: sd(r.n)}
+	r.hear(roleB, st, true)
+	r.conf.thawTurn(r.zone)
+	if r.known() != 41 {
+		t.Fatalf("not known from the voting members: %s", r.conf.thawLine(r.zone))
+	}
+	if s := status(t, r.store, r.zone); s.Phase != PhaseReconciling {
+		t.Fatalf("known from one that reconciles, and at rest: %+v", s)
+	}
+	r.leadGroup(r.n, roleB)
+	r.conf.thawTurn(r.zone)
+	if got, ok := r.step(); !ok || got.Number != 1 {
+		t.Fatalf("the leader's step was not taken: %+v", got)
 	}
 }
 

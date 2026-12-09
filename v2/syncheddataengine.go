@@ -116,7 +116,7 @@ func (conf *Config) SynchedDataEngine(ctx context.Context, msgQs *MsgQs) {
 				conf.RequestAndWaitForEdits(zd.ZoneData, ctx, conf.InternalMp.MPTransport, conf.InternalMp.MsgQs, conf.InternalMp.ZoneDataRepo, AgentId(conf.MpConfig().Identity))
 			}
 			weAreSigner := zd.MP != nil && zd.MP.MPdata != nil && zd.MP.MPdata.WeAreSigner
-			notASigner := zd.MP != nil && zd.MP.MPdata != nil && !zd.MP.MPdata.WeAreSigner
+			notASigner := zd.MP != nil && zd.MP.MPdata != nil && !zd.MP.MPdata.WeAreSigner && !zd.MP.MPdata.WeHoldKeys
 			if hasSigner && !notASigner {
 				lgEngine.Info("startup hydration: requesting key inventory from signer", "zone", zname, "weAreSigner", weAreSigner)
 				zd.RequestAndWaitForKeyInventory(ctx, conf.InternalMp.MPTransport)
@@ -191,10 +191,11 @@ func (conf *Config) SynchedDataEngine(ctx context.Context, msgQs *MsgQs) {
 			conf.rollsDue(ctx)
 			// a KEY held under another name than the leader's, until the
 			// combiner has dropped it (plan S17a)
-			conf.retryKEYPurges(zdr)
+			conf.retryKEYPurges(ctx, zdr)
 			// what a zone kept, released when its freeze ended and the
 			// engine's queue had no room, or a restart came between
 			conf.releaseUnfrozen(ctx, zdr)
+			conf.nsmgmtRound(zdr, time.Now())
 
 		case <-owedRoomTicker.C:
 			if conf.InternalMp.CatchUp.roomWaits() {
@@ -611,6 +612,14 @@ func (conf *Config) SynchedDataEngine(ctx context.Context, msgQs *MsgQs) {
 				conf.instrDone(ctx, zdr, sdcmd.Zone)
 				go conf.takeUp(ctx, sdcmd.Zone)
 
+			case "drop-ns":
+				// the zone's nsmgmt changed, or the owner has it and the
+				// data holds some (plan S19); looked at again here, as the
+				// engine's round may have done the drop since
+				if mpzd, ok := Zones.Get(string(sdcmd.Zone)); ok && mpzd != nil {
+					zdr.dropNSWhenDue(mpzd)
+				}
+
 			case "csync-progress":
 				// the time-out for the members with no role that the zone's
 				// CSYNC waits for has passed (plan S12)
@@ -741,6 +750,7 @@ func (conf *Config) SynchedDataEngine(ctx context.Context, msgQs *MsgQs) {
 				// names its records as ignored (#288).
 				if detail.Status == "SUCCESS" || detail.Status == "ok" {
 					zdr.noteCombinerConfirmed(detail.Zone, detail.DistributionID, time.Now())
+					conf.leaderKEYConfirmed(ctx, zdr, detail.Zone, detail.DistributionID)
 				} else {
 					all, ignored := combinerIgnoredTypes(detail)
 					zdr.noteCombinerFailed(detail.Zone, detail.DistributionID, all, ignored)
@@ -1678,10 +1688,15 @@ func (conf *Config) applyRemoteUpdate(ctx context.Context, zdr *ZoneDataRepo, sy
 			if change {
 				conf.InternalMp.CatchUp.keyCheck(synchedDataUpdate.Zone)
 			}
-			// the leader's KEY, and no other (plan S17a), also when the
-			// leader's publication changed nothing here; what came here
-			// is the leader's (refuseCsyncNotFromLeader)
-			conf.dropOtherKEYs(zdr, synchedDataUpdate.Zone, synchedDataUpdate.AgentId)
+			// the leader's KEY, and no other (plan S17a), here when the
+			// leader's publication changed nothing; what came here is
+			// the leader's (refuseCsyncNotFromLeader). A change is
+			// handed to the combiner below, and a drop waits for the
+			// combiner's final word on it (leaderKEYConfirmed): one
+			// asked now would come ahead of the new KEY
+			if !change {
+				conf.dropOtherKEYs(ctx, zdr, synchedDataUpdate.Zone, synchedDataUpdate.AgentId)
+			}
 		}
 		// The operations as they arrived, stale replaces too:
 		// the confirmation to the sender names what the repo
