@@ -178,8 +178,8 @@ func (l leaver) steps(p planView) []plannedStep {
 			return append(withoutRemoval(held, label), Removal{Label: label, Identity: id, NSNames: ns})
 		},
 		start: func(conf *Config, zone string) {
-			if conf.InternalMp.reconciles.sayOnce(canonicalName(zone), removalRollOwed) {
-				oweRemovalRoll(conf, ZoneName(zone))
+			if rb := &conf.InternalMp.reconciles; rb.sayOnce(canonicalName(zone), removalRollOwed) && !oweRemovalRoll(conf, ZoneName(zone)) {
+				rb.unsay(canonicalName(zone), removalRollOwed) // owed again at the next turn
 			}
 			logRemovalStep(zone, id, "1 (its NS names)", "")
 		},
@@ -280,12 +280,13 @@ func logRemovalStep(zone, provider, step, until string) {
 }
 
 // removalRollOwed is the book's mark that this agent has owed the roll in this
-// transition: once, for all its removals.
+// transition: once, for all its removals, once its debt is kept.
 const removalRollOwed = "the roll is owed"
 
 // oweRemovalRoll keeps the roll of the zone's key as owed at the removal's
-// first step (S17a); a test stands in for it.
-var oweRemovalRoll = func(conf *Config, zone ZoneName) { conf.oweRoll(zone) }
+// first step (S17a), and reports whether its debt is kept; a test stands in
+// for it.
+var oweRemovalRoll = func(conf *Config, zone ZoneName) bool { return conf.oweRoll(zone) }
 
 // --- The names ---
 

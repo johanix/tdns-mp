@@ -510,6 +510,13 @@ func (b *reconcileBook) sayOnce(zone, key string) bool {
 	return true
 }
 
+// unsay takes back the zone's mark keyed by key: what it marked is not done.
+func (b *reconcileBook) unsay(zone, key string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.zone(zone).said, key)
+}
+
 // noLeader keeps since when the zone has reconciled here with no leader: none
 // says it has none now. It returns the start of the stretch, and whether its
 // warning is due: once a stretch, after after. A leader ends the stretch.
@@ -608,8 +615,8 @@ func (conf *Config) reconcileTurn(zone string, now time.Time) {
 	}
 	// a new leader, that did not take the removal's first step, owes the roll
 	// of the zone's key all the same (S17b)
-	if len(in.removals) > 0 && conf.InternalMp.reconciles.sayOnce(key, removalRollOwed) {
-		oweRemovalRoll(conf, ZoneName(in.name))
+	if len(in.removals) > 0 && conf.InternalMp.reconciles.sayOnce(key, removalRollOwed) && !oweRemovalRoll(conf, ZoneName(in.name)) {
+		conf.InternalMp.reconciles.unsay(key, removalRollOwed) // owed again at the next turn
 	}
 	for _, id := range v.excuse {
 		if err := s.excuse(in.name, id); err == nil {

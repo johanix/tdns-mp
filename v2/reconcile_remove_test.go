@@ -30,6 +30,7 @@ type leaverRig struct {
 	confirmed   bool     // every withdrawal is confirmed as soon as it is asked
 	syncs       []string
 	rolls       int
+	rollsUnkept int // the first rolls owed whose debt is not kept
 	dsThere     func(parentSeen) bool
 	bNS         []string // what b tells in its beats
 }
@@ -63,7 +64,7 @@ func (r *leaverRig) standIns(t *testing.T) {
 		}
 	}
 	stepSyncAsk = func(_ *Config, _, why string) { r.syncs = append(r.syncs, why) }
-	oweRemovalRoll = func(*Config, ZoneName) { r.rolls++ }
+	oweRemovalRoll = func(*Config, ZoneName) bool { r.rolls++; return r.rolls > r.rollsUnkept }
 	dsLeft = func(_ *Config, _ string, seen parentSeen) bool { return r.dsThere == nil || r.dsThere(seen) }
 }
 
@@ -683,6 +684,29 @@ func TestTheRollStartsFirstAndDoesNotHoldTheRemoval(t *testing.T) {
 	r.next()
 	if r.rolls != 2 {
 		t.Errorf("its next turn: %d rolls owed, want 2", r.rolls)
+	}
+}
+
+// A roll owed whose debt could not be kept is owed again at the next turn:
+// the transition's mark is set only once it is kept (CodeRabbit on #352).
+func TestARollOwedWhoseDebtIsNotKeptIsOwedAgain(t *testing.T) {
+	r := newLeaverRig(t, "rollunkept.remove.example.", "agent")
+	r.rollsUnkept = 2 // at the first step, and at the turn after
+	r.next()
+	if r.rolls != 1 || !slices.Equal(r.taken(), []string{"names"}) {
+		t.Fatalf("at the first step: %d rolls, steps %v", r.rolls, r.taken())
+	}
+	r.next()
+	if r.rolls != 2 {
+		t.Errorf("the next turn: %d rolls owed, want 2", r.rolls)
+	}
+	r.next()
+	if r.rolls != 3 {
+		t.Errorf("the turn after: %d rolls owed, want 3", r.rolls)
+	}
+	r.next()
+	if r.rolls != 3 {
+		t.Errorf("once its debt is kept: %d rolls owed, want 3", r.rolls)
 	}
 }
 
