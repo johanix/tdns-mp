@@ -29,6 +29,7 @@ package tdnsmp
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -437,27 +438,40 @@ func (one parentSeen) toldNS() bool { return !one.noNS }
 func (one parentSeen) toldDS() bool { return !one.noDS }
 
 // parentLook asks the parent what it serves for the zone; a test stands in
-// for it. It asks the servers AnalyseZoneDelegation asks.
+// for it. It asks every address of the parent's servers, found again at every
+// look (parentServersNow). A server whose address could not be looked up has
+// not told, as one that does not answer: the look has not heard every server
+// tell of its DS (dsTold), so it ends no step at once.
 var parentLook = func(conf *Config, zone string) (parentSeen, error) {
 	mpzd, ok := Zones.Get(zone)
 	if !ok || mpzd == nil || mpzd.ZoneData == nil {
 		return parentSeen{}, fmt.Errorf("zone %s is not here", zone)
 	}
-	zd := mpzd.ZoneData
-	if conf.Config == nil || conf.Config.Internal.ImrEngine == nil {
-		return parentSeen{}, fmt.Errorf("no resolver to ask the parent of %s with yet", zone)
-	}
-	if err := zd.FetchParentData(conf.Config.Internal.ImrEngine); err != nil {
-		return parentSeen{}, err
-	}
-	seen, err := parentAtEveryServer(zd.ParentServers, func(server string, rrtype uint16) ([]dns.RR, error) {
-		return askParent(zd.ZoneName, server, rrtype)
-	})
+	name := mpzd.ZoneName
+	ctx, cancel := context.WithTimeout(context.Background(), parentServersBound)
+	ps, err := parentServersNow(ctx, conf, name)
+	cancel()
 	if err != nil {
-		return seen, fmt.Errorf("zone %s: %w", zd.ZoneName, err)
+		return parentSeen{}, fmt.Errorf("zone %s: %w", name, err)
+	}
+	if len(ps.Failed) > 0 && conf.InternalMp.reconciles.sayOnce(canonicalName(name), "parent servers not found "+strings.Join(ps.Failed, " ")) {
+		lg.Warn("the address of a server of the parent could not be looked up; a removal's look has not heard every server", "zone", name, "parent", ps.Parent, "servers", ps.Failed)
+	}
+	seen, err := parentAtEveryServer(ps.hostPorts(), func(server string, rrtype uint16) ([]dns.RR, error) {
+		return parentAsk(name, server, rrtype)
+	})
+	if len(ps.Failed) > 0 {
+		seen.dsTold = false
+	}
+	if err != nil {
+		return seen, fmt.Errorf("zone %s: %w", name, err)
 	}
 	return seen, nil
 }
+
+// parentAsk asks one parent server for the zone's RRset of rrtype; a test
+// stands in for it.
+var parentAsk = askParent
 
 // askParent asks one parent server for the zone's RRset of rrtype, as a look
 // asks it. The DS goes by askParentDS, over TCP when the reply is truncated:

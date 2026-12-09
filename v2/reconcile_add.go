@@ -379,22 +379,34 @@ func (s parentDSSeen) serves(key *dns.DNSKEY) bool {
 }
 
 // parentDSLook asks the parent's servers for the zone's DS RRset. A test stands
-// in for it.
+// in for it. It asks every address of the parent's servers, found again at
+// every look, as a removal's look does (parentServersNow). A server whose
+// address could not be looked up leaves the look incomplete: it has not been
+// asked, so the look cannot say that every server holds a DS, nor that none
+// serves any. It finds nothing out, as a look with no answer.
 var parentDSLook = func(conf *Config, zone string) (parentDSSeen, error) {
 	mpzd, ok := Zones.Get(zone)
 	if !ok || mpzd == nil || mpzd.ZoneData == nil {
 		return parentDSSeen{}, fmt.Errorf("zone %s is not here", zone)
 	}
-	if conf.Config == nil || conf.Config.Internal.ImrEngine == nil {
-		return parentDSSeen{}, fmt.Errorf("no resolver to ask the parent of %s with yet", zone)
-	}
-	if err := mpzd.FetchParentData(conf.Config.Internal.ImrEngine); err != nil {
+	name := mpzd.ZoneName
+	ctx, cancel := context.WithTimeout(context.Background(), parentServersBound)
+	ps, err := parentServersNow(ctx, conf, name)
+	cancel()
+	if err != nil {
 		return parentDSSeen{}, err
 	}
-	return dsAtEveryServer(mpzd.ParentServers, func(server string) ([]dns.RR, error) {
-		return askParentDS(mpzd.ZoneName, server)
+	if len(ps.Failed) > 0 {
+		return parentDSSeen{}, fmt.Errorf("the address of the parent's server %s could not be looked up", strings.Join(ps.Failed, ", "))
+	}
+	return dsAtEveryServer(ps.hostPorts(), func(server string) ([]dns.RR, error) {
+		return parentDSAsk(name, server)
 	})
 }
+
+// parentDSAsk asks one parent server for the zone's DS RRset; a test stands in
+// for it.
+var parentDSAsk = askParentDS
 
 // askParentDS asks one parent server for the zone's DS RRset. NODATA and NXDOMAIN
 // with the parent's SOA are answers that hold none; a referral, a reply with no
