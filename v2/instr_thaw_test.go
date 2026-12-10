@@ -1199,6 +1199,38 @@ func TestARollOwedAfterTheDoneThatEndsTheOneHeldIsKept(t *testing.T) {
 	}
 }
 
+// One voting member tells a roll owed and another a roll done between the
+// roll owed here and that one: the done ends the roll owed here and the newer
+// one owed stands, in whichever order the two are read (CodeRabbit on #352).
+func TestARollOwedAfterAnotherMembersDoneStandsInEitherOrder(t *testing.T) {
+	const roleC = "c.role.example."
+	r := newThawRig(t, "debt.order.thaw.example.", roleB)
+	three := jAt(t, 41, `servers="a,b,c" nsmgmt="agent" suffix="n"`, append(slices.Clone(freezeRecords), `3600 IN HSYNC3 ON c c.role.example. .`)...)
+	knownAs(t, r.store, r.zone, three)
+	t10 := time.Now().Add(-time.Hour).Truncate(time.Second)
+	t20, t30 := t10.Add(10*time.Minute), t10.Add(20*time.Minute)
+	owes := tells(three, three)
+	owes.RollOwed = t30
+	r.hear(roleB, owes, true)
+	did := tells(three, three)
+	did.RollDone = t20
+	r.hear(roleC, did, true)
+	// the two are read in the order a map gives them: many turns, each from
+	// the roll owed here
+	for i := 0; i < 32; i++ {
+		if err := r.store.update(r.zone, func(z *zoneSerials) error {
+			z.RollOwed, z.RollDone = t10, time.Time{}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r.conf.rollDebtTurn(r.zone)
+		if owed, done := r.store.rollDebt(r.zone); !owed.Equal(t30) || !done.Equal(t20) {
+			t.Fatalf("turn %d: owed %v, done %v; want owed %v, done %v", i, owed, done, t30, t20)
+		}
+	}
+}
+
 // A steady zone with a roll owed has its turn asked at the beat round, as one
 // that reconciles has: a voting member's telling of it, and then the debt
 // kept here, so that a leader with none on its disk owes it (CodeRabbit on
