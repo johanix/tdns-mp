@@ -178,8 +178,8 @@ func (l leaver) steps(p planView) []plannedStep {
 			return append(withoutRemoval(held, label), Removal{Label: label, Identity: id, NSNames: ns})
 		},
 		start: func(conf *Config, zone string) {
-			if conf.InternalMp.reconciles.sayOnce(canonicalName(zone), removalRollOwed) {
-				oweRemovalRoll(conf, ZoneName(zone))
+			if rb := &conf.InternalMp.reconciles; rb.sayOnce(canonicalName(zone), removalRollOwed) && !oweRemovalRoll(conf, ZoneName(zone)) {
+				rb.unsay(canonicalName(zone), removalRollOwed) // owed again at the next turn
 			}
 			logRemovalStep(zone, id, "1 (its NS names)", "")
 		},
@@ -193,9 +193,18 @@ func (l leaver) steps(p planView) []plannedStep {
 		}
 	} else if l.signers {
 		// a signer that serves nothing leaves the confirmers at the first step,
-		// excused or not (design 5)
+		// excused or not (design 5): every such leaver at the first of their
+		// names steps, which is the reconciliation's first
+		quiet := []string{label}
+		for _, o := range leaversOf(p) {
+			if o.signers && !o.servers && o.Label != label {
+				quiet = append(quiet, o.Label)
+			}
+		}
 		names.sets = func(held Roles) Roles {
-			held.KeyConfirmers = withoutProvider(held.KeyConfirmers, label)
+			for _, q := range quiet {
+				held.KeyConfirmers = withoutProvider(held.KeyConfirmers, q)
+			}
 			return held
 		}
 	}
@@ -280,12 +289,13 @@ func logRemovalStep(zone, provider, step, until string) {
 }
 
 // removalRollOwed is the book's mark that this agent has owed the roll in this
-// transition: once, for all its removals.
+// transition: once, for all its removals, once its debt is kept.
 const removalRollOwed = "the roll is owed"
 
 // oweRemovalRoll keeps the roll of the zone's key as owed at the removal's
-// first step (S17a); a test stands in for it.
-var oweRemovalRoll = func(conf *Config, zone ZoneName) { conf.oweRoll(zone) }
+// first step (S17a), and reports whether its debt is kept; a test stands in
+// for it.
+var oweRemovalRoll = func(conf *Config, zone ZoneName) bool { return conf.oweRoll(zone) }
 
 // --- The names ---
 
@@ -302,7 +312,7 @@ func (conf *Config) leavingNSNames(p planView, id string) []string {
 	}
 	names := t.toldNameservers(id)
 	others := map[string]bool{}
-	for _, n := range t.othersNameservers(id) {
+	for _, n := range t.othersNameservers(id, canonicalName(p.zone)) {
 		others[canonicalName(n)] = true
 	}
 	if mp := conf.MpConfig(); mp != nil {
@@ -372,12 +382,12 @@ func zoneNSOf(zone string) ([]string, uint32) {
 // the TTL the zone's own servers give its DNSKEY RRset.
 type parentSeen struct {
 	at        time.Time
-	ns        []string // the names of its NS RRset, folded
-	nsTTL     uint32
+	ns        []string  // the names of its NS RRset, folded
+	nsTTL     uint32    // the largest served since the zone's first look
 	nsServer  string    // the parent's server that said so
 	ds        []uint16  // the key tags of its DS RRset
 	dsRRs     []*dns.DS // the same RRset, whole
-	dsTTL     uint32    // as last served
+	dsTTL     uint32    // the largest served since the zone's first look
 	dnskeyTTL uint32    // the largest seen since the zone's first look; 0 if none
 }
 
@@ -488,7 +498,8 @@ var parentLookGo = func(look func()) { go look() }
 
 // parentNow is what the parent last served for the zone, false when no look
 // has found out yet. A look is asked when the last is older than
-// parentLookEvery; its answer brings a turn.
+// parentLookEvery; its answer brings a turn. A look whose book is gone when it
+// ends, its transition done, is dropped: it is not the next one's.
 func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 	rb := &conf.InternalMp.reconciles
 	key := canonicalName(zone)
@@ -504,12 +515,18 @@ func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 		parentLookGo(func() {
 			got, err := parentLook(conf, zone)
 			rb.mu.Lock()
-			zr := rb.zone(key)
+			if rb.zones[key] != zr {
+				rb.mu.Unlock()
+				return
+			}
 			zr.looking = false
 			if err == nil {
 				got.at = time.Now()
-				if got.dsTTL == 0 {
-					got.dsTTL = zr.parent.dsTTL // as last served
+				// a resolver may hold what the parent served before: a lower
+				// TTL served since, or no DS at all, shortens no wait
+				got.dsTTL = max(got.dsTTL, zr.parent.dsTTL)
+				if got.nsTTL < zr.parent.nsTTL {
+					got.nsTTL, got.nsServer = zr.parent.nsTTL, zr.parent.nsServer
 				}
 				// a server the parent has since dropped may have served the larger
 				got.dnskeyTTL = max(got.dnskeyTTL, zr.parent.dnskeyTTL)
@@ -545,6 +562,16 @@ func (b *reconcileBook) sinceFirst(zone, wait string, now time.Time) time.Time {
 	}
 	zr.since[wait] = now
 	return now
+}
+
+// largestZoneNSTTL keeps the largest TTL of the zone's own NS RRset read in
+// the zone's transition, ttl among them, and returns it.
+func (b *reconcileBook) largestZoneNSTTL(zone string, ttl uint32) uint32 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	zr := b.zone(zone)
+	zr.zoneNSTTL = max(zr.zoneNSTTL, ttl)
+	return zr.zoneNSTTL
 }
 
 // forgetWait starts the zone's named wait over: what it counted from is no
@@ -679,6 +706,9 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool) string {
 		}
 	}
 	zoneNames, zoneTTL := zoneNSOf(zone)
+	// a resolver may hold the zone's NS RRset as served before: a lower TTL
+	// since shortens no wait
+	zoneTTL = rb.largestZoneNSTTL(key, zoneTTL)
 	if len(named) > 0 {
 		conf.askStepSync(zone, "a removal's NS step")
 		rb.forgetWait(key, wait)
@@ -699,12 +729,17 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool) string {
 	if time.Now().Before(until) {
 		return removalWaitSaid(conf, zone, id, "2 (its NS)", "for the NS TTL until "+removalTime(until))
 	}
+	// a look from before the wait's end, kept while later ones fail, does not
+	// end it: the parent may serve the names again
+	if seen.at.Before(until) {
+		return removalWaitSaid(conf, zone, id, "2 (its NS)", "until a look at the parent after the NS TTL")
+	}
 	return ""
 }
 
 // removalDSWait is what the leaving provider's DS step waits for: its CDS
 // withdrawn, then until the parent no longer serves its DS, and from then the
-// parent's DS TTL, as last served, and the DNSKEY TTL. "" once passed.
+// parent's DS TTL, the largest served, and the DNSKEY TTL. "" once passed.
 func (conf *Config) removalDSWait(zone, id string) string {
 	if !conf.removalWithdrawn(zone, id, "CDS") {
 		return "for the withdrawal of its CDS to be confirmed"
@@ -729,6 +764,9 @@ func (conf *Config) removalDSWait(zone, id string) string {
 	until := rb.sinceFirst(key, wait, time.Now()).Add(max(ttl, conf.dnskeyTTLOf(zone, id, seen)))
 	if time.Now().Before(until) {
 		return removalWaitSaid(conf, zone, id, "3 (its DS)", "for the DS and DNSKEY TTLs until "+removalTime(until))
+	}
+	if seen.at.Before(until) {
+		return removalWaitSaid(conf, zone, id, "3 (its DS)", "until a look at the parent after the DS and DNSKEY TTLs")
 	}
 	return ""
 }
@@ -821,11 +859,20 @@ func stillConfirmsKeys(zone ZoneName, id AgentId) bool {
 // whichever step takes the provider out: a signer that serves nothing leaves
 // at the first.
 func (conf *Config) lookAgainAtDnskeyWaits(zone ZoneName) {
+	conf.lookAgainAtDnskeyWaitsOf(zone, conf.InternalMp.Instructions.removalIdentities(string(zone)))
+}
+
+// lookAgainAtDnskeyWaitsOf is lookAgainAtDnskeyWaits for the providers ids:
+// those whose removals the store held before a step taken from a member, or
+// the transition's end, dropped them. A member that skips the step that took
+// one out of the key confirmers holds its removal no more when its sets
+// change.
+func (conf *Config) lookAgainAtDnskeyWaitsOf(zone ZoneName, ids []string) {
 	tm := conf.InternalMp.MPTransport
 	if tm == nil {
 		return
 	}
-	for _, id := range conf.InternalMp.Instructions.removalIdentities(string(zone)) {
+	for _, id := range ids {
 		if !stillConfirmsKeys(zone, AgentId(id)) {
 			tm.lookAgainAtDnskeyPropagations(zone, AgentId(id))
 		}

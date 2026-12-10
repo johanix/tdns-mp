@@ -623,7 +623,7 @@ func (mpzd *MPZoneData) combinerApplyPublishInstruction(req *CombinerSyncRequest
 
 	// An instruction older than the sender's last KEY is not applied, as the
 	// replace that came with it was not: it would put an older KEY back, or
-	// take the newer one away, and be kept in the newer one's place
+	// take the newer one away, and be kept in the newer one's place.
 	// An instruction whose place in that order cannot be saved is not
 	// applied either, as such a REPLACE is not (S16). With a KEY replace
 	// the instruction takes the replace's decision; alone it is judged

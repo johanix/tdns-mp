@@ -512,6 +512,7 @@ type zoneReconcile struct {
 	parent    parentSeen
 	lookedAt  time.Time
 	looking   bool
+	zoneNSTTL uint32               // the largest TTL of the zone's own NS RRset an NS wait has read
 	since     map[string]time.Time // by wait: when it was first asked of
 	withdrawn map[string]bool      // by provider and type: the data engine says it is done
 	stepSync  bool                 // the step held asks the leader's sync (syncCauseFor)
@@ -541,6 +542,13 @@ func (b *reconcileBook) sayOnce(zone, key string) bool {
 	}
 	zr.said[key] = true
 	return true
+}
+
+// unsay takes back the zone's mark keyed by key: what it marked is not done.
+func (b *reconcileBook) unsay(zone, key string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.zone(zone).said, key)
 }
 
 // noLeader keeps since when the zone has reconciled here with no leader: none
@@ -641,8 +649,8 @@ func (conf *Config) reconcileTurn(zone string, now time.Time) {
 	}
 	// a new leader, that did not take the removal's first step, owes the roll
 	// of the zone's key all the same (S17b)
-	if len(in.removals) > 0 && conf.InternalMp.reconciles.sayOnce(key, removalRollOwed) {
-		oweRemovalRoll(conf, ZoneName(in.name))
+	if len(in.removals) > 0 && conf.InternalMp.reconciles.sayOnce(key, removalRollOwed) && !oweRemovalRoll(conf, ZoneName(in.name)) {
+		conf.InternalMp.reconciles.unsay(key, removalRollOwed) // owed again at the next turn
 	}
 	for _, id := range v.excuse {
 		if err := s.excuse(in.name, id); err == nil {
@@ -868,7 +876,8 @@ func (conf *Config) stepWaits(in reconcileInputs, told map[string]toldStamp, vot
 		}
 	}
 	for _, r := range removals {
-		if !isAmong(votersV, AgentId(r.Identity)) {
+		// nor once the removal's names step keeps its removal
+		if !isAmong(votersV, AgentId(r.Identity)) && zoneStanding(in.active.Reading, r.Identity) != standingAuditor {
 			leaving[canonicalName(r.Identity)] = true
 		}
 	}
@@ -998,14 +1007,18 @@ func (conf *Config) takeStep(in reconcileInputs, st plannedStep, of int) {
 // takeFrom keeps the step a member's stamp tells, with its removals, as
 // this agent's, and hands its parts the step's sets.
 func (conf *Config) takeFrom(in reconcileInputs, st *toldStamp, why string) {
+	leavers := conf.InternalMp.Instructions.removalIdentities(in.name)
 	if err := conf.InternalMp.Instructions.setStep(in.name, in.active.SerialDigest, *st.Step, removalsOf(st.Removals)); err != nil {
 		lg.Warn("a step a member tells is not taken", "zone", in.name, "step", st.Step.Number, "member", st.identity, "err", err)
 		return
 	}
+	// the sync the step held here asked is not the step taken's own
+	conf.InternalMp.reconciles.stepTaken(canonicalName(in.name))
 	lg.Info("taking the zone's step from a member", "zone", in.name, "step", st.Step.Number, "member", st.identity, "why", why)
 	if mpzd, ok := Zones.Get(in.name); ok && mpzd != nil {
 		conf.onSetsChanged(mpzd, true)
 	}
+	conf.lookAgainAtDnskeyWaitsOf(ZoneName(in.name), leavers)
 }
 
 // followStep is the turn of an agent that does not lead the zone's
@@ -1064,6 +1077,7 @@ func (conf *Config) followStep(in reconcileInputs, told map[string]toldStamp) {
 // and a newer serial that waited is judged and agreed at the next turn.
 func (conf *Config) transitionDone(zone string, serial uint32) {
 	reading := conf.InternalMp.Instructions.activeReading(zone)
+	leavers := conf.InternalMp.Instructions.removalIdentities(zone)
 	if err := conf.InternalMp.Instructions.Done(zone); err != nil {
 		lg.Error("the transition could not be marked done", "zone", zone, "serial", serial, "err", err)
 		return
@@ -1077,6 +1091,7 @@ func (conf *Config) transitionDone(zone string, serial uint32) {
 	if mpzd, ok := Zones.Get(zone); ok && mpzd != nil {
 		conf.onSetsChanged(mpzd, true)
 	}
+	conf.lookAgainAtDnskeyWaitsOf(ZoneName(zone), leavers)
 	// by V, also when Done just followed a serial not built (sweep), and before
 	// a newer serial that waited is agreed on, at the next turn
 	askSweep(conf, zone, reading)
