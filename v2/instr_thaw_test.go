@@ -1236,3 +1236,35 @@ func TestARollOwedInASteadyZoneHasItsTurnAsked(t *testing.T) {
 		t.Error("the roll owed kept here does not ask the zone's turn")
 	}
 }
+
+// A voting member's telling of a roll done, newer than the last one done
+// here, asks the turn of a steady zone with no roll owed here: kept, it
+// answers an older telling of the roll owed from a member that did not hear
+// of it (CodeRabbit on #352).
+func TestARollDoneToldInASteadyZoneHasItsTurnAsked(t *testing.T) {
+	r := newThawRig(t, "done.steady.thaw.example.", roleB)
+	asked := func() bool {
+		b := &r.conf.InternalMp.thaws
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		ok := b.pending[canonicalName(r.zone)]
+		clear(b.pending)
+		return ok
+	}
+	doneAt := time.Now().Add(-time.Hour).Truncate(time.Second)
+	st := tells(r.n, r.n)
+	st.RollDone = doneAt
+	r.hear(roleB, st, true)
+	r.conf.thawRound()
+	if !asked() {
+		t.Fatal("a voting member's roll done does not ask the zone's turn")
+	}
+	r.conf.thawTurn(r.zone)
+	if _, done := r.store.rollDebt(r.zone); !done.Equal(doneAt) {
+		t.Fatalf("the zone's turn did not keep the roll done: %v", done)
+	}
+	r.conf.thawRound()
+	if asked() {
+		t.Error("a roll done already kept here asks the zone's turn again")
+	}
+}
