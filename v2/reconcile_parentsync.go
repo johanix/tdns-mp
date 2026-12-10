@@ -277,8 +277,10 @@ func (conf *Config) turnCtx() context.Context {
 // the background, as a wait may not block the turn. A new leader, or one
 // restarted, tries again, and finds what the parent trusts now. The try is
 // the lead's that asked for it: a run of that hold (delegationSyncRun),
-// which the hold's end stops (stopRunsOfLostLead); a try the hold has
-// outlived sends nothing more and keeps nothing.
+// which the hold's end stops (stopRunsOfLostLead), as every canceller of
+// the zone's parent work does (cancelParentWork, endDelegationSyncWork); a
+// try the hold has outlived, or that was stopped, sends nothing more and
+// keeps nothing.
 func (conf *Config) agentsKeyWait(zone string) string {
 	b := &conf.InternalMp.parentSyncs
 	done := false
@@ -295,8 +297,8 @@ func (conf *Config) agentsKeyWait(zone string) string {
 			return
 		}
 		conf.deleteAgentsKey(ctx, ZoneName(zone))
-		if errors.Is(context.Cause(ctx), leadLost{}) {
-			lg.Info("the lead ended while the agents' SIG(0) key was being deleted at the parent: the next leader tries again", "zone", zone)
+		if ctx.Err() != nil {
+			lg.Info("the delete of the agents' SIG(0) key at the parent was stopped: the next try goes again", "zone", zone, "why", context.Cause(ctx))
 			return
 		}
 		b.with(zone, func(z *parentSyncZone) { z.keyDone = true })
@@ -312,9 +314,10 @@ func (conf *Config) agentsKeyWait(zone string) string {
 func (conf *Config) deleteAgentsKey(ctx context.Context, zone ZoneName) {
 	b := &conf.InternalMp.parentSyncs
 	tell := func(keyids []uint16, why error) {
-		// a try the lead's end stopped tells the owner nothing: the next
-		// leader tries again
-		if errors.Is(context.Cause(ctx), leadLost{}) {
+		// a try that was stopped (the lead's end, the zone's parent work
+		// cancelled or ended) tells the owner nothing: the next try goes
+		// again
+		if ctx.Err() != nil {
 			return
 		}
 		what := "the zone's owner has to delete the agents' SIG(0) key at the parent"

@@ -506,6 +506,69 @@ func TestStep3sDeleteStopsWhenTheLeadIsLost(t *testing.T) {
 	}
 }
 
+// Step 3's try is a run of the zone's parent work, so every canceller of
+// that work stops it, not only the lead's loss: the group's leader
+// invalidated (cancelParentWork), and the work ended with no cause
+// (endDelegationSyncWork). A try stopped so tells the owner nothing and is
+// not taken for done; the next try sends the delete. Before, only a lost
+// lead was told apart: the stopped try told the owner to delete the key and
+// kept the step done with no delete sent.
+func TestStep3sTryStoppedOnPurposeIsNotDone(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		stop func(conf *Config, zone string)
+	}{
+		{"the group's leader invalidated", func(conf *Config, zone string) {
+			conf.cancelParentWork(zone, "the group's leader is invalidated")
+		}},
+		{"the zone's parent work ended", func(conf *Config, zone string) { conf.endDelegationSyncWork(zone) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newParentSyncRig(t, "stopped.parentsync.example.", "agent", "owner")
+			r.conf.InternalMp.rollParent = ctxParent{r.parent}
+			entered, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			r.parent.mu.Lock()
+			r.parent.gate = func(uint16) {
+				once.Do(func() {
+					close(entered)
+					<-release
+				})
+			}
+			r.parent.mu.Unlock()
+			r.agree()
+			r.thawNow()
+			r.toStep(psStep2)
+			r.passTTL()
+			r.toStep(psStep3)
+			r.next()
+			if _, ok := recvWithin(entered, 5*time.Second); !ok {
+				t.Fatal("step 3 did not ask the parent")
+			}
+			c.stop(r.conf, r.zone)
+			close(release)
+			r.conf.InternalMp.parentSyncs.wait()
+			done := false
+			r.conf.InternalMp.parentSyncs.with(r.zone, func(z *parentSyncZone) { done = z.keyDone })
+			if done {
+				t.Errorf("step 3 is done here though its try was stopped (the parent got %+v)", r.parent.updates())
+			}
+			if line := r.conf.InternalMp.parentSyncs.ownerTold(r.zone); line != "" {
+				t.Errorf("the owner was told: %q", line)
+			}
+			r.conf.agentsKeyWait(r.zone)
+			r.conf.InternalMp.parentSyncs.wait()
+			if u := r.parent.updates(); len(u) != 1 || u[0].what != "delete" || u[0].keyid != r.key.keyid {
+				t.Errorf("the next try sent %+v, want one delete of %d", u, r.key.keyid)
+			}
+			r.conf.InternalMp.parentSyncs.with(r.zone, func(z *parentSyncZone) { done = z.keyDone })
+			if !done {
+				t.Error("step 3 is not done after the next try")
+			}
+		})
+	}
+}
+
 // The KEY stays until the key is deleted at the parent: a combiner applies it
 // through steps 1 to 3, and stops at step 4.
 func TestTheKEYStaysUntilTheKeyIsDeletedAtTheParent(t *testing.T) {
