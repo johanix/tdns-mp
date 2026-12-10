@@ -186,6 +186,12 @@ type parentSyncZone struct {
 	asked        time.Time // when the take-up last asked the leader's set-up
 	noKey        bool      // the zone's parent takes no UPDATE: no KEY to wait for
 	keyConfirmed bool      // every recipient has confirmed the take-up's KEY
+	// booked, bookedAt: the distribution of the KEY this take-up booked
+	// (publishZoneKey), and the serial of the instructions it ran under. A
+	// booking no transition's end forgets, an earlier take-up's, is not
+	// this one's (takeUpWait)
+	booked   string
+	bookedAt uint32
 }
 
 func (b *parentSyncBook) zone(zone string) *parentSyncZone {
@@ -429,6 +435,10 @@ func (conf *Config) takeUpWait(zone string) string {
 		return published
 	}
 	st, booked := tm.rollKEYs.state(z)
+	if booked {
+		serial, _ := conf.InternalMp.Instructions.takenAt(zone, parentSyncTakeUpKey)
+		b.with(zone, func(z *parentSyncZone) { booked = z.booked == st.distID && z.bookedAt == serial })
+	}
 	if !booked {
 		conf.askTakeUp(zone)
 		return published

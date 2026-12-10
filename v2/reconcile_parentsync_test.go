@@ -882,6 +882,35 @@ func TestATakeUpsRefusedKEYIsPublishedAgain(t *testing.T) {
 	}
 }
 
+// A KEY booking an earlier take-up left, which no transition's end forgets,
+// is not this take-up's: the step publishes its own KEY and waits for its
+// confirmations. Before, the earlier booking's confirmations ended the step,
+// with no KEY published, and the key the hand-over deleted at the parent was
+// offered (CodeRabbit 4860586790).
+func TestATakeUpDoesNotTakeAnEarlierTakeUpsConfirmations(t *testing.T) {
+	r := takeUpRig(t, "earlier.takeup.example.")
+	zone := string(r.zone)
+	r.lem.SetOnZoneJoined(func(z ZoneName) error {
+		return r.conf.leaderKeySetup(r.ctx, z, false)
+	})
+	tm := r.conf.InternalMp.MPTransport
+	const earlier = "an-earlier-take-up"
+	tm.rollKEYs.expect(r.zone, earlier, []string{canonicalName(string(r.them))})
+	tm.rollKEYs.heard(earlier, string(r.them), "SUCCESS", "", false)
+	if w := r.conf.takeUpWait(zone); w != "the zone's KEY to be published" {
+		t.Fatalf("an earlier take-up's booking, and the step waits for %q", w)
+	}
+	r.notPolled(t, "on an earlier take-up's confirmations")
+	waitUntil(t, "the take-up's own KEY is not booked", func() bool {
+		st, ok := tm.rollKEYs.state(r.zone)
+		return ok && st.distID != earlier
+	})
+	r.conf.InternalMp.parentSyncs.wait()
+	if w := r.conf.takeUpWait(zone); !strings.HasPrefix(w, "the zone's KEY confirmed by ") {
+		t.Errorf("the take-up's own KEY is booked, and the step waits for %q", w)
+	}
+}
+
 // The parent's trust stays owed under keyPending, not under the transition:
 // with the KEY confirmed the step is done while the parent has not taken the
 // key, and a sync waits for the key. A zone that uses no key has no KEY to
