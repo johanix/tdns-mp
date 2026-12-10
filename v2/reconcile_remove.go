@@ -564,6 +564,16 @@ func (b *reconcileBook) sinceFirst(zone, wait string, now time.Time) time.Time {
 	return now
 }
 
+// largestZoneNSTTL keeps the largest TTL of the zone's own NS RRset read in
+// the zone's transition, ttl among them, and returns it.
+func (b *reconcileBook) largestZoneNSTTL(zone string, ttl uint32) uint32 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	zr := b.zone(zone)
+	zr.zoneNSTTL = max(zr.zoneNSTTL, ttl)
+	return zr.zoneNSTTL
+}
+
 // forgetWait starts the zone's named wait over: what it counted from is no
 // longer so.
 func (b *reconcileBook) forgetWait(zone, wait string) {
@@ -696,6 +706,9 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool) string {
 		}
 	}
 	zoneNames, zoneTTL := zoneNSOf(zone)
+	// a resolver may hold the zone's NS RRset as served before: a lower TTL
+	// since shortens no wait
+	zoneTTL = rb.largestZoneNSTTL(key, zoneTTL)
 	if len(named) > 0 {
 		conf.askStepSync(zone, "a removal's NS step")
 		rb.forgetWait(key, wait)

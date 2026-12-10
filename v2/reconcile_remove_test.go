@@ -433,6 +433,45 @@ func TestAnOldLookDoesNotEndTheNSWaitWhileTheLooksFail(t *testing.T) {
 	}
 }
 
+// A lower TTL that the zone's own NS RRset gets during the NS wait shortens
+// it no more than one the parent serves: a resolver may hold the RRset with
+// the TTL it had (CodeRabbit on #352).
+func TestALowerZoneNSTTLLaterShortensNoNSWait(t *testing.T) {
+	r := newLeaverRig(t, "lowerzonettl.remove.example.", "agent")
+	zoneNS := func(ttl uint32) {
+		mpzd, _ := Zones.Get(r.zone)
+		apex, err := mpzd.GetOwner(r.zone)
+		if err != nil || apex == nil {
+			t.Fatalf("no apex: %v", err)
+		}
+		var rrs []dns.RR
+		for _, n := range []string{"ns1.a.example.", "ns1.b.example."} {
+			rrs = append(rrs, &dns.NS{Hdr: dns.RR_Header{Name: r.zone, Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: ttl}, Ns: n})
+		}
+		apex.RRtypes.Set(dns.TypeNS, core.RRset{RRs: rrs})
+	}
+	zoneNS(3600)
+	r.next()
+	r.next()
+	r.next()
+	r.served(parentSeen{ns: []string{"ns1.a.example.", "ns1.b.example."}, nsTTL: 300})
+	r.next() // the wait counts from here, by the zone's TTL
+	zoneNS(300)
+	r.next()
+	r.aged(10 * time.Minute) // over the TTLs served now, under the zone's before
+	r.served(parentSeen{ns: []string{"ns1.a.example.", "ns1.b.example."}, nsTTL: 300})
+	r.next()
+	if !slices.Equal(r.taken(), []string{"names", "ns"}) {
+		t.Fatalf("the NS wait went by the zone's lower TTL: %v", r.taken())
+	}
+	r.aged(time.Hour)
+	r.served(parentSeen{ns: []string{"ns1.a.example.", "ns1.b.example."}, nsTTL: 300})
+	r.next()
+	if !slices.Equal(r.taken(), []string{"names", "ns", "confirmers"}) {
+		t.Errorf("after the zone's TTL before: %v", r.taken())
+	}
+}
+
 // So too the DS wait: its DNSKEY goes only after a look past the TTLs.
 func TestAnOldLookDoesNotEndTheDSWaitWhileTheLooksFail(t *testing.T) {
 	r := newLeaverRig(t, "oldlookds.remove.example.", "agent")

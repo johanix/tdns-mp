@@ -479,6 +479,7 @@ type zoneReconcile struct {
 	parent    parentSeen
 	lookedAt  time.Time
 	looking   bool
+	zoneNSTTL uint32               // the largest TTL of the zone's own NS RRset an NS wait has read
 	since     map[string]time.Time // by wait: when it was first asked of
 	withdrawn map[string]bool      // by provider and type: the data engine says it is done
 	stepSync  bool                 // the step held asks the leader's sync (syncCauseFor)
