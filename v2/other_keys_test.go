@@ -427,6 +427,33 @@ func TestAFloorThatCannotBeKeptFailsTheCheck(t *testing.T) {
 	})
 }
 
+// An activation of serial 43 after the check read the floor of serial 42's
+// move to n, and before it looked at the nameservers (CodeRabbit on #365):
+// the look went by 43's upstream, b, whose key signs what the nameservers
+// serve, and held 42's step without checking n. It goes by the reading the
+// step is named under.
+func TestAnUpstreamsCheckGoesByTheReadingItsStepIsNamedUnder(t *testing.T) {
+	const zone = "reading.floor.upstream.example."
+	u := newUpstreamMove(t, zone)
+	bKey, bPriv := signingKey(t, zone)
+	nod := tdns.NewOwnerData(zone)
+	nod.RRtypes.Set(dns.TypeDNSKEY, core.RRset{RRs: []dns.RR{bKey}})
+	ar, _ := u.conf.InternalMp.ZoneDataRepo.Repo.Get(ZoneName(zone))
+	ar.Set(roleB, nod)
+	serving(t, soa(t, zone, 10, bKey, bPriv), nil)
+	later := jAt(t, 43, `servers="a,b,n" signers="b,n"`,
+		`3600 IN HSYNC3 ON a `+roleA+` b`, `3600 IN HSYNC3 ON b `+roleB+` .`, `3600 IN HSYNC3 ON n `+roleN+` .`)
+	name := u.conf.stepName(zone, u.step)
+	held := u.conf.InternalMp.transfers.confirmed(u.conf, zone, u.step, func(ctx context.Context) (uint32, error) {
+		floor, err := u.conf.servedAtFirstCheck(ctx, zone, name, srNameservers)
+		knownAs(t, u.store, zone, later)
+		return floor, err
+	})
+	if held {
+		t.Error("serial 42's move to n held by serial 43's upstream b")
+	}
+}
+
 // The status: every agent says whose nameservers the step waits for; the
 // provider's own says at once what its operator must point where, since
 // nothing moves until it does; nothing once held.
