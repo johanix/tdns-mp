@@ -751,7 +751,7 @@ func TestAReplacementTransitionCountsItsOwnWait(t *testing.T) {
 	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
 		t.Fatalf("the word at the DS watch: %v", err)
 	}
-	r.aged(3 * time.Hour) // past the DS and DNSKEY TTLs from the word
+	r.aged(3 * time.Hour) // past the DS TTL from the word
 	w := removalAt(t, 43, "agent", "a,b", "a")
 	r.holdUnjudged(w, time.Now())
 	if err := r.conf.activate(r.zone, Thaw{From: sd(r.v), To: sd(w)}, roleA); err != nil {
