@@ -473,6 +473,9 @@ func CombinerProcessUpdate(req *CombinerSyncRequest, protectedNamespaces []strin
 			}
 			mpzd.combinerResyncSignalKeys(req.SenderID, zonename, hdb)
 			if resp.DataChanged {
+				if err := mpzd.syncDsbootNames(); err != nil {
+					lgCombiner.Error("the zone's _dsboot names could not follow the update; tried again every minute", "zone", zonename, "err", err)
+				}
 				nsChanged, kskChanged := detectDelegationChanges(resp)
 				if nsChanged || kskChanged {
 					go mpzd.combinerNotifyDelegationChange(tm, req.DeliveredBy, zonename, nsChanged, kskChanged)
@@ -741,6 +744,9 @@ func (mpzd *MPZoneData) combinerApplyPublishInstruction(req *CombinerSyncRequest
 			}
 		}
 		publishedNS = currentNS
+		if len(currentNS) > 0 && (storedInstr == nil || !containsString(storedInstr.Locations, "at-ns")) {
+			lg.Info("the zone's KEY at the _signal names published", "zone", zone, "ns", currentNS)
+		}
 	} else if storedInstr != nil && containsString(storedInstr.Locations, "at-ns") {
 		for _, ns := range storedInstr.PublishedNS {
 			publishSignalKeyToProvider(zone, ns, senderID, nil)
@@ -1226,6 +1232,8 @@ func (mpzd *MPZoneData) ApplyPendingSignalKeys(hdb *HsyncDB) {
 	delete(pendingSignalKeys.entries, mpzd.ZoneName)
 	pendingSignalKeys.mu.Unlock()
 
+	mpzd.serveDsbootNamesAtFirstLoad()
+
 	if len(myEntries) == 0 {
 		return
 	}
@@ -1258,7 +1266,9 @@ func (mpzd *MPZoneData) ApplyPendingSignalKeys(hdb *HsyncDB) {
 	// One publish for the whole re-apply, after the loop: a name whose zone
 	// lacks consent has been retracted by then and is not put back here. The
 	// combine leaves an RRset alone that already reads as the contributions
-	// have it, so a zone that has the names publishes nothing.
+	// have it, so a zone that has the names publishes nothing. It leaves out
+	// the _dsboot names the zone holds: the message loop publishes them after
+	// the syncs posted above (serveDsbootNamesAtFirstLoad).
 	if _, err := mpzd.CombineWithLocalChanges(); err != nil {
 		lgCombiner.Error("startup re-apply: publishing the combiner state failed", "zone", mpzd.ZoneName, "err", err)
 	}

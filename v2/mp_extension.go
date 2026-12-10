@@ -124,6 +124,16 @@ type MPState struct {
 	// publishing with it, then the first publishing its older copy over it.
 	// Never held with the zone's lock already held.
 	combineMu sync.Mutex
+
+	// dsbootHeldBack: a provider zone's first load keeps the _dsboot names
+	// it holds out of every combine of it until the combiner's message loop
+	// publishes them (publishHeldDsbootNames), after the syncs that load
+	// posted. A combine before then, the load's own re-apply of the _signal
+	// KEYs among them, served the names the restart restored, a CDS those
+	// syncs withdraw among them (CodeRabbit on #365). Set when the zone is
+	// registered, before its first load (RegisterCombinerOnFirstLoad), and
+	// again at its re-apply (serveDsbootNamesAtFirstLoad).
+	dsbootHeldBack atomic.Bool
 }
 
 // EnsureMP initializes the MP extension if nil. Callers that hold

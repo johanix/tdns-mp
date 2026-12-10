@@ -73,7 +73,9 @@ type stepRunner struct {
 	holds func(conf *Config, zone string, step InstrStep) bool
 	// status is what the step held waits for, as this agent's status shows
 	// it (S18a: a newcomer's nameservers); "" for nothing. Nil for none.
-	status func(conf *Config, zone string, step heldStep, now time.Time) string
+	// in is the active reading the step was read with: read again, a line
+	// could tell one serial's step by the next one's reading.
+	status func(conf *Config, zone string, step heldStep, in *Instructions, now time.Time) string
 }
 
 // stepRunners are the runners registered, in the order they were.
@@ -434,7 +436,7 @@ func (t *handoverTracker) holds(zone string, sd SerialDigest, step int) bool {
 
 // reconcileBook is what the agent and the auditor keep of their zones'
 // reconciliations in memory: per zone, since when each leaving member has
-// owed a step's confirmation, and the lines logged once.
+// owed a step's confirmation, the lines logged once, and a KEY owed (S21).
 type reconcileBook struct {
 	mu    sync.Mutex
 	zones map[string]*zoneReconcile // by zone, folded
@@ -445,6 +447,8 @@ type zoneReconcile struct {
 	said          map[string]bool
 	noLeaderSince time.Time // since when the zone has had no leader here; zero while it has one
 	noLeaderSaid  bool      // this stretch's warning is logged
+	// keyUnsent is when the step's send of the zone's KEY last failed (S21)
+	keyUnsent time.Time
 }
 
 func (b *reconcileBook) zone(zone string) *zoneReconcile {
@@ -563,6 +567,7 @@ func (conf *Config) reconcileTurn(zone string, now time.Time) {
 		conf.followStep(in, told)
 		return
 	}
+	conf.sendOwedKey(in.name, now)
 	v := conf.reconcileView(in, told, now)
 	if v.adopt != nil {
 		conf.takeFrom(in, v.adopt, "the furthest step a voting member holds")
@@ -1041,7 +1046,7 @@ func (conf *Config) reconcileLine(zone string, now time.Time) string {
 		if r.status == nil || !in.hasStep {
 			continue
 		}
-		if s := r.status(conf, in.name, in.step, now); s != "" {
+		if s := r.status(conf, in.name, in.step, in.active.Reading, now); s != "" {
 			line += ", " + s
 		}
 	}
