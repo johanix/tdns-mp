@@ -716,6 +716,11 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool) string {
 	if time.Now().Before(until) {
 		return removalWaitSaid(conf, zone, id, "2 (its NS)", "for the NS TTL until "+removalTime(until))
 	}
+	// a look from before the wait's end, kept while later ones fail, does not
+	// end it: the parent may serve the names again
+	if seen.at.Before(until) {
+		return removalWaitSaid(conf, zone, id, "2 (its NS)", "until a look at the parent after the NS TTL")
+	}
 	return ""
 }
 
@@ -746,6 +751,9 @@ func (conf *Config) removalDSWait(zone, id string) string {
 	until := rb.sinceFirst(key, wait, time.Now()).Add(max(ttl, conf.dnskeyTTLOf(zone, id, seen)))
 	if time.Now().Before(until) {
 		return removalWaitSaid(conf, zone, id, "3 (its DS)", "for the DS and DNSKEY TTLs until "+removalTime(until))
+	}
+	if seen.at.Before(until) {
+		return removalWaitSaid(conf, zone, id, "3 (its DS)", "until a look at the parent after the DS and DNSKEY TTLs")
 	}
 	return ""
 }

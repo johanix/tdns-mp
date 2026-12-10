@@ -398,6 +398,69 @@ func TestTheNSTTLCountsFromWhenTheParentNoLongerNamesTheNames(t *testing.T) {
 	}
 }
 
+// A look that found the names gone does not end the NS wait when every later
+// look fails: the parent may serve them again. The wait ends at a look after
+// the TTL that finds them gone (CodeRabbit on #352).
+func TestAnOldLookDoesNotEndTheNSWaitWhileTheLooksFail(t *testing.T) {
+	r := newLeaverRig(t, "oldlook.remove.example.", "agent")
+	r.next()
+	r.next()
+	r.next()
+	gone := parentSeen{ns: []string{"ns1.a.example.", "ns1.b.example."}, nsTTL: 600}
+	r.served(gone)
+	r.next() // the wait counts from here
+	r.served(parentSeen{ns: []string{"ns1.a.example.", "ns1.b.example.", "ns1.n.example."}, nsTTL: 600})
+	r.parentErr = errors.New("no answer")
+	r.next() // the look fails: the parent's names again are not seen
+	r.aged(2 * time.Hour)
+	rb := &r.conf.InternalMp.reconciles
+	rb.mu.Lock()
+	zr := rb.zone(canonicalName(r.zone))
+	zr.parent.at = zr.parent.at.Add(-2 * time.Hour) // the last look that answered, with the wait's start
+	rb.mu.Unlock()
+	r.next()
+	if !slices.Equal(r.taken(), []string{"names", "ns"}) {
+		t.Fatalf("the wait ended by a look from before its end: %v", r.taken())
+	}
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until a look at the parent after the NS TTL") {
+		t.Errorf("the status: %q", line)
+	}
+	r.parentErr = nil
+	r.served(gone)
+	r.next()
+	if !slices.Equal(r.taken(), []string{"names", "ns", "confirmers"}) {
+		t.Errorf("a look after the TTL that finds the names gone: %v", r.taken())
+	}
+}
+
+// So too the DS wait: its DNSKEY goes only after a look past the TTLs.
+func TestAnOldLookDoesNotEndTheDSWaitWhileTheLooksFail(t *testing.T) {
+	r := newLeaverRig(t, "oldlookds.remove.example.", "agent")
+	r.toDSStep()
+	gone := parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1}, dsTTL: 900}
+	r.served(gone)
+	r.next() // the wait counts from here
+	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1, 2}, dsTTL: 900})
+	r.parentErr = errors.New("no answer")
+	r.next()
+	r.aged(3 * time.Hour)
+	rb := &r.conf.InternalMp.reconciles
+	rb.mu.Lock()
+	zr := rb.zone(canonicalName(r.zone))
+	zr.parent.at = zr.parent.at.Add(-3 * time.Hour)
+	rb.mu.Unlock()
+	r.next()
+	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Fatalf("its DNSKEY went by a look from before the wait's end: %v", r.withdrawals)
+	}
+	r.parentErr = nil
+	r.served(gone)
+	r.next()
+	if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Errorf("its DNSKEY did not go after a look past the TTLs: %v, steps %v", r.withdrawals, r.taken())
+	}
+}
+
 // The S13 exit test: a key confirmer leaves once the NS TTL has passed since
 // the parent dropped its names, not before; and until then the set names it.
 func TestAKeyConfirmerLeavesOnceTheNSTTLHasPassedSinceTheParentDroppedItsNames(t *testing.T) {
