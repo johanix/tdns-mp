@@ -275,7 +275,10 @@ func (conf *Config) turnCtx() context.Context {
 
 // agentsKeyWait is what step 3 waits for: this leader's try at the parent, in
 // the background, as a wait may not block the turn. A new leader, or one
-// restarted, tries again, and finds what the parent trusts now.
+// restarted, tries again, and finds what the parent trusts now. The try is
+// the lead's that asked for it: a run of that hold (delegationSyncRun),
+// which the hold's end stops (stopRunsOfLostLead); a try the hold has
+// outlived sends nothing more and keeps nothing.
 func (conf *Config) agentsKeyWait(zone string) string {
 	b := &conf.InternalMp.parentSyncs
 	done := false
@@ -283,8 +286,19 @@ func (conf *Config) agentsKeyWait(zone string) string {
 	if done {
 		return ""
 	}
+	hold := conf.holdOf(zone)
 	b.try(zone, func() {
-		conf.deleteAgentsKey(conf.turnCtx(), ZoneName(zone))
+		ctx, end := conf.delegationSyncRun(conf.turnCtx(), zone)
+		defer end()
+		if conf.holdOf(zone) != hold {
+			lg.Info("the lead that asked for the agents' SIG(0) key to be deleted at the parent has ended: nothing is sent", "zone", zone)
+			return
+		}
+		conf.deleteAgentsKey(ctx, ZoneName(zone))
+		if errors.Is(context.Cause(ctx), leadLost{}) {
+			lg.Info("the lead ended while the agents' SIG(0) key was being deleted at the parent: the next leader tries again", "zone", zone)
+			return
+		}
 		b.with(zone, func(z *parentSyncZone) { z.keyDone = true })
 		conf.askThaw(zone)
 	})
@@ -298,6 +312,11 @@ func (conf *Config) agentsKeyWait(zone string) string {
 func (conf *Config) deleteAgentsKey(ctx context.Context, zone ZoneName) {
 	b := &conf.InternalMp.parentSyncs
 	tell := func(keyids []uint16, why error) {
+		// a try the lead's end stopped tells the owner nothing: the next
+		// leader tries again
+		if errors.Is(context.Cause(ctx), leadLost{}) {
+			return
+		}
 		what := "the zone's owner has to delete the agents' SIG(0) key at the parent"
 		if len(keyids) > 0 {
 			what = fmt.Sprintf("the parent may still trust the agents' SIG(0) key %v: the zone's owner has to delete it", keyids)

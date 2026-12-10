@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -433,6 +434,76 @@ func TestParentsyncToOwnerDeletesTheAgentsKeyAtTheParent(t *testing.T) {
 			t.Errorf("the parent still trusts %v (old %d, new %d)", trusts, r.old.keyid, newKeyid)
 		}
 	})
+}
+
+// ctxParent is rollTestParent, which sends nothing on a context that is done,
+// as tdns's parent does.
+type ctxParent struct{ *rollTestParent }
+
+func (p ctxParent) update(ctx context.Context, zone ZoneName, adds, removes []dns.RR, signer *tdns.PrivateKeyCache) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return p.rollTestParent.update(ctx, zone, adds, removes, signer)
+}
+
+func (p ctxParent) keyState(ctx context.Context, zone ZoneName, keyid uint16) (uint8, error) {
+	state, err := p.rollTestParent.keyState(ctx, zone, keyid)
+	if cerr := ctx.Err(); cerr != nil {
+		return 0, cerr
+	}
+	return state, err
+}
+
+// Step 3's delete at the parent is the lead's that asked for it: the lead lost
+// while the try runs stops it, nothing more goes to the parent, the owner is
+// told nothing, and the step is not taken for done here, so this agent, if it
+// leads again, tries again. Before, the try ran under the turns' context, a
+// former leader sent the delete, and kept the step done (CodeRabbit
+// 4860586779).
+func TestStep3sDeleteStopsWhenTheLeadIsLost(t *testing.T) {
+	r := newParentSyncRig(t, "lost.parentsync.example.", "agent", "owner")
+	const hold = 7
+	le := r.lem.elections[ZoneName(r.zone)]
+	le.mu.Lock()
+	le.leadStart, le.holdStart = hold, hold
+	le.mu.Unlock()
+	r.conf.InternalMp.rollParent = ctxParent{r.parent}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	r.parent.mu.Lock()
+	r.parent.gate = func(uint16) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	r.parent.mu.Unlock()
+	r.agree()
+	r.thawNow()
+	r.toStep(psStep2)
+	r.passTTL()
+	r.toStep(psStep3)
+	r.next()
+	if _, ok := recvWithin(entered, 5*time.Second); !ok {
+		t.Fatal("step 3 did not ask the parent")
+	}
+	// another agent takes the lead, as noteLeaderLocked has it
+	r.lead(roleB, time.Now().Add(time.Hour))
+	r.conf.stopRunsOfLostLead(hold)
+	close(release)
+	r.conf.InternalMp.parentSyncs.wait()
+	if u := r.parent.updates(); len(u) != 0 {
+		t.Errorf("the parent got %+v after the lead was lost", u)
+	}
+	done := false
+	r.conf.InternalMp.parentSyncs.with(r.zone, func(z *parentSyncZone) { done = z.keyDone })
+	if done {
+		t.Error("step 3 is done here though its try was stopped")
+	}
+	if line := r.conf.InternalMp.parentSyncs.ownerTold(r.zone); line != "" {
+		t.Errorf("the owner was told: %q", line)
+	}
 }
 
 // The KEY stays until the key is deleted at the parent: a combiner applies it
