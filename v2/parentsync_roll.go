@@ -59,6 +59,7 @@ import (
 // whichever leader holds the old key retired.
 
 const (
+	rollOwed      = "owed" // a removal owes it (S17b): the new key is not made yet
 	rollMade      = "made"
 	rollAdded     = "added"
 	rollPublished = "published"
@@ -448,38 +449,9 @@ func (conf *Config) startSig0Roll(ctx context.Context, zone ZoneName, alg uint8)
 		case r != nil:
 			return fmt.Errorf("a roll of the SIG(0) key of %s is under way (%s, new key %d)", zone, r.phase, r.newKeyid)
 		}
-		zk, err := readZoneKey(kdb, zone)
-		switch {
-		case err != nil:
-			return fmt.Errorf("the SIG(0) keys of %s cannot be read: %w", zone, err)
-		case zk.several():
-			return fmt.Errorf("zone %s publishes several SIG(0) KEYs; an operator has to leave one", zone)
-		case zk.held == nil || zk.held.key == nil:
-			return fmt.Errorf("this agent does not hold the SIG(0) key of zone %s", zone)
-		case len(zk.active) != 1:
-			return fmt.Errorf("zone %s has %d active SIG(0) keys", zone, len(zk.active))
-		case zk.held.parentState != edns0.KeyStateTrusted:
-			return fmt.Errorf("this agent has no record that the parent trusts the SIG(0) key %d of zone %s", zk.held.keyid, zone)
+		if oldKeyid, newKeyid, err = makeRolledKey(kdb, zone, alg); err != nil {
+			return err
 		}
-		resp, err := sig0KeyMgmtRetried(kdb, tdns.KeystorePost{
-			Command:    "sig0-mgmt",
-			SubCommand: "generate",
-			Zone:       string(zone),
-			Keyname:    string(zone),
-			Algorithm:  alg,
-			State:      tdns.Sig0StatePublished,
-			Creator:    "sig0-roll",
-		})
-		if err == nil && resp != nil && resp.Error {
-			err = fmt.Errorf("%s", resp.ErrorMsg)
-		}
-		if err == nil && (resp == nil || resp.GeneratedSig0Key == nil) {
-			err = fmt.Errorf("the keystore returned no key")
-		}
-		if err != nil {
-			return fmt.Errorf("the new SIG(0) key of %s: %w", zone, err)
-		}
-		oldKeyid, newKeyid = zk.held.keyid, resp.GeneratedSig0Key.KeyRR.KeyTag()
 		return saveRoll(kdb, &sig0Roll{zone: zone, phase: rollMade, oldKeyid: oldKeyid, newKeyid: newKeyid, started: time.Now()})
 	})
 	if err != nil {
@@ -488,6 +460,161 @@ func (conf *Config) startSig0Roll(ctx context.Context, zone ZoneName, alg uint8)
 	lgAgent.Info("rolling the zone's SIG(0) key", "zone", zone, "phase", rollMade, "old", oldKeyid, "new", newKeyid)
 	conf.rollInBackground(ctx, zone)
 	return newKeyid, nil
+}
+
+// makeRolledKey makes the roll's new key at this agent, which must hold the
+// zone's one active key, trusted by the parent; under the zone's key-setup
+// lock. It returns the old key's id and the new one's.
+func makeRolledKey(kdb *tdns.KeyDB, zone ZoneName, alg uint8) (oldKeyid, newKeyid uint16, err error) {
+	zk, err := readZoneKey(kdb, zone)
+	switch {
+	case err != nil:
+		return 0, 0, fmt.Errorf("the SIG(0) keys of %s cannot be read: %w", zone, err)
+	case zk.several():
+		return 0, 0, fmt.Errorf("zone %s publishes several SIG(0) KEYs; an operator has to leave one", zone)
+	case zk.held == nil || zk.held.key == nil:
+		return 0, 0, fmt.Errorf("this agent does not hold the SIG(0) key of zone %s", zone)
+	case len(zk.active) != 1:
+		return 0, 0, fmt.Errorf("zone %s has %d active SIG(0) keys", zone, len(zk.active))
+	case zk.held.parentState != edns0.KeyStateTrusted:
+		return 0, 0, fmt.Errorf("this agent has no record that the parent trusts the SIG(0) key %d of zone %s", zk.held.keyid, zone)
+	}
+	resp, err := sig0KeyMgmtRetried(kdb, tdns.KeystorePost{
+		Command:    "sig0-mgmt",
+		SubCommand: "generate",
+		Zone:       string(zone),
+		Keyname:    string(zone),
+		Algorithm:  alg,
+		State:      tdns.Sig0StatePublished,
+		Creator:    "sig0-roll",
+	})
+	if err == nil && resp != nil && resp.Error {
+		err = fmt.Errorf("%s", resp.ErrorMsg)
+	}
+	if err == nil && (resp == nil || resp.GeneratedSig0Key == nil) {
+		err = fmt.Errorf("the keystore returned no key")
+	}
+	if err != nil {
+		return 0, 0, fmt.Errorf("the new SIG(0) key of %s: %w", zone, err)
+	}
+	return zk.held.keyid, resp.GeneratedSig0Key.KeyRR.KeyTag(), nil
+}
+
+// oweRoll keeps the roll of the zone's key as owed, on disk, unless a roll is
+// under way: a removal's obligation, not a gate (design 5.2, plan S17b). The
+// passes make the new key, on the roll's own schedule, and find whether the
+// zone uses a key at all. An agent that loses the lead ends it (endRollHere),
+// and the new leader owes its own. It reports whether the debt is kept: one
+// that is not is owed again at the next turn.
+func (conf *Config) oweRoll(zone ZoneName) bool {
+	// the debt first: it outlives this agent's lead and its roll
+	kept := true
+	if err := conf.InternalMp.Instructions.noteRollDebt(string(zone), time.Now(), time.Time{}); err != nil {
+		lgAgent.Error("the roll owed could not be kept with the zone's serials", "zone", zone, "err", err)
+		kept = false
+	}
+	kdb := conf.zoneKeyDB(zone)
+	if kdb == nil {
+		return kept
+	}
+	err := conf.keySetupLocked(zone, func() error {
+		if r, err := loadRoll(kdb, zone); err != nil || r != nil {
+			return err
+		}
+		return saveRoll(kdb, &sig0Roll{zone: zone, phase: rollOwed, started: time.Now()})
+	})
+	if err != nil {
+		lgAgent.Error("the roll a removal owes could not be kept", "zone", zone, "err", err)
+		return kept
+	}
+	lgAgent.Info("rolling the zone's SIG(0) key", "zone", zone, "phase", rollOwed)
+	return kept
+}
+
+// rollDebtTurn is the zone's owed roll at this agent's turn (plan S17b; the
+// project owner, 2026-11-05): an owed roll outlives the removal and the lead
+// until it is done. Each voting member's first-hand telling of a roll owed or
+// done is kept (noteRollDebt); a leader with a roll owed and none on its disk
+// owes it itself; and a roll owed for more than twice roll-retry is warned of,
+// once an hour.
+func (conf *Config) rollDebtTurn(zone string) {
+	s := conf.InternalMp.Instructions
+	if s == nil {
+		return
+	}
+	if tm := conf.InternalMp.MPTransport; tm != nil && tm.stamps != nil {
+		voters := s.activeVoters(zone)
+		told := tm.stamps.firstHand(canonicalName(zone))
+		// the newest roll done told first: a roll owed after it stands
+		// whichever member tells which, and in whatever order they are read
+		var newest time.Time
+		for _, st := range told {
+			if st.RollDone.After(newest) && isAmong(voters, AgentId(st.identity)) {
+				newest = st.RollDone
+			}
+		}
+		if err := s.noteRollDebt(zone, time.Time{}, newest); err != nil {
+			lgAgent.Error("a member's roll done could not be kept", "zone", zone, "err", err)
+		}
+		for _, st := range told {
+			if st.RollOwed.IsZero() && st.RollDone.IsZero() || !isAmong(voters, AgentId(st.identity)) {
+				continue
+			}
+			if err := s.noteRollDebt(zone, st.RollOwed, st.RollDone); err != nil {
+				lgAgent.Error("a member's roll owed or done could not be kept", "zone", zone, "member", st.identity, "err", err)
+			}
+		}
+	}
+	owed, _ := s.rollDebt(zone)
+	if owed.IsZero() {
+		return
+	}
+	z := ZoneName(zone)
+	if lem := conf.InternalMp.LeaderElectionManager; lem != nil && lem.IsLeader(z) {
+		conf.resumeOwedRoll(z)
+	}
+	if time.Since(owed) > 2*rollRetryFor(conf.MpConfig()) && conf.InternalMp.keyLogs.due("roll owed "+zone) {
+		lgAgent.Warn("the roll of the zone's SIG(0) key has been owed for more than twice roll-retry", "zone", zone,
+			"since", owed.UTC().Format(time.RFC3339))
+	}
+}
+
+// resumeOwedRoll has a leader owe the roll that the zone's debt holds, with
+// none on its disk. It looks under the zone's key setup, where a pass that
+// ends the roll notes it done and forgets it (rollPass): a roll ended as the
+// turn looks is not owed again.
+func (conf *Config) resumeOwedRoll(zone ZoneName) {
+	kdb := conf.zoneKeyDB(zone)
+	if kdb == nil {
+		return
+	}
+	owes := false
+	err := conf.keySetupLocked(zone, func() error {
+		if owed, _ := conf.InternalMp.Instructions.rollDebt(string(zone)); owed.IsZero() {
+			return nil
+		}
+		if r, err := loadRoll(kdb, zone); err != nil || r != nil {
+			return err
+		}
+		owes = true
+		return saveRoll(kdb, &sig0Roll{zone: zone, phase: rollOwed, started: time.Now()})
+	})
+	if err != nil {
+		lgAgent.Error("the roll owed could not be kept", "zone", zone, "err", err)
+		return
+	}
+	if owes {
+		lgAgent.Info("rolling the zone's SIG(0) key", "zone", zone, "phase", rollOwed)
+	}
+}
+
+// rollCause is why a pass of the zone's roll runs: a step's own while a
+// removal is under way (plan S17b), and otherwise held by a freeze.
+func (conf *Config) rollCause(zone ZoneName) syncCause {
+	if len(conf.InternalMp.Instructions.removalIdentities(string(zone))) > 0 {
+		return syncStep
+	}
+	return syncOther
 }
 
 // rollInBackground runs a pass of the zone's roll on a goroutine of its own,
@@ -501,7 +628,7 @@ func (conf *Config) rollInBackground(ctx context.Context, zone ZoneName) {
 	go func() {
 		defer b.goroutines.Done()
 		defer b.release(zone)
-		conf.rollPass(ctx, zone, syncOther)
+		conf.rollPass(ctx, zone, conf.rollCause(zone))
 	}()
 }
 
@@ -610,8 +737,19 @@ func (conf *Config) rollPass(ctx context.Context, zone ZoneName, cause syncCause
 		case "":
 			return // waiting
 		case rollDone:
-			if err := deleteRoll(kdb, zone); err != nil {
-				lgAgent.Error("the roll of the zone's SIG(0) key is done but could not be forgotten", "zone", zone, "err", err)
+			// under the zone's key setup, as resumeOwedRoll looks: it finds
+			// the roll on disk or the debt ended
+			var nerr, derr error
+			_ = conf.keySetupLocked(zone, func() error {
+				nerr = conf.InternalMp.Instructions.noteRollDebt(string(zone), time.Time{}, time.Now())
+				derr = deleteRoll(kdb, zone)
+				return nil
+			})
+			if derr != nil {
+				lgAgent.Error("the roll of the zone's SIG(0) key is done but could not be forgotten", "zone", zone, "err", derr)
+			}
+			if nerr != nil {
+				lgAgent.Error("the roll done could not be kept with the zone's serials", "zone", zone, "err", nerr)
 			}
 			lgAgent.Info("rolling the zone's SIG(0) key", "zone", zone, "phase", rollDone, "old", r.oldKeyid, "new", r.newKeyid)
 			return
@@ -635,6 +773,27 @@ var rollBeforeKeySetup = func(zone ZoneName) {}
 func (conf *Config) rollStep(ctx context.Context, kdb *tdns.KeyDB, r *sig0Roll) (string, error) {
 	zone := r.zone
 	switch r.phase {
+	case rollOwed:
+		switch uses, known := conf.zoneKeyUse(ctx, zone); {
+		case !known:
+			return "", fmt.Errorf("whether the parent of %s takes UPDATE is not known yet", zone)
+		case !uses:
+			lgAgent.Info("the zone has no SIG(0) key to roll: its parent takes no UPDATE", "zone", zone)
+			return rollDone, nil
+		}
+		// A leader whose key has no recorded word from the parent yet (one it
+		// imported, say) waits for it, with no try counted: its offers in this
+		// lead ask the parent, and the ticker passes the roll again (rollsDue)
+		if conf.keyPending(ctx, zone) {
+			return "", nil
+		}
+		oldKeyid, newKeyid, err := makeRolledKey(kdb, zone, parentSyncKeygenAlgorithm())
+		if err != nil {
+			return "", err
+		}
+		r.oldKeyid, r.newKeyid = oldKeyid, newKeyid
+		return rollMade, nil
+
 	case rollMade:
 		oldKey := sig0RowByID(kdb, zone, tdns.Sig0StateActive, r.oldKeyid)
 		newKey := sig0RowByID(kdb, zone, tdns.Sig0StatePublished, r.newKeyid)
@@ -971,11 +1130,20 @@ func (conf *Config) rollLine(kdb *tdns.KeyDB, zone ZoneName) string {
 	if err != nil || r == nil {
 		return ""
 	}
+	// since when it is owed: the zone's debt, which may be older than this
+	// agent's roll (an earlier leader's)
+	since := r.started
+	if owed, _ := conf.InternalMp.Instructions.rollDebt(string(zone)); !owed.IsZero() {
+		since = owed
+	}
+	owed := "roll owed since " + removalTime(since)
 	switch {
 	case r.failures > 0 && time.Now().Before(r.nextTry):
-		return fmt.Sprintf("roll owed, next try at %s", r.nextTry.UTC().Format("15:04")+" UTC")
-	case len(conf.zoneFrozen(string(zone))) > 0:
-		return "roll owed, held until the zone's transition is done"
+		return fmt.Sprintf("%s, next try at %s", owed, r.nextTry.UTC().Format("15:04")+" UTC")
+	case len(conf.zoneFrozen(string(zone))) > 0 && conf.rollCause(zone) != syncStep:
+		return owed + ", held until the zone's transition is done"
+	case r.phase == rollOwed:
+		return owed + ", the new key is not made yet"
 	case r.phase == rollMade:
 		return fmt.Sprintf("rolling: new key %d made, not yet added at the parent", r.newKeyid)
 	case r.phase == rollActivated:
