@@ -639,7 +639,7 @@ func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 					"parent_ns_ttl", got.nsTTL, "ns_held_to", got.nsHeldTo.UTC().Format(time.RFC3339), "parent_ds_ttl", got.dsTTL, "ds_held_to", got.dsHeldTo.UTC().Format(time.RFC3339))
 			}
 			if err != nil && rb.sayOnce(key, "parent look "+err.Error()) {
-				lg.Warn("what the parent serves for the zone could not be read; a removal's step waits", "zone", zone, "err", err)
+				lg.Warn("what the parent serves for the zone could not be read", "zone", zone, "err", err)
 			}
 			if read {
 				conf.askThaw(zone)
@@ -651,6 +651,10 @@ func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 	seen := rb.zone(key).parent
 	return seen, !seen.at.IsZero()
 }
+
+// waitOf is the book's name of a step's wait in the transition in: a step of
+// the same key in another transition counts from its own start.
+func waitOf(step string, in SerialDigest) string { return step + " " + in.String() }
 
 // sinceFirst is when the zone's named wait was first asked of here, now if
 // never: a wait whose start is not known starts now (S17b).
@@ -674,36 +678,37 @@ func (b *reconcileBook) sinceFirst(zone, wait string, now time.Time) time.Time {
 // watches until the parent is read again, or until the word is given again. A
 // word that passed the step's look here, the parent not read, was given on no
 // look at all: its wait counts from its first read past the CDS withdrawal
-// (removalDSLook).
-func (b *reconcileBook) unsure(zone, step string) bool {
+// (removalDSLook). wait is the step's (waitOf).
+func (b *reconcileBook) unsure(zone, wait string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	zr := b.zones[zone]
 	if zr == nil {
 		return true
 	}
-	_, counting := zr.since[step]
-	return !counting && !zr.lookWord[step]
+	_, counting := zr.since[wait]
+	return !counting && !zr.lookWord[wait]
 }
 
-// lookByWord: the step's look last passed by the word, the parent not read.
-func (b *reconcileBook) lookByWord(zone, step string) bool {
+// lookByWord: the step's look last passed by the word, the parent not read;
+// wait is the step's (waitOf), so a look in another transition has no say.
+func (b *reconcileBook) lookByWord(zone, wait string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	zr := b.zones[zone]
-	return zr != nil && zr.lookWord[step]
+	return zr != nil && zr.lookWord[wait]
 }
 
 // passedLook keeps how the step's look passed: by the word, the parent not
-// read, or by a read.
-func (b *reconcileBook) passedLook(zone, step string, byWord bool) {
+// read, or by a read; wait is the step's (waitOf).
+func (b *reconcileBook) passedLook(zone, wait string, byWord bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	zr := b.zone(zone)
 	if zr.lookWord == nil {
 		zr.lookWord = map[string]bool{}
 	}
-	zr.lookWord[step] = byWord
+	zr.lookWord[wait] = byWord
 }
 
 // forgetWait starts the zone's named wait over: what it counted from is no
@@ -831,12 +836,12 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 	step := removalKey(label, "ns")
 	word := conf.InternalMp.Instructions.parentWord(zone, step)
 	seen, ok := conf.parentNow(zone)
-	if !ok && (!word || rb.unsure(key, step)) {
+	wait := waitOf(step, in) // keyed by the step and its transition, so that the word starts it (goOnPastParent)
+	if !ok && (!word || rb.unsure(key, wait)) {
 		conf.askStepSync(zone, "a removal's NS step")
 		rb.watches(key, step, in)
 		return "until the parent's NS RRset is known" + conf.parentRefusalNote(zone, id, step)
 	}
-	wait := step // keyed by the step, so that the word starts it (goOnPastParent)
 	rm, _ := conf.InternalMp.Instructions.removal(zone, label, "")
 	var named []string
 	for _, n := range rm.NSNames {
@@ -886,8 +891,8 @@ func (conf *Config) removalDSLook(zone, step string, in SerialDigest) string {
 	if _, ok := conf.parentNow(zone); ok || conf.InternalMp.Instructions.parentWord(zone, step) {
 		// the step is not taken yet: its wait counts from its first read past
 		// its CDS withdrawal, not from a word given here (goOnPastParent)
-		conf.InternalMp.reconciles.forgetWait(canonicalName(zone), step)
-		conf.InternalMp.reconciles.passedLook(canonicalName(zone), step, !ok)
+		conf.InternalMp.reconciles.forgetWait(canonicalName(zone), waitOf(step, in))
+		conf.InternalMp.reconciles.passedLook(canonicalName(zone), waitOf(step, in), !ok)
 		return ""
 	}
 	conf.InternalMp.reconciles.watches(canonicalName(zone), step, in)
@@ -910,7 +915,7 @@ func (conf *Config) removalDSLook(zone, step string, in SerialDigest) string {
 func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) string {
 	if !conf.removalWithdrawn(zone, id, "CDS") {
 		// nothing counts before the withdrawal, a word given earlier included
-		conf.InternalMp.reconciles.forgetWait(canonicalName(zone), removalKey(label, "ds"))
+		conf.InternalMp.reconciles.forgetWait(canonicalName(zone), waitOf(removalKey(label, "ds"), in))
 		return "for the withdrawal of its CDS to be confirmed"
 	}
 	rb := &conf.InternalMp.reconciles
@@ -918,12 +923,12 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	step := removalKey(label, "ds")
 	word := conf.InternalMp.Instructions.parentWord(zone, step)
 	seen, ok := conf.parentNow(zone)
-	if !ok && (!word || rb.unsure(key, step)) {
+	wait := waitOf(step, in) // keyed by the step and its transition, so that the word starts it (goOnPastParent)
+	if !ok && (!word || rb.unsure(key, wait)) {
 		conf.askStepSync(zone, "a removal's DS step")
 		rb.watches(key, step, in)
 		return "until the parent's DS RRset is known" + conf.parentRefusalNote(zone, id, step)
 	}
-	wait := step // keyed by the step, so that the word starts it (goOnPastParent)
 	theirs, keysHeld := leaverDS(conf, zone, id)
 	gone := func(one parentSeen) bool {
 		if keysHeld {
@@ -950,7 +955,7 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 		outcome, said = "keys-unknown", "for the hour, as this agent does not hold its KSKs,"
 	case !seen.dsTold:
 		outcome, said = "server-silent", "for the hour, as a server of the parent has not told of its DS,"
-	case rb.lookByWord(key, step):
+	case rb.lookByWord(key, wait):
 		outcome, said = "unread-before", "for the hour, as the parent was not read before its CDS went,"
 	default:
 		if rb.sayOnce(key, wait+" at once") {
@@ -1128,6 +1133,16 @@ func (b *reconcileBook) watches(zone, step string, in SerialDigest) {
 	zr.watching, zr.watchedIn = step, in
 }
 
+// unwatch ends the watch the word was given at: step, in transition in. A
+// watch noted since, of another step or transition, is not the word's.
+func (b *reconcileBook) unwatch(zone, step string, in SerialDigest) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if zr := b.zones[zone]; zr != nil && zr.watching == step && zr.watchedIn == in {
+		zr.watching, zr.watchedIn = "", SerialDigest{}
+	}
+}
+
 // parentRefusalNote is what a watch on the parent adds to the step's status
 // while the parent refuses the zone's key: no UPDATE goes (design 6), so the
 // parent moves by another route or the leader's operator gives the word. Past
@@ -1217,11 +1232,11 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 	if err := conf.InternalMp.Instructions.giveParentWord(zone, step, active); err != nil && !errors.Is(err, errToldUnchanged) {
 		return "", fmt.Errorf("zone %s: the word for step %q could not be kept: %w", zone, step, err)
 	}
-	rb.watches(key, "", SerialDigest{})
+	rb.unwatch(key, step, active)
 	// what follows the watch counts from the word (decision 110): the step's
 	// wait is next read only once every voting member holds the step
-	rb.forgetWait(key, step)
-	rb.sinceFirst(key, step, time.Now())
+	rb.forgetWait(key, waitOf(step, active))
+	rb.sinceFirst(key, waitOf(step, active), time.Now())
 	seen, _ := conf.parentNow(zone)
 	lg.Warn("the leader's operator gave the word: a removal's step no longer watches the parent", "zone", zone, "step", step, "parent_ns", seen.ns, "parent_ds", seen.ds)
 	conf.askThaw(zone)

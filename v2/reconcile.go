@@ -493,7 +493,7 @@ type zoneReconcile struct {
 	watching  string       // the step held, while it watches the parent: its key (goOnPastParent)
 	watchedIn SerialDigest // the transition that step is of
 	warnedAt  time.Time
-	lookWord  map[string]bool // by step: its look last passed by the word, the parent not read (removalDSLook)
+	lookWord  map[string]bool // by wait (waitOf): its step's look last passed by the word, the parent not read (removalDSLook)
 }
 
 func (b *reconcileBook) zone(zone string) *zoneReconcile {
@@ -988,6 +988,9 @@ func (conf *Config) takeFrom(in reconcileInputs, st *toldStamp, why string) {
 		lg.Warn("a step a member tells is not taken", "zone", in.name, "step", st.Step.Number, "member", st.identity, "err", err)
 		return
 	}
+	// a watch on the parent was the step before's: the step held notes its own
+	// when its wait is read, and until then a go-on is refused (goOnPastParent)
+	conf.InternalMp.reconciles.watches(canonicalName(in.name), "", SerialDigest{})
 	lg.Info("taking the zone's step from a member", "zone", in.name, "step", st.Step.Number, "member", st.identity, "why", why)
 	if mpzd, ok := Zones.Get(in.name); ok && mpzd != nil {
 		conf.onSetsChanged(mpzd, true)

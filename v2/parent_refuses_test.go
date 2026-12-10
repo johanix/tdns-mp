@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -273,10 +275,11 @@ func TestASyncOwedWhenTheNotifyLookFailedIsAskedForOnceATargetIsFound(t *testing
 	tdns.UpdateParentState(r.mpzd.KeyDB, string(r.zone), r.key.keyid, edns0.KeyStateRefused)
 	var found atomic.Bool
 	var looks atomic.Int32
+	target := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(r.parent.port))) // the fake parent's
 	parentNotifyTarget = func(context.Context, *Config, *tdns.ZoneData) *tdns.DsyncTarget {
 		looks.Add(1)
 		if found.Load() {
-			return &tdns.DsyncTarget{}
+			return &tdns.DsyncTarget{Addresses: []string{target}}
 		}
 		return nil
 	}
@@ -298,6 +301,7 @@ func TestASyncOwedWhenTheNotifyLookFailedIsAskedForOnceATargetIsFound(t *testing
 	}
 	// the retest's look, and the syncher's at the hold
 	waitUntil(t, "the sync was not asked for\n"+r.log.String(), func() bool { return looks.Load() >= before+2 })
+	r.notified(t, "the sync asked for by the retest", dns.TypeCSYNC)
 	time.Sleep(200 * time.Millisecond)
 	if n := r.parent.updatesSeen(); n != 0 {
 		t.Errorf("%d UPDATEs reached a parent that refuses the key", n)
@@ -651,6 +655,153 @@ func TestAWordAtAReplacedTransitionsWatchIsNotKept(t *testing.T) {
 	}
 	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "42->43") || !strings.Contains(line, "until the parent no longer serves its DS") {
 		t.Errorf("the DS step of the transition to 43: %q", line)
+	}
+}
+
+// A step taken from a member's stamp is not the one whose watch was noted: the
+// word is refused until the step held notes a watch of its own, and nothing is
+// kept for the step before (CodeRabbit 4859568738).
+func TestAStepTakenFromAMemberEndsTheWatchOfTheStepBefore(t *testing.T) {
+	r := newLeaverRig(t, "takenfrom.remove.example.", "agent")
+	r.next() // names
+	r.next() // ns
+	r.next() // its wait
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until the parent no longer names") {
+		t.Fatalf("the NS watch: %q", line)
+	}
+	st := r.own()
+	further := *st.Step
+	further.Number++
+	further.Taken = append(slices.Clone(further.Taken), removalKey("n", "confirmers"))
+	st.Step = &further
+	r.seq++
+	r.stamps.note(&GossipMessage{GroupHash: stampGroupHash, Members: map[string]*MemberState{
+		roleB: {Identity: roleB, Timestamp: time.Now(), Epoch: 1, Seq: r.seq, Crypto: true, Nameservers: r.bNS, Instr: map[string]InstrStamp{r.zone: st}}}}, roleB, "DNS")
+	r.turn(time.Now())
+	if held, _ := r.step(); held.Number != further.Number {
+		t.Fatalf("b's step %d was not taken: %+v", further.Number, held)
+	}
+	if _, err := r.conf.goOnPastParent(r.zone); err == nil {
+		t.Error("the word was taken at the NS step's watch, the step held being b's")
+	}
+	if r.store.parentWord(r.zone, removalKey("n", "ns")) {
+		t.Error("the word was kept for a step no longer held")
+	}
+}
+
+// The watch may be noted again while the word is being kept: a replacement
+// transition's step of the same key notes its own. The word ends only the
+// watch it was given at (CodeRabbit 4859568753).
+func TestTheWordEndsOnlyTheWatchItWasGivenAt(t *testing.T) {
+	r := newLeaverRig(t, "rewatched.remove.example.", "agent")
+	r.next() // names
+	r.next() // ns
+	r.next() // its wait
+	rb := &r.conf.InternalMp.reconciles
+	key, step := canonicalName(r.zone), removalKey("n", "ns")
+	replaced := SerialDigest{Serial: 43, Digest: "replacement"}
+	// the database held, the word waits to be kept with the store's lock
+	// held, the watch read by then
+	r.hdb.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.conf.goOnPastParent(r.zone)
+		done <- err
+	}()
+	for held, deadline := 0, time.Now().Add(5*time.Second); held < 10; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			r.hdb.Unlock()
+			t.Fatal("the word is not being kept")
+		}
+		if r.store.mu.TryLock() {
+			r.store.mu.Unlock()
+			held = 0
+		} else {
+			held++
+		}
+	}
+	rb.watches(key, step, replaced)
+	r.hdb.Unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("the word: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the word was not kept")
+	}
+	rb.mu.Lock()
+	watching, in := rb.zones[key].watching, rb.zones[key].watchedIn
+	rb.mu.Unlock()
+	if watching != step || in != replaced {
+		t.Errorf("the watch noted while the word was kept is gone: %q in %v", watching, in)
+	}
+}
+
+// A wait counts from its own transition's start. A replacement transition's
+// step of the same key starts its wait at its first look where the record is
+// gone, not at the word given in the transition before (CodeRabbit
+// 4859568766).
+func TestAReplacementTransitionCountsItsOwnWait(t *testing.T) {
+	r := newLeaverRig(t, "ownwait.remove.example.", "agent")
+	r.toDSStep()
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until the parent no longer serves its DS") {
+		t.Fatalf("the DS watch: %q", line)
+	}
+	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+		t.Fatalf("the word at the DS watch: %v", err)
+	}
+	r.aged(3 * time.Hour) // past the DS and DNSKEY TTLs from the word
+	w := removalAt(t, 43, "agent", "a,b", "a")
+	r.holdUnjudged(w, time.Now())
+	if err := r.conf.activate(r.zone, Thaw{From: sd(r.v), To: sd(w)}, roleA); err != nil {
+		t.Fatal(err)
+	}
+	r.v = w
+	// n's DS gone
+	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1}, dsTTL: 900})
+	r.next() // names
+	r.next() // ds
+	r.next() // its wait
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "42->43") || !strings.Contains(line, "for the DS TTL until") {
+		t.Fatalf("the DS step of the transition to 43: %q", line)
+	}
+	r.next()
+	if slices.Contains(r.taken(), "dnskey") {
+		t.Fatalf("the transition to 43 counted its DS wait from the word given in the one to 42: %v", r.taken())
+	}
+	r.aged(3 * time.Hour)
+	r.next()
+	if !slices.Contains(r.taken(), "dnskey") {
+		t.Errorf("the DS step of the transition to 43 did not end after its own wait: %v, %q", r.taken(), r.conf.thawLine(r.zone))
+	}
+}
+
+// With the transition done no removal's step waits: a look at the parent that
+// fails, as for the leaving provider's status, says only that it failed
+// (CodeRabbit 4859568783).
+func TestAFailedLookAtTheParentAfterTheTransitionSaysNoStepWaits(t *testing.T) {
+	r := newLeaverRig(t, "donelook.remove.example.", "agent")
+	r.run()
+	if st := status(t, r.store, r.zone); st.Phase != PhaseSteady {
+		t.Fatalf("the removal did not end: %+v", st)
+	}
+	mp := r.conf.MpConfig()
+	id, names := mp.Identity, mp.Local.Nameservers
+	mp.Identity, mp.Local.Nameservers = roleN, []string{"ns1.n.example."}
+	defer func() { mp.Identity, mp.Local.Nameservers = id, names }()
+	r.conf.InternalMp.reconciles.forget(canonicalName(r.zone))
+	r.parentErr = fmt.Errorf("no answer")
+	logbuf := &lockedBuffer{}
+	logTo(t, lg, slog.NewJSONHandler(logbuf, nil))
+	if line := r.conf.thawLine(r.zone); !strings.HasSuffix(line, "; safe to remove (what the parent names has not been read yet)") {
+		t.Fatalf("n's status with the parent not read: %q", line)
+	}
+	if !strings.Contains(logbuf.String(), "could not be read") {
+		t.Fatalf("the failed look is not logged:\n%s", logbuf)
+	}
+	if strings.Contains(logbuf.String(), "step waits") {
+		t.Errorf("a failed look after the transition says a step waits:\n%s", logbuf)
 	}
 }
 
