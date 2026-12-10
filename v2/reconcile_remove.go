@@ -723,7 +723,7 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 	if !ok && (!word || rb.unsure(key, wait)) {
 		conf.askStepSync(zone, "a removal's NS step")
 		rb.watches(key, step, in)
-		return "until the parent's NS RRset is known" + conf.parentRefusalNote(zone, id, step)
+		return "until the parent's NS RRset is known" + conf.parentRefusalNote(zone, id, step, in)
 	}
 	rm, _ := conf.InternalMp.Instructions.removal(zone, label, "")
 	var named []string
@@ -744,7 +744,7 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 		if !agentNS && slices.ContainsFunc(named, func(n string) bool { return slices.Contains(zoneNames, canonicalName(n)) }) {
 			text += " (the owner's NS RRset still names it)"
 		}
-		return removalWaitSaid(conf, zone, id, "2 (its NS)", text+conf.parentRefusalNote(zone, id, step))
+		return removalWaitSaid(conf, zone, id, "2 (its NS)", text+conf.parentRefusalNote(zone, id, step, in))
 	}
 	rb.watches(key, "", SerialDigest{})
 	delay, largest := conf.delegationNotifyWait(zone)
@@ -785,13 +785,13 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	if !ok && (!word || rb.unsure(key, wait)) {
 		conf.askStepSync(zone, "a removal's DS step")
 		rb.watches(key, step, in)
-		return "until the parent's DS RRset is known" + conf.parentRefusalNote(zone, id, step)
+		return "until the parent's DS RRset is known" + conf.parentRefusalNote(zone, id, step, in)
 	}
 	if !word && !dsLeft(conf, zone, seen) {
 		conf.askStepSync(zone, "a removal's DS step")
 		rb.forgetWait(key, wait)
 		rb.watches(key, step, in)
-		return removalWaitSaid(conf, zone, id, "3 (its DS)", "until the parent no longer serves its DS"+conf.parentRefusalNote(zone, id, step))
+		return removalWaitSaid(conf, zone, id, "3 (its DS)", "until the parent no longer serves its DS"+conf.parentRefusalNote(zone, id, step, in))
 	}
 	rb.watches(key, "", SerialDigest{})
 	ttl := removalTTLUnknown
@@ -908,10 +908,12 @@ func (b *reconcileBook) unwatch(zone, step string, in SerialDigest) {
 // while the parent refuses the zone's key: no UPDATE goes (design 6), so the
 // parent moves by another route or the leader's operator gives the word. Past
 // leaving-timeout it also warns, once an hour. "" with the key not refused.
-func (conf *Config) parentRefusalNote(zone, id, step string) string {
+// in is the transition the step is of: a replacement's watch counts
+// leaving-timeout from its own start.
+func (conf *Config) parentRefusalNote(zone, id, step string, in SerialDigest) string {
 	rb := &conf.InternalMp.reconciles
 	key := canonicalName(zone)
-	wait := "refused " + step
+	wait := "refused " + waitOf(step, in)
 	keyid, state, refused := conf.parentRefusesKey(ZoneName(zone))
 	if !refused {
 		rb.forgetWait(key, wait)

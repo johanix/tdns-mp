@@ -80,6 +80,43 @@ func TestAWatchOnAParentThatRefusesTheKeySaysSoAndWarnsOnceAnHour(t *testing.T) 
 	}
 }
 
+// A replacement transition's watch counts leaving-timeout from its own start:
+// the refusal the watch before met warns for that one, not at the new one's
+// first look (CodeRabbit 4871737996).
+func TestAReplacementTransitionsRefusalWarnsAfterItsOwnTimeout(t *testing.T) {
+	r := newLeaverRig(t, "refusedagain.remove.example.", "agent")
+	logbuf := &lockedBuffer{}
+	logTo(t, lg, slog.NewJSONHandler(logbuf, nil))
+	warned := func() int { return strings.Count(logbuf.String(), "a removal's step waits for a parent that refuses") }
+	r.toDSStep()
+	r.refusesKey()
+	r.next()
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until the parent no longer serves its DS") || !strings.Contains(line, "refuses") {
+		t.Fatalf("the DS watch with the key refused: %q", line)
+	}
+	r.aged(leavingTimeoutFor(r.conf.MpConfig()) + time.Minute)
+	w := removalAt(t, 43, "agent", "a,b", "a")
+	r.holdUnjudged(w, time.Now())
+	if err := r.conf.activate(r.zone, Thaw{From: sd(r.v), To: sd(w)}, roleA); err != nil {
+		t.Fatal(err)
+	}
+	r.v = w
+	r.next() // names
+	r.next() // ds
+	r.next() // its watch
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "42->43") || !strings.Contains(line, "until the parent no longer serves its DS") {
+		t.Fatalf("the DS watch of the transition to 43: %q", line)
+	}
+	if n := warned(); n != 0 {
+		t.Errorf("%d warnings at the first looks of the transition to 43, before its own leaving-timeout:\n%s", n, logbuf)
+	}
+	r.aged(leavingTimeoutFor(r.conf.MpConfig()) + time.Minute)
+	r.next()
+	if n := warned(); n != 1 {
+		t.Errorf("%d warnings past the transition to 43's own leaving-timeout, want one:\n%s", n, logbuf)
+	}
+}
+
 // The DS step's watch says it too.
 func TestTheDSWatchSaysThatTheParentRefusesTheKey(t *testing.T) {
 	r := newLeaverRig(t, "refusedds.remove.example.", "agent")
