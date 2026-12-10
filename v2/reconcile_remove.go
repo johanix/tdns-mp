@@ -194,9 +194,18 @@ func (l leaver) steps(p planView) []plannedStep {
 		}
 	} else if l.signers {
 		// a signer that serves nothing leaves the confirmers at the first step,
-		// excused or not (design 5)
+		// excused or not (design 5): every such leaver at the first of their
+		// names steps, which is the reconciliation's first
+		quiet := []string{label}
+		for _, o := range leaversOf(p) {
+			if o.signers && !o.servers && o.Label != label {
+				quiet = append(quiet, o.Label)
+			}
+		}
 		names.sets = func(held Roles) Roles {
-			held.KeyConfirmers = withoutProvider(held.KeyConfirmers, label)
+			for _, q := range quiet {
+				held.KeyConfirmers = withoutProvider(held.KeyConfirmers, q)
+			}
 			return held
 		}
 	}
@@ -576,6 +585,16 @@ func (b *reconcileBook) unsure(zone, wait string) bool {
 	return !counting
 }
 
+// largestZoneNSTTL keeps the largest TTL of the zone's own NS RRset read in
+// the zone's transition, ttl among them, and returns it.
+func (b *reconcileBook) largestZoneNSTTL(zone string, ttl uint32) uint32 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	zr := b.zone(zone)
+	zr.zoneNSTTL = max(zr.zoneNSTTL, ttl)
+	return zr.zoneNSTTL
+}
+
 // forgetWait starts the zone's named wait over: what it counted from is no
 // longer so.
 func (b *reconcileBook) forgetWait(zone, wait string) {
@@ -714,6 +733,9 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 		}
 	}
 	zoneNames, zoneTTL := zoneNSOf(zone)
+	// a resolver may hold the zone's NS RRset as served before: a lower TTL
+	// since shortens no wait
+	zoneTTL = rb.largestZoneNSTTL(key, zoneTTL)
 	if len(named) > 0 && !word {
 		conf.askStepSync(zone, "a removal's NS step")
 		rb.forgetWait(key, wait)
@@ -735,6 +757,11 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 	}
 	if time.Now().Before(until) {
 		return removalWaitSaid(conf, zone, id, "2 (its NS)", "for the NS TTL until "+removalTime(until))
+	}
+	// a look from before the wait's end, kept while later ones fail, does not
+	// end it: the parent may serve the names again
+	if seen.at.Before(until) {
+		return removalWaitSaid(conf, zone, id, "2 (its NS)", "until a look at the parent after the NS TTL")
 	}
 	return ""
 }
@@ -774,6 +801,9 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	until := rb.sinceFirst(key, wait, time.Now()).Add(max(ttl, conf.dnskeyTTLOf(zone, id, seen)))
 	if time.Now().Before(until) {
 		return removalWaitSaid(conf, zone, id, "3 (its DS)", "for the DS and DNSKEY TTLs until "+removalTime(until))
+	}
+	if seen.at.Before(until) {
+		return removalWaitSaid(conf, zone, id, "3 (its DS)", "until a look at the parent after the DS and DNSKEY TTLs")
 	}
 	return ""
 }
@@ -1013,11 +1043,20 @@ func stillConfirmsKeys(zone ZoneName, id AgentId) bool {
 // whichever step takes the provider out: a signer that serves nothing leaves
 // at the first.
 func (conf *Config) lookAgainAtDnskeyWaits(zone ZoneName) {
+	conf.lookAgainAtDnskeyWaitsOf(zone, conf.InternalMp.Instructions.removalIdentities(string(zone)))
+}
+
+// lookAgainAtDnskeyWaitsOf is lookAgainAtDnskeyWaits for the providers ids:
+// those whose removals the store held before a step taken from a member, or
+// the transition's end, dropped them. A member that skips the step that took
+// one out of the key confirmers holds its removal no more when its sets
+// change.
+func (conf *Config) lookAgainAtDnskeyWaitsOf(zone ZoneName, ids []string) {
 	tm := conf.InternalMp.MPTransport
 	if tm == nil {
 		return
 	}
-	for _, id := range conf.InternalMp.Instructions.removalIdentities(string(zone)) {
+	for _, id := range ids {
 		if !stillConfirmsKeys(zone, AgentId(id)) {
 			tm.lookAgainAtDnskeyPropagations(zone, AgentId(id))
 		}

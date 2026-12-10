@@ -398,6 +398,108 @@ func TestTheNSTTLCountsFromWhenTheParentNoLongerNamesTheNames(t *testing.T) {
 	}
 }
 
+// A look that found the names gone does not end the NS wait when every later
+// look fails: the parent may serve them again. The wait ends at a look after
+// the TTL that finds them gone (CodeRabbit on #352).
+func TestAnOldLookDoesNotEndTheNSWaitWhileTheLooksFail(t *testing.T) {
+	r := newLeaverRig(t, "oldlook.remove.example.", "agent")
+	r.next()
+	r.next()
+	r.next()
+	gone := parentSeen{ns: []string{"ns1.a.example.", "ns1.b.example."}, nsTTL: 600}
+	r.served(gone)
+	r.next() // the wait counts from here
+	r.served(parentSeen{ns: []string{"ns1.a.example.", "ns1.b.example.", "ns1.n.example."}, nsTTL: 600})
+	r.parentErr = errors.New("no answer")
+	r.next() // the look fails: the parent's names again are not seen
+	r.aged(2 * time.Hour)
+	rb := &r.conf.InternalMp.reconciles
+	rb.mu.Lock()
+	zr := rb.zone(canonicalName(r.zone))
+	zr.parent.at = zr.parent.at.Add(-2 * time.Hour) // the last look that answered, with the wait's start
+	rb.mu.Unlock()
+	r.next()
+	if !slices.Equal(r.taken(), []string{"names", "ns"}) {
+		t.Fatalf("the wait ended by a look from before its end: %v", r.taken())
+	}
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until a look at the parent after the NS TTL") {
+		t.Errorf("the status: %q", line)
+	}
+	r.parentErr = nil
+	r.served(gone)
+	r.next()
+	if !slices.Equal(r.taken(), []string{"names", "ns", "confirmers"}) {
+		t.Errorf("a look after the TTL that finds the names gone: %v", r.taken())
+	}
+}
+
+// A lower TTL that the zone's own NS RRset gets during the NS wait shortens
+// it no more than one the parent serves: a resolver may hold the RRset with
+// the TTL it had (CodeRabbit on #352).
+func TestALowerZoneNSTTLLaterShortensNoNSWait(t *testing.T) {
+	r := newLeaverRig(t, "lowerzonettl.remove.example.", "agent")
+	zoneNS := func(ttl uint32) {
+		mpzd, _ := Zones.Get(r.zone)
+		apex, err := mpzd.GetOwner(r.zone)
+		if err != nil || apex == nil {
+			t.Fatalf("no apex: %v", err)
+		}
+		var rrs []dns.RR
+		for _, n := range []string{"ns1.a.example.", "ns1.b.example."} {
+			rrs = append(rrs, &dns.NS{Hdr: dns.RR_Header{Name: r.zone, Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: ttl}, Ns: n})
+		}
+		apex.RRtypes.Set(dns.TypeNS, core.RRset{RRs: rrs})
+	}
+	zoneNS(3600)
+	r.next()
+	r.next()
+	r.next()
+	r.served(parentSeen{ns: []string{"ns1.a.example.", "ns1.b.example."}, nsTTL: 300})
+	r.next() // the wait counts from here, by the zone's TTL
+	zoneNS(300)
+	r.next()
+	r.aged(10 * time.Minute) // over the TTLs served now, under the zone's before
+	r.served(parentSeen{ns: []string{"ns1.a.example.", "ns1.b.example."}, nsTTL: 300})
+	r.next()
+	if !slices.Equal(r.taken(), []string{"names", "ns"}) {
+		t.Fatalf("the NS wait went by the zone's lower TTL: %v", r.taken())
+	}
+	r.aged(time.Hour)
+	r.served(parentSeen{ns: []string{"ns1.a.example.", "ns1.b.example."}, nsTTL: 300})
+	r.next()
+	if !slices.Equal(r.taken(), []string{"names", "ns", "confirmers"}) {
+		t.Errorf("after the zone's TTL before: %v", r.taken())
+	}
+}
+
+// So too the DS wait: its DNSKEY goes only after a look past the TTLs.
+func TestAnOldLookDoesNotEndTheDSWaitWhileTheLooksFail(t *testing.T) {
+	r := newLeaverRig(t, "oldlookds.remove.example.", "agent")
+	r.toDSStep()
+	gone := parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1}, dsTTL: 900}
+	r.served(gone)
+	r.next() // the wait counts from here
+	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1, 2}, dsTTL: 900})
+	r.parentErr = errors.New("no answer")
+	r.next()
+	r.aged(3 * time.Hour)
+	rb := &r.conf.InternalMp.reconciles
+	rb.mu.Lock()
+	zr := rb.zone(canonicalName(r.zone))
+	zr.parent.at = zr.parent.at.Add(-3 * time.Hour)
+	rb.mu.Unlock()
+	r.next()
+	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Fatalf("its DNSKEY went by a look from before the wait's end: %v", r.withdrawals)
+	}
+	r.parentErr = nil
+	r.served(gone)
+	r.next()
+	if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Errorf("its DNSKEY did not go after a look past the TTLs: %v, steps %v", r.withdrawals, r.taken())
+	}
+}
+
 // The S13 exit test: a key confirmer leaves once the NS TTL has passed since
 // the parent dropped its names, not before; and until then the set names it.
 func TestAKeyConfirmerLeavesOnceTheNSTTLHasPassedSinceTheParentDroppedItsNames(t *testing.T) {
@@ -877,6 +979,27 @@ func TestEveryLeavingSignerThatServesNothingLeavesTheConfirmersAtTheFirstStep(t 
 	}
 }
 
+// Two signers that serve nothing leave at once: both leave KeyConfirmers at
+// the reconciliation's first step, the first leaver's, and not the second at
+// a step of its own that waits for the first leaver's confirmation
+// (CodeRabbit on #352).
+func TestTwoLeavingSignersThatServeNothingBothLeaveTheConfirmersAtTheFirstStep(t *testing.T) {
+	r := newLeaverRigAt(t, "twoquiet.remove.example.", removalAt(t, 41, "agent", "a", "a,b,n"), removalAt(t, 42, "agent", "a", "a"), parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60})
+	r.next()
+	sets := r.sets()
+	if !slices.Equal(r.taken(), []string{"names"}) {
+		t.Fatalf("the first step: %v", r.taken())
+	}
+	if got := providerLabels(sets.KeyConfirmers); slices.Contains(got, "b") || slices.Contains(got, "n") {
+		t.Errorf("after the first step the confirmers are %v", got)
+	}
+	for _, l := range []string{"b", "n"} {
+		if !slices.Contains(providerLabels(sets.DSSigners), l) || !slices.Contains(providerLabels(sets.KeySigners), l) || !slices.Contains(providerLabels(sets.Signing), l) {
+			t.Errorf("%s left another set too: %+v", l, sets)
+		}
+	}
+}
+
 // A signer that serves nothing holds no addition's keys: it leaves the
 // confirmers ahead of any addition's DNSKEY step, excused or not.
 func TestASignerThatServesNothingHoldsNoAdditionsKeys(t *testing.T) {
@@ -1067,6 +1190,103 @@ func TestADNSKEYWaitForALeaverEndsWhenTheSetsTakeItOutOfTheKeyConfirmers(t *test
 	}
 	if pending("d2") {
 		t.Error("a change of the sets did not end the wait for the leaver")
+	}
+}
+
+// A member that skips the step that takes a leaver out of the key confirmers,
+// hearing "done" or taking a step further, holds the leaver's removal no more
+// once its sets change: a DNSKEY distribution waiting only for the leaver
+// goes on all the same (CodeRabbit on #352).
+func TestADNSKEYWaitForALeaverEndsWhenAMemberSkipsItsStep(t *testing.T) {
+	saved := askSweep
+	t.Cleanup(func() { askSweep = saved })
+	askSweep = func(*Config, string, *Instructions) {}
+	for _, how := range []string{"done", "further"} {
+		t.Run(how, func(t *testing.T) {
+			r := newLeaverRig(t, "skip"+how+".confirmers.remove.example.", "agent")
+			tm := r.conf.InternalMp.MPTransport
+			tm.noRoleTimeout = time.Hour // the test ends the waits itself
+			zone := ZoneName(r.zone)
+			pending := func(id string) bool {
+				tm.dnskeyPropMu.Lock()
+				defer tm.dnskeyPropMu.Unlock()
+				_, ok := tm.pendingDnskeyPropagations[id]
+				return ok
+			}
+			r.next() // its names: its removal kept, a key confirmer still
+			if !slices.Contains(providerLabels(r.sets().KeyConfirmers), "n") {
+				t.Fatalf("n left the confirmers at its names step: %+v", r.sets())
+			}
+			tm.TrackDnskeyPropagation(t.Context(), zone, "d1", []uint16{4711}, nil, []AgentId{roleB, roleN})
+			tm.ProcessDnskeyConfirmation("d1", roleB, transport.ConfirmSuccess.String(), nil, nil)
+			if !pending("d1") {
+				t.Fatal("the distribution did not wait for n while n confirms keys")
+			}
+			switch how {
+			case "done":
+				r.conf.transitionDone(r.zone, r.v.Serial)
+			default:
+				in, ok := r.store.reconcileInputs(r.zone)
+				if !ok {
+					t.Fatal("no serials kept")
+				}
+				sets := r.sets()
+				sets.Servers = withoutProvider(sets.Servers, "n")
+				sets.KeyConfirmers = withoutProvider(sets.KeyConfirmers, "n")
+				sets.DSSigners = withoutProvider(sets.DSSigners, "n")
+				sets.KeySigners = withoutProvider(sets.KeySigners, "n")
+				sets.Signing = withoutProvider(sets.Signing, "n")
+				raw, digest, err := stepDigest(sets)
+				if err != nil {
+					t.Fatal(err)
+				}
+				st := r.own()
+				taken := slices.Clone(in.step.Taken)
+				for _, part := range []string{"ns", "confirmers", "ds", "dnskey", "done"} {
+					taken = append(taken, removalKey("n", part))
+				}
+				st.Step = &InstrStep{Number: in.step.Number + 5, Of: in.step.Of, What: "removing n, done", Sets: raw, Digest: digest, Taken: taken}
+				st.Removals = nil
+				r.conf.takeFrom(in, &toldStamp{InstrStamp: st, identity: roleB}, "the leader's step")
+				if got := r.store.removalIdentities(r.zone); len(got) != 0 {
+					t.Fatalf("the step taken kept removals: %v", got)
+				}
+			}
+			if pending("d1") {
+				t.Error("the distribution waits on for the leaver whose step this member skipped")
+			}
+		})
+	}
+}
+
+// A step taken from a member is not the one held before: the sync that one
+// asked, which passes the freeze, is not the taken step's own (CodeRabbit
+// review 6278246755 on #352).
+func TestAStepTakenFromAMemberEndsTheSyncTheStepHeldAsked(t *testing.T) {
+	r := newLeaverRig(t, "takensync.remove.example.", "agent")
+	r.next()
+	r.next()
+	r.next() // its NS step watches the parent, which names its names
+	key := canonicalName(r.zone)
+	if !r.conf.InternalMp.reconciles.asksSync(key) {
+		t.Fatal("the NS step asks no sync of its own")
+	}
+	in, ok := r.store.reconcileInputs(r.zone)
+	if !ok {
+		t.Fatal("no serials kept")
+	}
+	sets := r.sets()
+	sets.KeyConfirmers = withoutProvider(sets.KeyConfirmers, "n")
+	raw, digest, err := stepDigest(sets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := r.own()
+	st.Step = &InstrStep{Number: in.step.Number + 1, Of: in.step.Of, What: "removing n: it leaves the key confirmers", Sets: raw, Digest: digest,
+		Taken: append(slices.Clone(in.step.Taken), removalKey("n", "confirmers"))}
+	r.conf.takeFrom(in, &toldStamp{InstrStamp: st, identity: roleB}, "a further step")
+	if r.conf.InternalMp.reconciles.asksSync(key) {
+		t.Error("the step taken from a member kept the sync the NS step asked")
 	}
 }
 
