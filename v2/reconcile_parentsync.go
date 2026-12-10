@@ -554,11 +554,13 @@ func (conf *Config) pickTakeUpKey(kdb *tdns.KeyDB, zone ZoneName, zk *zoneKey, m
 }
 
 // madeSinceHandBack: keyid is the zone's take-up key (MPSig0TakeUp), made
-// under the instructions that took the sync up, serial, or later ones. A key
-// with no such record is older than the hand-back.
+// under the instructions that took the sync up, serial, or later ones, by
+// the serials' order (CompareSerial): a tag from before a wrap of the serial
+// is older, and one in RFC 1982's undefined half is not later. A key with no
+// such record is older than the hand-back.
 func madeSinceHandBack(kdb *tdns.KeyDB, zone ZoneName, keyid uint16, serial uint32) bool {
 	tagged, at, ok := loadTakeUpKey(kdb, zone)
-	return ok && tagged == keyid && at >= serial
+	return ok && tagged == keyid && (at == serial || CompareSerial(at, serial) > 0)
 }
 
 // loadTakeUpKey reads the zone's take-up key: its id and the serial it was

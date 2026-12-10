@@ -1218,6 +1218,38 @@ func TestANewLeaderInATakeUpKeepsAKeyMadeSinceTheHandBack(t *testing.T) {
 	}
 }
 
+// A take-up key's serial is ordered as the instructions' serials are
+// (CompareSerial): across a wrap of the serial, an earlier take-up's key is
+// older than the hand-back, and a key made under later instructions is not.
+// Before, the plain numbers were compared, and the key the hand-over before
+// the wrap deleted at the parent was kept (CodeRabbit 4860586816).
+func TestATakeUpKeysSerialIsOrderedAcrossAWrap(t *testing.T) {
+	kdb := newMPTestKeyDB(t)
+	zone := ZoneName("wrap.takeup.example.")
+	const keyid = 4711
+	for _, tc := range []struct {
+		name       string
+		at, serial uint32
+		since      bool
+	}{
+		{"the same serial", 7, 7, true},
+		{"a later serial", 8, 7, true},
+		{"an earlier serial", 6, 7, false},
+		{"an earlier take-up's, before the wrap", 4294967295, 1, false},
+		{"made under later instructions, after the wrap", 1, 4294967295, true},
+		{"RFC 1982's undefined half", 7 + 1<<31, 7, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := saveTakeUpKey(kdb, zone, keyid, tc.at); err != nil {
+				t.Fatal(err)
+			}
+			if got := madeSinceHandBack(kdb, zone, keyid, tc.serial); got != tc.since {
+				t.Errorf("a key tagged %d, the take-up at %d: made since the hand-back %v, want %v", tc.at, tc.serial, got, tc.since)
+			}
+		})
+	}
+}
+
 // The take-up's key is kept with the serial the set-up read the step with: a
 // transition done after that read leaves the key's serial as it was, not
 // none, which a later leader in a take-up would take for an older key's.
