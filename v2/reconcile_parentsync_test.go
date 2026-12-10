@@ -1250,6 +1250,44 @@ func TestATakeUpKeysSerialIsOrderedAcrossAWrap(t *testing.T) {
 	}
 }
 
+// A take-up's new key whose roll record cannot be kept is deleted: no later
+// set-up would find it, and each would make one more. Before, every failed
+// save left a private key behind in the keystore (CodeRabbit 4860586802).
+func TestATakeUpKeyWhoseRecordCannotBeKeptGoes(t *testing.T) {
+	r := takeUpRig(t, "unkept.takeup.example.")
+	kdb := r.mpzd.KeyDB
+	if _, err := kdb.DB.Exec(HsyncTables["MPSig0Rolls"]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kdb.DB.Exec(`CREATE TRIGGER no_roll BEFORE INSERT ON MPSig0Rolls BEGIN SELECT RAISE(ABORT, 'no roll kept'); END`); err != nil {
+		t.Fatal(err)
+	}
+	before := r.keyCount(t)
+	zk, err := readZoneKey(kdb, r.zone)
+	if err != nil || zk.held == nil {
+		t.Fatalf("the zone's key: %+v (%v)", zk, err)
+	}
+	if _, err := r.conf.takeUpKey(kdb, r.zone, zk, false, r.takeUpSerial(t)); err == nil {
+		t.Fatal("the take-up's key was taken with no record kept")
+	}
+	if n := r.keyCount(t); n != before {
+		t.Errorf("the keystore holds %d keys after the failed save, want %d", n, before)
+	}
+	if _, err := kdb.DB.Exec(`DROP TRIGGER no_roll`); err != nil {
+		t.Fatal(err)
+	}
+	key, err := r.conf.takeUpKey(kdb, r.zone, zk, false, r.takeUpSerial(t))
+	if err != nil {
+		t.Fatalf("the take-up's key once the record can be kept: %v", err)
+	}
+	if ro := r.roll(t); ro == nil || ro.phase != rollTakeUp || ro.newKeyid != key.keyid {
+		t.Errorf("the take-up's record: %+v, want key %d", ro, key.keyid)
+	}
+	if n := r.keyCount(t); n != before+1 {
+		t.Errorf("the keystore holds %d keys, want %d", n, before+1)
+	}
+}
+
 // The take-up's key is kept with the serial the set-up read the step with: a
 // transition done after that read leaves the key's serial as it was, not
 // none, which a later leader in a take-up would take for an older key's.

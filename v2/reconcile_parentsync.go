@@ -543,6 +543,11 @@ func (conf *Config) pickTakeUpKey(kdb *tdns.KeyDB, zone ZoneName, zk *zoneKey, m
 		return nil, err
 	}
 	if err := saveRoll(kdb, &sig0Roll{zone: zone, phase: rollTakeUp, oldKeyid: zk.held.keyid, newKeyid: newKeyid, started: time.Now()}); err != nil {
+		// a key with no record no later set-up finds: it goes, before
+		// anything has seen it, and the next set-up makes one again
+		if derr := sig0KeyChange(kdb, tdns.KeystorePost{Command: "sig0-mgmt", SubCommand: "delete", Zone: string(zone), Keyname: string(zone), Keyid: newKeyid}); derr != nil {
+			lg.Warn("the take-up's new SIG(0) key, kept under no record, could not be deleted", "zone", zone, "keyid", newKeyid, "err", derr)
+		}
 		return nil, fmt.Errorf("the take-up's new SIG(0) key of %s could not be kept: %w", zone, err)
 	}
 	lg.Info("the agents take the parent sync up with a new SIG(0) key", "zone", zone, "old", zk.held.keyid, "new", newKeyid)
