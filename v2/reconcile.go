@@ -979,6 +979,8 @@ func (conf *Config) takeFrom(in reconcileInputs, st *toldStamp, why string) {
 		lg.Warn("a step a member tells is not taken", "zone", in.name, "step", st.Step.Number, "member", st.identity, "err", err)
 		return
 	}
+	// the sync the step held here asked is not the step taken's own
+	conf.InternalMp.reconciles.stepTaken(canonicalName(in.name))
 	lg.Info("taking the zone's step from a member", "zone", in.name, "step", st.Step.Number, "member", st.identity, "why", why)
 	if mpzd, ok := Zones.Get(in.name); ok && mpzd != nil {
 		conf.onSetsChanged(mpzd, true)

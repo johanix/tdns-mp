@@ -1259,6 +1259,37 @@ func TestADNSKEYWaitForALeaverEndsWhenAMemberSkipsItsStep(t *testing.T) {
 	}
 }
 
+// A step taken from a member is not the one held before: the sync that one
+// asked, which passes the freeze, is not the taken step's own (CodeRabbit
+// review 6278246755 on #352).
+func TestAStepTakenFromAMemberEndsTheSyncTheStepHeldAsked(t *testing.T) {
+	r := newLeaverRig(t, "takensync.remove.example.", "agent")
+	r.next()
+	r.next()
+	r.next() // its NS step watches the parent, which names its names
+	key := canonicalName(r.zone)
+	if !r.conf.InternalMp.reconciles.asksSync(key) {
+		t.Fatal("the NS step asks no sync of its own")
+	}
+	in, ok := r.store.reconcileInputs(r.zone)
+	if !ok {
+		t.Fatal("no serials kept")
+	}
+	sets := r.sets()
+	sets.KeyConfirmers = withoutProvider(sets.KeyConfirmers, "n")
+	raw, digest, err := stepDigest(sets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := r.own()
+	st.Step = &InstrStep{Number: in.step.Number + 1, Of: in.step.Of, What: "removing n: it leaves the key confirmers", Sets: raw, Digest: digest,
+		Taken: append(slices.Clone(in.step.Taken), removalKey("n", "confirmers"))}
+	r.conf.takeFrom(in, &toldStamp{InstrStamp: st, identity: roleB}, "a further step")
+	if r.conf.InternalMp.reconciles.asksSync(key) {
+		t.Error("the step taken from a member kept the sync the NS step asked")
+	}
+}
+
 func TestALeaverExcusedDuringTheReconciliationIsPlannedAsExcused(t *testing.T) {
 	logs := captureLog(t)
 	r := newLeaverRig(t, "excusedlater.remove.example.", "agent")
