@@ -490,7 +490,7 @@ func signerAddHolds(conf *Config, zone string, step InstrStep) bool {
 
 // signerAddStatus is what a signer's step waits for that the leader's view does
 // not say: at the provider's own agent, its signer.
-func signerAddStatus(conf *Config, zone string, step heldStep, _ time.Time) string {
+func signerAddStatus(conf *Config, zone string, step heldStep, _ *Instructions, _ time.Time) string {
 	if signerAddHolds(conf, zone, step.InstrStep) {
 		return ""
 	}

@@ -427,6 +427,33 @@ func TestAFloorThatCannotBeKeptFailsTheCheck(t *testing.T) {
 	})
 }
 
+// An activation of serial 43 after the check read the floor of serial 42's
+// move to n, and before it looked at the nameservers (CodeRabbit on #365):
+// the look went by 43's upstream, b, whose key signs what the nameservers
+// serve, and held 42's step without checking n. It goes by the reading the
+// step is named under.
+func TestAnUpstreamsCheckGoesByTheReadingItsStepIsNamedUnder(t *testing.T) {
+	const zone = "reading.floor.upstream.example."
+	u := newUpstreamMove(t, zone)
+	bKey, bPriv := signingKey(t, zone)
+	nod := tdns.NewOwnerData(zone)
+	nod.RRtypes.Set(dns.TypeDNSKEY, core.RRset{RRs: []dns.RR{bKey}})
+	ar, _ := u.conf.InternalMp.ZoneDataRepo.Repo.Get(ZoneName(zone))
+	ar.Set(roleB, nod)
+	serving(t, soa(t, zone, 10, bKey, bPriv), nil)
+	later := jAt(t, 43, `servers="a,b,n" signers="b,n"`,
+		`3600 IN HSYNC3 ON a `+roleA+` b`, `3600 IN HSYNC3 ON b `+roleB+` .`, `3600 IN HSYNC3 ON n `+roleN+` .`)
+	name := u.conf.stepName(zone, u.step)
+	held := u.conf.InternalMp.transfers.confirmed(u.conf, zone, u.step, func(ctx context.Context) (uint32, error) {
+		floor, err := u.conf.servedAtFirstCheck(ctx, zone, name, srNameservers)
+		knownAs(t, u.store, zone, later)
+		return floor, err
+	})
+	if held {
+		t.Error("serial 42's move to n held by serial 43's upstream b")
+	}
+}
+
 // The status: every agent says whose nameservers the step waits for; the
 // provider's own says at once what its operator must point where, since
 // nothing moves until it does; nothing once held.
@@ -436,21 +463,21 @@ func TestTheStatusSaysWhatTheOperatorMustPointForAnUpstream(t *testing.T) {
 	want := "waiting for n.role.example.'s nameservers to serve the zone from its new upstream"
 	point := "; its operator must point ns1.n.example., ns2.n.example. at a.role.example. for the zone's transfer"
 	now := time.Now()
-	if got := upstreamStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, now); got != want+point {
+	if got := upstreamStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, instructionsFor(ZoneName(r.zone)), now); got != want+point {
 		t.Errorf("the provider's status: %q, want %q", got, want+point)
 	}
 	other := newServingRig(t, "status.other.upstream.example.", "b.role.example.")
-	if got := upstreamStatus(other.conf, other.zone, heldStep{InstrStep: step, at: now}, now); got != want {
+	if got := upstreamStatus(other.conf, other.zone, heldStep{InstrStep: step, at: now}, instructionsFor(ZoneName(other.zone)), now); got != want {
 		t.Errorf("another agent's status: %q, want %q", got, want)
 	}
-	if got := upstreamStatus(r.conf, r.zone, heldStep{InstrStep: serverRoleStep(srNewcomer), at: now}, now); got != "" {
+	if got := upstreamStatus(r.conf, r.zone, heldStep{InstrStep: serverRoleStep(srNewcomer), at: now}, instructionsFor(ZoneName(r.zone)), now); got != "" {
 		t.Errorf("the status of a server role's step: %q", got)
 	}
 	serving(t, soa(t, r.zone, 1, r.key, r.priv), nil)
 	if !upstreamHolds(r.conf, r.zone, step) {
 		t.Fatal("not held")
 	}
-	if got := upstreamStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, now); got != "" {
+	if got := upstreamStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, instructionsFor(ZoneName(r.zone)), now); got != "" {
 		t.Errorf("the status once held: %q", got)
 	}
 }
@@ -472,7 +499,9 @@ func TestTheOperatorsHintNamesTheUpstreamsXFRAddresses(t *testing.T) {
 		}
 	}
 	now := time.Now()
-	status := func() string { return upstreamStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, now) }
+	status := func() string {
+		return upstreamStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, instructionsFor(ZoneName(r.zone)), now)
+	}
 	want := "waiting for n.role.example.'s nameservers to serve the zone from its new upstream; its operator must point ns1.n.example., ns2.n.example. at a.role.example. "
 
 	refused := "refused: a.role.example.: CONFIG upstream request, but no outgoing XFR config"
@@ -498,7 +527,7 @@ func TestTheOperatorsHintNamesTheUpstreamsXFRAddresses(t *testing.T) {
 	zone := "hint.noupstream.example."
 	instrTestZone(t, zone, `3600 IN HSYNC3 ON a `+srUpstream+` .`, `3600 IN HSYNC3 ON n `+srNewcomer+` .`,
 		`3600 IN HSYNCPARAM `+numberedText(`servers="a,n" signers="a"`))
-	got := serverRoleStatus(r.conf, zone, heldStep{InstrStep: serverRoleStep(srNewcomer), at: now.Add(-transferHelpAfter)}, now)
+	got := serverRoleStatus(r.conf, zone, heldStep{InstrStep: serverRoleStep(srNewcomer), at: now.Add(-transferHelpAfter)}, instructionsFor(ZoneName(zone)), now)
 	if !strings.HasSuffix(got, "; its operator must point ns1.n.example., ns2.n.example. at a.role.example. for the zone's transfer") || len(asked) != 0 {
 		t.Errorf("no upstream named: %q, asked %v", got, asked)
 	}
@@ -1124,11 +1153,13 @@ func TestAProviderZonesFirstLoadPublishThatFailedIsTriedAgain(t *testing.T) {
 // #365; the project owner's choice of 2026-12-09). Run where it was made, a
 // sync that read the zone before a hand-over that withdraws the names, and
 // wrote after it, served them again, and as neither failed nothing tried
-// again. The hook holds the sync between its read and its writes until the
-// hand-over is done, or for holdFor: on the loop the hand-over waits for it.
+// again. What runs off the loop runs before the loop does, and syncs
+// nothing; the loop's turn syncs, and the hand-over after it withdraws the
+// names. A hook that let a held sync go on after a while (CodeRabbit on
+// #365) passed one run off the loop that read and wrote before a slow
+// hand-over came.
 func TestAFirstLoadOrARefreshSyncsTheDsbootNamesOnTheLoop(t *testing.T) {
 	const params = `servers="alpha" signers="alpha" nsmgmt="agent" parentsync="agent" pubcds`
-	const holdFor = 300 * time.Millisecond
 	for _, tc := range []struct {
 		name string
 		// offLoop readies the zones, and is what runs off the loop
@@ -1168,20 +1199,25 @@ func TestAFirstLoadOrARefreshSyncsTheDsbootNamesOnTheLoop(t *testing.T) {
 			}
 			offLoop := tc.offLoop(d)
 
-			read, handedOver := make(chan struct{}), make(chan struct{})
-			var first atomic.Bool
+			var synced atomic.Bool
 			hook := func(z string) {
-				if z != zone || !first.CompareAndSwap(false, true) {
-					return
-				}
-				close(read)
-				select {
-				case <-handedOver:
-				case <-time.After(holdFor):
+				if z == zone {
+					synced.Store(true)
 				}
 			}
 			dsbootSyncRead.Store(&hook)
 			t.Cleanup(func() { dsbootSyncRead.Store(nil) }) // after the loop stops
+
+			ran := make(chan struct{})
+			go func() { defer close(ran); offLoop() }()
+			select {
+			case <-ran:
+			case <-time.After(10 * time.Second):
+				t.Fatal("what runs off the loop waited for the loop")
+			}
+			if synced.Load() {
+				t.Fatal("the sync ran off the loop")
+			}
 
 			// unbuffered: a send is taken when the loop is done with what
 			// came before it
@@ -1190,21 +1226,13 @@ func TestAFirstLoadOrARefreshSyncsTheDsbootNamesOnTheLoop(t *testing.T) {
 			done := make(chan struct{})
 			go func() { defer close(done); CombinerMsgHandler(ctx, d.conf, msgQs, nil, nil) }()
 			t.Cleanup(func() { cancel(); <-done })
+			waitUntil(t, "the loop did not run the sync posted", synced.Load)
 
-			ran := make(chan struct{})
-			go func() { defer close(ran); offLoop() }()
-			select {
-			case <-read:
-			case <-time.After(10 * time.Second):
-				t.Fatal("no sync read the zone")
-			}
 			h := handoverFor(t, zone, d.records(params)...)
 			h.Step, h.Sets.Pubcds = 2, false
 			msgQs.Msg <- &AgentMsgPostPlus{AgentMsgPost: AgentMsgPost{MessageType: AgentMsgNotify, OriginatorID: consentAgent, DeliveredBy: consentAgent,
 				Zone: ZoneName(zone), DistributionID: nextDistributionID(), Acting: h}}
 			msgQs.Beat <- nil
-			close(handedOver)
-			<-ran
 			if held, ok := actingHeld.Load().get(zone); !ok || held.handover.Step != 2 {
 				t.Fatalf("the hand-over was not taken: %+v", held.handover)
 			}

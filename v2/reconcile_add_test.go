@@ -955,7 +955,7 @@ func TestASignerAddSignsAtItsKeysAndIsDoneAfterTheCaches(t *testing.T) {
 	if st = r.next(); len(st.Taken) != 2 || signerAddHolds(r.conf, r.zone, st) {
 		t.Fatalf("the step went on with its signer not signing: %+v", st)
 	}
-	if line := signerAddStatus(r.conf, r.zone, heldStep{InstrStep: st}, time.Now()); !strings.Contains(line, "signer to start signing") {
+	if line := signerAddStatus(r.conf, r.zone, heldStep{InstrStep: st}, nil, time.Now()); !strings.Contains(line, "signer to start signing") {
 		t.Errorf("before its signer signs the status says %q", line)
 	}
 	r.keys(KeyStateActive, KeyStateActive)
@@ -994,7 +994,7 @@ func TestOnlyAJoinersOwnAgentWaitsForItsSigner(t *testing.T) {
 	if !signerAddHolds(r.conf, r.zone, other) {
 		t.Error("another provider's step waits for this provider's signer")
 	}
-	if line := signerAddStatus(r.conf, r.zone, heldStep{InstrStep: other}, time.Now()); line != "" {
+	if line := signerAddStatus(r.conf, r.zone, heldStep{InstrStep: other}, nil, time.Now()); line != "" {
 		t.Errorf("another provider's step, its status says %q", line)
 	}
 	holdSignerAddStep(t, r.store, r.zone, roleB, signerAddMint, core.HsyncParentSyncOwner)
