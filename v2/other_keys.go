@@ -179,7 +179,7 @@ func upstreamStatus(conf *Config, zone string, step heldStep, in *Instructions, 
 	}
 	line := fmt.Sprintf("waiting for %s's nameservers to serve the zone from its new upstream", id)
 	if self {
-		line += operatorMustPoint(mp, in, id)
+		line += operatorMustPoint(conf, mp, in, zone, id)
 	}
 	return line
 }

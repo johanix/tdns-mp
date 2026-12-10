@@ -406,7 +406,7 @@ func TestWhatTheOperatorMustPointAtIsByTheStatussReading(t *testing.T) {
 		t.Fatal("no reading of the later instructions")
 	}
 	want := "; its operator must point ns1.n.example., ns2.n.example. at b.role.example. for the zone's transfer"
-	if got := operatorMustPoint(r.conf.MpConfig(), in, srNewcomer); got != want {
+	if got := operatorMustPoint(r.conf, r.conf.MpConfig(), in, r.zone, srNewcomer); got != want {
 		t.Errorf("by the reading handed: %q, want %q", got, want)
 	}
 }
