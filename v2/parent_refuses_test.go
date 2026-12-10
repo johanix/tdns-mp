@@ -813,6 +813,12 @@ func TestTheWordIsKeptWhateverCaseTheZoneIsNamedIn(t *testing.T) {
 	r.next() // names
 	r.next() // ns
 	r.next() // its wait
+	// the turn the activation asked is not the word's: with the parent just
+	// looked at, no look's answer asks one either
+	b := &r.conf.InternalMp.thaws
+	b.mu.Lock()
+	delete(b.pending, canonicalName(r.zone))
+	b.mu.Unlock()
 	named := strings.ToUpper(r.zone)
 	if _, err := r.conf.goOnPastParent(named); err != nil {
 		t.Fatalf("the word: %v", err)
@@ -822,7 +828,6 @@ func TestTheWordIsKeptWhateverCaseTheZoneIsNamedIn(t *testing.T) {
 		t.Fatalf("the word was not kept: under the store's name %v, as named %v",
 			r.store.parentWord(r.zone, step), r.store.parentWord(named, step))
 	}
-	b := &r.conf.InternalMp.thaws
 	b.mu.Lock()
 	asked := b.pending[canonicalName(r.zone)]
 	b.mu.Unlock()
