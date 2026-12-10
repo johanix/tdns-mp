@@ -172,16 +172,23 @@ func rollingKey(kdb *tdns.KeyDB, zone ZoneName) (key *sig0Row, sent bool, err er
 }
 
 func sig0RowByID(kdb *tdns.KeyDB, zone ZoneName, state string, keyid uint16) *sig0Row {
+	k, _ := sig0RowByIDErr(kdb, zone, state, keyid)
+	return k
+}
+
+// sig0RowByIDErr is sig0RowByID with the error of a read that failed, which
+// says nothing of whether the key is there.
+func sig0RowByIDErr(kdb *tdns.KeyDB, zone ZoneName, state string, keyid uint16) (*sig0Row, error) {
 	rows, err := sig0Rows(kdb, zone, state)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	for i := range rows {
 		if rows[i].keyid == keyid && rows[i].key != nil {
-			return &rows[i]
+			return &rows[i], nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // rollBook: the rolls a pass runs for, one at a time per zone, and their
@@ -923,8 +930,8 @@ func (conf *Config) publishRolledKEY(zone ZoneName, newKey *sig0Row) error {
 // again as the take-up's key (MPSig0TakeUp), which it kept before the KEY
 // went out. A roll whose new key is no longer the rolling one sends nothing,
 // nor does a take-up's key once the step that took the parent sync up is
-// no longer taken. A roll that cannot be read sends nothing and keeps n
-// booked: the engine's tick tries again.
+// no longer taken. A roll, or a key, that cannot be read sends nothing and
+// keeps n booked: the engine's tick tries again.
 func (conf *Config) rollKEYAgain(zone ZoneName, n *notYet) bool {
 	tm := conf.InternalMp.MPTransport
 	if st, ok := tm.rollKEYs.state(zone); !ok || st.distID != n.distID {
@@ -933,20 +940,27 @@ func (conf *Config) rollKEYAgain(zone ZoneName, n *notYet) bool {
 	var key *sig0Row
 	what := "the roll's new KEY"
 	if kdb := conf.zoneKeyDB(zone); kdb != nil {
-		var err error
-		if key, _, err = rollingKey(kdb, zone); err != nil {
-			lgEngine.Warn("the roll of a KEY a peer answered \"not yet\" cannot be read: not sent again yet; the engine's tick tries again", "zone", zone, "peer", n.peer, "distrib", n.distID, "err", err)
-			return true
+		// the roll's new key, as rollingKey has it, with the error of a
+		// key that cannot be read: that says nothing of whether there is one
+		r, err := loadRoll(kdb, zone)
+		if err == nil && r != nil && (r.phase == rollAdded || r.phase == rollPublished || r.phase == rollTakeUp) {
+			key, err = sig0RowByIDErr(kdb, zone, tdns.Sig0StatePublished, r.newKeyid)
 		}
-		if key == nil && conf.parentSyncTakenUp(string(zone)) {
-			if keyid, _, ok := loadTakeUpKey(kdb, zone); ok {
+		if err == nil && key == nil && conf.parentSyncTakenUp(string(zone)) {
+			var keyid uint16
+			var ok bool
+			if keyid, _, ok, err = readTakeUpKey(kdb, zone); ok {
 				what = "the take-up's KEY"
 				for _, state := range []string{tdns.Sig0StatePublished, tdns.Sig0StateActive} {
-					if key = sig0RowByID(kdb, zone, state, keyid); key != nil {
+					if key, err = sig0RowByIDErr(kdb, zone, state, keyid); key != nil || err != nil {
 						break
 					}
 				}
 			}
+		}
+		if err != nil {
+			lgEngine.Warn("the roll or the key of a KEY a peer answered \"not yet\" cannot be read: not sent again yet; the engine's tick tries again", "zone", zone, "peer", n.peer, "distrib", n.distID, "err", err)
+			return true
 		}
 	}
 	tm.notYets.drop(zone, n.peer, n.distID)

@@ -554,6 +554,90 @@ func TestANotYetOnTheRollsKEYStaysBookedWhileTheRollCannotBeRead(t *testing.T) {
 	}
 }
 
+// A roll whose new key cannot be read when a member's "not yet" on its KEY is
+// due sends nothing and keeps the "not yet" booked: a key that cannot be read
+// is not a key that is gone. Before, the read's error was taken for no key,
+// the "not yet" was dropped, and the KEY never went again (CodeRabbit
+// 4860586752).
+func TestANotYetOnTheRollsKEYStaysBookedWhileItsKeyCannotBeRead(t *testing.T) {
+	r := newRollRig(t, "roll.notyet.keyunreadable.example.")
+	toPeer := make(chan *transport.OutgoingMessage, 8)
+	self := r.notifyRig.us
+	if _, known := self.Registry.S.Get(r.them); !known {
+		self.Registry.S.Set(r.them, NewAgent(r.them))
+	}
+	self.Bridge.PeerRegistry.GetOrCreate(string(r.them)).SetMechanismState("DNS", transport.PeerStateOperational, "test")
+	self.Bridge.TransportManager.StartReliableQueue(r.ctx, func(_ context.Context, m *transport.OutgoingMessage) error {
+		if m.RecipientID == string(r.them) {
+			toPeer <- m
+		}
+		return nil
+	})
+	k2 := r.start(t)
+	tm := r.conf.InternalMp.MPTransport
+	st, ok := tm.rollKEYs.state(r.zone)
+	if !ok || !slices.Contains(st.expected, canonicalName(string(r.them))) {
+		t.Fatalf("the new KEY's recipients: %+v", st)
+	}
+	if _, ok := recvWithin(toPeer, 5*time.Second); !ok {
+		t.Fatal("the roll's KEY did not go to the member")
+	}
+	refusal := confirmIn(st.distID, string(r.them), transport.ConfirmRejected, string(r.zone), nil, nil, nil, nil, false, "")
+	refusal.Message = staleInstructions + ": made under older instructions"
+	tm.ChunkHandler.OnConfirmationReceived(refusal)
+	booked := func() bool {
+		for _, n := range tm.notYets.forZone(r.zone) {
+			if n.distID == st.distID && canonicalName(string(n.peer)) == canonicalName(string(r.them)) {
+				return true
+			}
+		}
+		return false
+	}
+	if !booked() {
+		t.Fatal("the member's \"not yet\" is not booked")
+	}
+	keepServed(t, r.conf, r.mpzd)
+	zdr, _ := NewZoneDataRepo()
+	zdr.markOwnState(r.zone, true, "")
+	r.mpzd.Lock()
+	if r.mpzd.MP.MPdata == nil {
+		r.mpzd.MP.MPdata = &MPdata{}
+	}
+	r.mpzd.MP.MPdata.WeAreProvider = true
+	r.mpzd.Unlock()
+	setParentState := func(v any) {
+		t.Helper()
+		if _, err := r.mpzd.KeyDB.DB.Exec(`UPDATE Sig0KeyStore SET parent_state = ? WHERE keyid = ?`, v, k2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setParentState("not a state") // the new key's row cannot be read
+	r.conf.resendInStep(zdr, r.zone)
+	if m, ok := recvWithin(toPeer, 2*time.Second); ok {
+		t.Fatalf("sent while the key cannot be read: distrib %s, payload %+v", m.DistributionID, m.Payload)
+	}
+	if !booked() {
+		t.Fatalf("the \"not yet\" was dropped while the key cannot be read\n%s", r.log)
+	}
+	if !strings.Contains(r.log.String(), "parent_state") {
+		t.Errorf("the key's error is not logged\n%s", r.log)
+	}
+	setParentState(0) // readable again: the engine's next pass
+	r.conf.resendInStep(zdr, r.zone)
+	again, ok := recvWithin(toPeer, 5*time.Second)
+	if !ok {
+		t.Fatalf("the KEY did not go again once the key could be read\n%s", r.log)
+	}
+	u, _ := again.Payload.(*ZoneUpdate)
+	want := []string{asKEY(r.row(t, tdns.Sig0StatePublished, k2).key).String()}
+	if again.DistributionID != st.distID || u == nil || u.Publish == nil || !slices.Equal(u.Publish.KEYRRs, want) {
+		t.Fatalf("sent again: distrib %s (the roll's %s), payload %+v, want KEY %v", again.DistributionID, st.distID, again.Payload, want)
+	}
+	if booked() {
+		t.Error("the \"not yet\" is still booked after the KEY went again")
+	}
+}
+
 // The take-up books its KEY as a roll books its new one, and a take-up's key
 // kept under no roll record, one made for the lead (the zone had none) or
 // one a former leader made in this take-up (pickTakeUpKey), is sent again as

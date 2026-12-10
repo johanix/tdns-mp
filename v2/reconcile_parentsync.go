@@ -37,6 +37,7 @@ package tdnsmp
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -571,12 +572,23 @@ func madeSinceHandBack(kdb *tdns.KeyDB, zone ZoneName, keyid uint16, serial uint
 // loadTakeUpKey reads the zone's take-up key: its id and the serial it was
 // made under; ok false with none.
 func loadTakeUpKey(kdb *tdns.KeyDB, zone ZoneName) (keyid uint16, serial uint32, ok bool) {
+	keyid, serial, ok, _ = readTakeUpKey(kdb, zone)
+	return keyid, serial, ok
+}
+
+// readTakeUpKey is loadTakeUpKey with the error of a read that failed: a
+// zone with no take-up key has none (ok false), with no error.
+func readTakeUpKey(kdb *tdns.KeyDB, zone ZoneName) (keyid uint16, serial uint32, ok bool, err error) {
 	var id int
 	var at int64
-	if err := kdb.QueryRow(`SELECT keyid, serial FROM MPSig0TakeUp WHERE zonename = ?`, canonicalName(string(zone))).Scan(&id, &at); err != nil {
-		return 0, 0, false
+	err = kdb.QueryRow(`SELECT keyid, serial FROM MPSig0TakeUp WHERE zonename = ?`, canonicalName(string(zone))).Scan(&id, &at)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return 0, 0, false, nil
+	case err != nil:
+		return 0, 0, false, err
 	}
-	return uint16(id), uint32(at), true
+	return uint16(id), uint32(at), true, nil
 }
 
 // saveTakeUpKey keeps keyid as the zone's take-up key, made under serial,
