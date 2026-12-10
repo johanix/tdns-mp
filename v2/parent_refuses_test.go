@@ -628,6 +628,24 @@ func TestAWordReadInAnotherTransitionIsNotKept(t *testing.T) {
 	}
 }
 
+// A transition done between the go-on's read of the watch and the word's
+// keeping keeps no word: the go-on says so, and starts no wait.
+func TestAWordAfterTheTransitionIsDoneIsRefused(t *testing.T) {
+	r := newLeaverRig(t, "wordafterdone.remove.example.", "agent")
+	r.next() // names
+	r.next() // ns
+	r.next() // its wait
+	if err := r.store.Done(r.zone); err != nil {
+		t.Fatal(err)
+	}
+	if msg, err := r.conf.goOnPastParent(r.zone); err == nil {
+		t.Fatalf("a word for a transition done was taken: %q", msg)
+	}
+	if err := r.store.giveParentWord(r.zone, removalKey("n", "ns"), sd(r.v)); err == nil || errors.Is(err, errToldUnchanged) {
+		t.Errorf("a word for a transition done: %v", err)
+	}
+}
+
 // The watch keeps the transition it was noted in. One activated since takes no
 // step at once, so the earlier one's watch stands until it does, and a word
 // given at it keeps nothing: the new one's step of the same key watches the

@@ -954,7 +954,10 @@ func (s *InstructionStore) giveParentWord(zone, step string, active SerialDigest
 		if z.Active == nil || z.Active.SerialDigest != active {
 			return fmt.Errorf("zone %s: the transition to serial %d is no longer the one under way", zone, active.Serial)
 		}
-		if !z.reconciling() || slices.Contains(z.ParentWords, step) {
+		if !z.reconciling() {
+			return fmt.Errorf("zone %s: the transition to serial %d is done", zone, active.Serial)
+		}
+		if slices.Contains(z.ParentWords, step) {
 			return errToldUnchanged
 		}
 		z.ParentWords = append(z.ParentWords, step)
