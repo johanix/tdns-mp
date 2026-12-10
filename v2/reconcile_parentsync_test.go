@@ -1218,6 +1218,42 @@ func TestANewLeaderInATakeUpKeepsAKeyMadeSinceTheHandBack(t *testing.T) {
 	}
 }
 
+// A take-up's key taken from a peer whose take-up record cannot be kept here
+// is not taken: the round asks again, and the key is not left here as one
+// older than the hand-back, which the leader would replace with a key of its
+// own. Before, the import reported success with the key added and no record
+// (CodeRabbit 4860586706).
+func TestATakeUpsKeyWhoseRecordCannotBeKeptIsNotTaken(t *testing.T) {
+	r := takeUpRig(t, "unrecorded.takeup.example.")
+	kdb := r.mpzd.KeyDB
+	k := r.madeElsewhere(t)
+	r.publish(t, k)
+	if _, err := kdb.DB.Exec(HsyncTables["MPSig0TakeUp"]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kdb.DB.Exec(`CREATE TRIGGER no_takeup BEFORE INSERT ON MPSig0TakeUp BEGIN SELECT RAISE(ABORT, 'no take-up kept'); END`); err != nil {
+		t.Fatal(err)
+	}
+	answer := takeUpAnswer(k, strconv.FormatUint(uint64(r.takeUpSerial(t)), 10))
+	r.decide(map[AgentId]keyReply{r.them: answer})
+	if sig0RowByID(kdb, r.zone, tdns.Sig0StateActive, k.keyid) != nil {
+		t.Fatal("the key was taken with no take-up's record kept")
+	}
+	if _, err := kdb.DB.Exec(`DROP TRIGGER no_takeup`); err != nil {
+		t.Fatal(err)
+	}
+	r.decide(map[AgentId]keyReply{r.them: answer})
+	if sig0RowByID(kdb, r.zone, tdns.Sig0StateActive, k.keyid) == nil {
+		t.Fatal("the key was not taken once its record could be kept")
+	}
+	if ro := r.roll(t); ro != nil {
+		t.Errorf("the take-up made a key of its own in place of the one taken: %+v", ro)
+	}
+	if keyid, _, ok := loadTakeUpKey(kdb, r.zone); !ok || keyid != k.keyid {
+		t.Errorf("the take-up's key here: %d (%v), want %d", keyid, ok, k.keyid)
+	}
+}
+
 // A take-up key's serial is ordered as the instructions' serials are
 // (CompareSerial): across a wrap of the serial, an earlier take-up's key is
 // older than the hand-back, and a key made under later instructions is not.
