@@ -193,9 +193,18 @@ func (l leaver) steps(p planView) []plannedStep {
 		}
 	} else if l.signers {
 		// a signer that serves nothing leaves the confirmers at the first step,
-		// excused or not (design 5)
+		// excused or not (design 5): every such leaver at the first of their
+		// names steps, which is the reconciliation's first
+		quiet := []string{label}
+		for _, o := range leaversOf(p) {
+			if o.signers && !o.servers && o.Label != label {
+				quiet = append(quiet, o.Label)
+			}
+		}
 		names.sets = func(held Roles) Roles {
-			held.KeyConfirmers = withoutProvider(held.KeyConfirmers, label)
+			for _, q := range quiet {
+				held.KeyConfirmers = withoutProvider(held.KeyConfirmers, q)
+			}
 			return held
 		}
 	}

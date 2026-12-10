@@ -877,6 +877,27 @@ func TestEveryLeavingSignerThatServesNothingLeavesTheConfirmersAtTheFirstStep(t 
 	}
 }
 
+// Two signers that serve nothing leave at once: both leave KeyConfirmers at
+// the reconciliation's first step, the first leaver's, and not the second at
+// a step of its own that waits for the first leaver's confirmation
+// (CodeRabbit on #352).
+func TestTwoLeavingSignersThatServeNothingBothLeaveTheConfirmersAtTheFirstStep(t *testing.T) {
+	r := newLeaverRigAt(t, "twoquiet.remove.example.", removalAt(t, 41, "agent", "a", "a,b,n"), removalAt(t, 42, "agent", "a", "a"), parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60})
+	r.next()
+	sets := r.sets()
+	if !slices.Equal(r.taken(), []string{"names"}) {
+		t.Fatalf("the first step: %v", r.taken())
+	}
+	if got := providerLabels(sets.KeyConfirmers); slices.Contains(got, "b") || slices.Contains(got, "n") {
+		t.Errorf("after the first step the confirmers are %v", got)
+	}
+	for _, l := range []string{"b", "n"} {
+		if !slices.Contains(providerLabels(sets.DSSigners), l) || !slices.Contains(providerLabels(sets.KeySigners), l) || !slices.Contains(providerLabels(sets.Signing), l) {
+			t.Errorf("%s left another set too: %+v", l, sets)
+		}
+	}
+}
+
 // A signer that serves nothing holds no addition's keys: it leaves the
 // confirmers ahead of any addition's DNSKEY step, excused or not.
 func TestASignerThatServesNothingHoldsNoAdditionsKeys(t *testing.T) {
