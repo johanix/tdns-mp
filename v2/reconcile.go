@@ -974,6 +974,7 @@ func (conf *Config) takeStep(in reconcileInputs, st plannedStep, of int) {
 // takeFrom keeps the step a member's stamp tells, with its removals, as
 // this agent's, and hands its parts the step's sets.
 func (conf *Config) takeFrom(in reconcileInputs, st *toldStamp, why string) {
+	leavers := conf.InternalMp.Instructions.removalIdentities(in.name)
 	if err := conf.InternalMp.Instructions.setStep(in.name, in.active.SerialDigest, *st.Step, removalsOf(st.Removals)); err != nil {
 		lg.Warn("a step a member tells is not taken", "zone", in.name, "step", st.Step.Number, "member", st.identity, "err", err)
 		return
@@ -982,6 +983,7 @@ func (conf *Config) takeFrom(in reconcileInputs, st *toldStamp, why string) {
 	if mpzd, ok := Zones.Get(in.name); ok && mpzd != nil {
 		conf.onSetsChanged(mpzd, true)
 	}
+	conf.lookAgainAtDnskeyWaitsOf(ZoneName(in.name), leavers)
 }
 
 // followStep is the turn of an agent that does not lead the zone's
@@ -1040,6 +1042,7 @@ func (conf *Config) followStep(in reconcileInputs, told map[string]toldStamp) {
 // and a newer serial that waited is judged and agreed at the next turn.
 func (conf *Config) transitionDone(zone string, serial uint32) {
 	reading := conf.InternalMp.Instructions.activeReading(zone)
+	leavers := conf.InternalMp.Instructions.removalIdentities(zone)
 	if err := conf.InternalMp.Instructions.Done(zone); err != nil {
 		lg.Error("the transition could not be marked done", "zone", zone, "serial", serial, "err", err)
 		return
@@ -1052,6 +1055,7 @@ func (conf *Config) transitionDone(zone string, serial uint32) {
 	if mpzd, ok := Zones.Get(zone); ok && mpzd != nil {
 		conf.onSetsChanged(mpzd, true)
 	}
+	conf.lookAgainAtDnskeyWaitsOf(ZoneName(zone), leavers)
 	// by V, also when Done just followed a serial not built (sweep), and before
 	// a newer serial that waited is agreed on, at the next turn
 	askSweep(conf, zone, reading)

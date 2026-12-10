@@ -1193,6 +1193,72 @@ func TestADNSKEYWaitForALeaverEndsWhenTheSetsTakeItOutOfTheKeyConfirmers(t *test
 	}
 }
 
+// A member that skips the step that takes a leaver out of the key confirmers,
+// hearing "done" or taking a step further, holds the leaver's removal no more
+// once its sets change: a DNSKEY distribution waiting only for the leaver
+// goes on all the same (CodeRabbit on #352).
+func TestADNSKEYWaitForALeaverEndsWhenAMemberSkipsItsStep(t *testing.T) {
+	saved := askSweep
+	t.Cleanup(func() { askSweep = saved })
+	askSweep = func(*Config, string, *Instructions) {}
+	for _, how := range []string{"done", "further"} {
+		t.Run(how, func(t *testing.T) {
+			r := newLeaverRig(t, "skip"+how+".confirmers.remove.example.", "agent")
+			tm := r.conf.InternalMp.MPTransport
+			tm.noRoleTimeout = time.Hour // the test ends the waits itself
+			zone := ZoneName(r.zone)
+			pending := func(id string) bool {
+				tm.dnskeyPropMu.Lock()
+				defer tm.dnskeyPropMu.Unlock()
+				_, ok := tm.pendingDnskeyPropagations[id]
+				return ok
+			}
+			r.next() // its names: its removal kept, a key confirmer still
+			if !slices.Contains(providerLabels(r.sets().KeyConfirmers), "n") {
+				t.Fatalf("n left the confirmers at its names step: %+v", r.sets())
+			}
+			tm.TrackDnskeyPropagation(t.Context(), zone, "d1", []uint16{4711}, nil, []AgentId{roleB, roleN})
+			tm.ProcessDnskeyConfirmation("d1", roleB, transport.ConfirmSuccess.String(), nil, nil)
+			if !pending("d1") {
+				t.Fatal("the distribution did not wait for n while n confirms keys")
+			}
+			switch how {
+			case "done":
+				r.conf.transitionDone(r.zone, r.v.Serial)
+			default:
+				in, ok := r.store.reconcileInputs(r.zone)
+				if !ok {
+					t.Fatal("no serials kept")
+				}
+				sets := r.sets()
+				sets.Servers = withoutProvider(sets.Servers, "n")
+				sets.KeyConfirmers = withoutProvider(sets.KeyConfirmers, "n")
+				sets.DSSigners = withoutProvider(sets.DSSigners, "n")
+				sets.KeySigners = withoutProvider(sets.KeySigners, "n")
+				sets.Signing = withoutProvider(sets.Signing, "n")
+				raw, digest, err := stepDigest(sets)
+				if err != nil {
+					t.Fatal(err)
+				}
+				st := r.own()
+				taken := slices.Clone(in.step.Taken)
+				for _, part := range []string{"ns", "confirmers", "ds", "dnskey", "done"} {
+					taken = append(taken, removalKey("n", part))
+				}
+				st.Step = &InstrStep{Number: in.step.Number + 5, Of: in.step.Of, What: "removing n, done", Sets: raw, Digest: digest, Taken: taken}
+				st.Removals = nil
+				r.conf.takeFrom(in, &toldStamp{InstrStamp: st, identity: roleB}, "the leader's step")
+				if got := r.store.removalIdentities(r.zone); len(got) != 0 {
+					t.Fatalf("the step taken kept removals: %v", got)
+				}
+			}
+			if pending("d1") {
+				t.Error("the distribution waits on for the leaver whose step this member skipped")
+			}
+		})
+	}
+}
+
 func TestALeaverExcusedDuringTheReconciliationIsPlannedAsExcused(t *testing.T) {
 	logs := captureLog(t)
 	r := newLeaverRig(t, "excusedlater.remove.example.", "agent")

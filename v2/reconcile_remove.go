@@ -859,11 +859,20 @@ func stillConfirmsKeys(zone ZoneName, id AgentId) bool {
 // whichever step takes the provider out: a signer that serves nothing leaves
 // at the first.
 func (conf *Config) lookAgainAtDnskeyWaits(zone ZoneName) {
+	conf.lookAgainAtDnskeyWaitsOf(zone, conf.InternalMp.Instructions.removalIdentities(string(zone)))
+}
+
+// lookAgainAtDnskeyWaitsOf is lookAgainAtDnskeyWaits for the providers ids:
+// those whose removals the store held before a step taken from a member, or
+// the transition's end, dropped them. A member that skips the step that took
+// one out of the key confirmers holds its removal no more when its sets
+// change.
+func (conf *Config) lookAgainAtDnskeyWaitsOf(zone ZoneName, ids []string) {
 	tm := conf.InternalMp.MPTransport
 	if tm == nil {
 		return
 	}
-	for _, id := range conf.InternalMp.Instructions.removalIdentities(string(zone)) {
+	for _, id := range ids {
 		if !stillConfirmsKeys(zone, AgentId(id)) {
 			tm.lookAgainAtDnskeyPropagations(zone, AgentId(id))
 		}
