@@ -164,7 +164,7 @@ func (s *InstructionStore) keepFloor(zone, name string, serial uint32) error {
 // upstreamStatus is what an upstream's step waits for, at every agent while
 // its provider does not hold it; and at the provider's own agent, what its
 // operator must point where.
-func upstreamStatus(conf *Config, zone string, step heldStep, _ time.Time) string {
+func upstreamStatus(conf *Config, zone string, step heldStep, in *Instructions, _ time.Time) string {
 	id, ok := upstreamMoveOf(step.InstrStep)
 	mp := conf.MpConfig()
 	if !ok || mp == nil {
@@ -179,7 +179,7 @@ func upstreamStatus(conf *Config, zone string, step heldStep, _ time.Time) strin
 	}
 	line := fmt.Sprintf("waiting for %s's nameservers to serve the zone from its new upstream", id)
 	if self {
-		line += operatorMustPoint(mp, instructionsFor(ZoneName(zone)), id)
+		line += operatorMustPoint(mp, in, id)
 	}
 	return line
 }

@@ -95,7 +95,7 @@ func serverRoleHolds(conf *Config, zone string, step InstrStep) bool {
 // wants; and at the provider's own agent,
 // once the step has waited transferHelpAfter, what its operator must point
 // where.
-func serverRoleStatus(conf *Config, zone string, step heldStep, now time.Time) string {
+func serverRoleStatus(conf *Config, zone string, step heldStep, in *Instructions, now time.Time) string {
 	id, ok := serverRoleOf(step.InstrStep)
 	mp := conf.MpConfig()
 	if !ok || mp == nil {
@@ -110,7 +110,6 @@ func serverRoleStatus(conf *Config, zone string, step heldStep, now time.Time) s
 	}
 	// where no provider signs there is no upstream to name, nor to point
 	// at: the serial alone is checked (servingFromUpstream)
-	in := instructionsFor(ZoneName(zone))
 	if noProviderSigns(in, id) {
 		return fmt.Sprintf("waiting for %s's nameservers to serve the zone at serial %d or later", id, copySerial(zone))
 	}

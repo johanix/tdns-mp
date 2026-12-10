@@ -436,21 +436,21 @@ func TestTheStatusSaysWhatTheOperatorMustPointForAnUpstream(t *testing.T) {
 	want := "waiting for n.role.example.'s nameservers to serve the zone from its new upstream"
 	point := "; its operator must point ns1.n.example., ns2.n.example. at a.role.example. for the zone's transfer"
 	now := time.Now()
-	if got := upstreamStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, now); got != want+point {
+	if got := upstreamStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, instructionsFor(ZoneName(r.zone)), now); got != want+point {
 		t.Errorf("the provider's status: %q, want %q", got, want+point)
 	}
 	other := newServingRig(t, "status.other.upstream.example.", "b.role.example.")
-	if got := upstreamStatus(other.conf, other.zone, heldStep{InstrStep: step, at: now}, now); got != want {
+	if got := upstreamStatus(other.conf, other.zone, heldStep{InstrStep: step, at: now}, instructionsFor(ZoneName(other.zone)), now); got != want {
 		t.Errorf("another agent's status: %q, want %q", got, want)
 	}
-	if got := upstreamStatus(r.conf, r.zone, heldStep{InstrStep: serverRoleStep(srNewcomer), at: now}, now); got != "" {
+	if got := upstreamStatus(r.conf, r.zone, heldStep{InstrStep: serverRoleStep(srNewcomer), at: now}, instructionsFor(ZoneName(r.zone)), now); got != "" {
 		t.Errorf("the status of a server role's step: %q", got)
 	}
 	serving(t, soa(t, r.zone, 1, r.key, r.priv), nil)
 	if !upstreamHolds(r.conf, r.zone, step) {
 		t.Fatal("not held")
 	}
-	if got := upstreamStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, now); got != "" {
+	if got := upstreamStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, instructionsFor(ZoneName(r.zone)), now); got != "" {
 		t.Errorf("the status once held: %q", got)
 	}
 }
