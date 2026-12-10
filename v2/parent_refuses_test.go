@@ -895,6 +895,47 @@ func TestTheWordIsKeptWhateverCaseTheZoneIsNamedIn(t *testing.T) {
 	}
 }
 
+// A wait that read no word may go on to its watch after the go-on: as when the
+// go-on comes while the wait asks the step's sync. It neither starts the wait
+// the word began over nor watches again, so a second go-on is refused
+// (CodeRabbit 4871738023).
+func TestAWaitThatReadNoWordLeavesTheWordsWait(t *testing.T) {
+	r := newLeaverRig(t, "inflight.remove.example.", "agent")
+	r.next() // names
+	r.next() // ns
+	r.next() // its watch
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until the parent no longer names") {
+		t.Fatalf("the NS watch: %q", line)
+	}
+	gave := false
+	stepSyncAsk = func(*Config, string, string) {
+		if gave {
+			return
+		}
+		gave = true
+		if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+			t.Errorf("the word: %v", err)
+		}
+	}
+	r.syncDue()
+	r.next()
+	if !gave {
+		t.Fatal("the wait asked no sync")
+	}
+	rb := &r.conf.InternalMp.reconciles
+	key, wait := canonicalName(r.zone), waitOf(removalKey("n", "ns"), sd(r.v))
+	rb.mu.Lock()
+	watching := rb.zones[key].watching
+	_, counting := rb.zones[key].since[wait]
+	rb.mu.Unlock()
+	if watching != "" || !counting {
+		t.Errorf("the wait that read no word undid the go-on: watching %q, its wait counting %v", watching, counting)
+	}
+	if _, err := r.conf.goOnPastParent(r.zone); err == nil {
+		t.Error("a second go-on was taken at a watch the word had ended")
+	}
+}
+
 // A word given for one step's watch does not end another's: the DS watch still
 // watches after the word at the NS watch.
 func TestAWordAtTheNSWatchLeavesTheDSWatch(t *testing.T) {

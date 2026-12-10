@@ -738,8 +738,7 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 	zoneTTL = rb.largestZoneNSTTL(key, zoneTTL)
 	if len(named) > 0 && !word {
 		conf.askStepSync(zone, "a removal's NS step")
-		rb.forgetWait(key, wait)
-		rb.watches(key, step, in)
+		rb.watchesAgain(key, step, in)
 		text := "until the parent no longer names " + strings.Join(named, ", ")
 		if !agentNS && slices.ContainsFunc(named, func(n string) bool { return slices.Contains(zoneNames, canonicalName(n)) }) {
 			text += " (the owner's NS RRset still names it)"
@@ -789,8 +788,7 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	}
 	if !word && !dsLeft(conf, zone, seen) {
 		conf.askStepSync(zone, "a removal's DS step")
-		rb.forgetWait(key, wait)
-		rb.watches(key, step, in)
+		rb.watchesAgain(key, step, in)
 		return removalWaitSaid(conf, zone, id, "3 (its DS)", "until the parent no longer serves its DS"+conf.parentRefusalNote(zone, id, step, in))
 	}
 	rb.watches(key, "", SerialDigest{})
@@ -895,13 +893,35 @@ func (b *reconcileBook) watches(zone, step string, in SerialDigest) {
 }
 
 // unwatch ends the watch the word was given at: step, in transition in. A
-// watch noted since, of another step or transition, is not the word's.
+// watch noted since, of another step or transition, is not the word's. The
+// word is noted for the step's wait: a wait that read none before it watches
+// again no more (watchesAgain).
 func (b *reconcileBook) unwatch(zone, step string, in SerialDigest) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if zr := b.zones[zone]; zr != nil && zr.watching == step && zr.watchedIn == in {
+	zr := b.zone(zone)
+	if zr.worded == nil {
+		zr.worded = map[string]bool{}
+	}
+	zr.worded[waitOf(step, in)] = true
+	if zr.watching == step && zr.watchedIn == in {
 		zr.watching, zr.watchedIn = "", SerialDigest{}
 	}
+}
+
+// watchesAgain notes the step's watch, in transition in, and starts its wait
+// over: the parent still serves what leaves. A wait that read no word may get
+// here after a go-on: the word's watch stays ended, and the wait it began
+// stands (decision 110).
+func (b *reconcileBook) watchesAgain(zone, step string, in SerialDigest) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	zr := b.zone(zone)
+	if zr.worded[waitOf(step, in)] {
+		return
+	}
+	delete(zr.since, waitOf(step, in))
+	zr.watching, zr.watchedIn = step, in
 }
 
 // parentRefusalNote is what a watch on the parent adds to the step's status
