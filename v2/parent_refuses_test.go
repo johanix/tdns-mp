@@ -936,6 +936,55 @@ func TestAWaitThatReadNoWordLeavesTheWordsWait(t *testing.T) {
 	}
 }
 
+// The same at the DS watch: a DS wait that read no word, the parent still
+// serving the leaver's DS, leaves the wait the go-on began (CodeRabbit
+// 4871738023).
+func TestADSWaitThatReadNoWordLeavesTheWordsWait(t *testing.T) {
+	r := newLeaverRig(t, "inflightds.remove.example.", "agent")
+	r.dsThere = func(seen parentSeen) bool { return !slices.Contains(seen.ds, 2) }
+	r.next() // names
+	r.next() // ns
+	r.next() // its watch
+	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+		t.Fatal(err)
+	}
+	r.next()
+	r.aged(2 * time.Hour)
+	r.next()
+	r.next()
+	r.next()
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until the parent no longer serves its DS") {
+		t.Fatalf("the DS watch: %q", line)
+	}
+	gave := false
+	stepSyncAsk = func(*Config, string, string) {
+		if gave {
+			return
+		}
+		gave = true
+		if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+			t.Errorf("the word: %v", err)
+		}
+	}
+	r.syncDue()
+	r.next()
+	if !gave {
+		t.Fatal("the wait asked no sync")
+	}
+	rb := &r.conf.InternalMp.reconciles
+	key, wait := canonicalName(r.zone), waitOf(removalKey("n", "ds"), sd(r.v))
+	rb.mu.Lock()
+	watching := rb.zones[key].watching
+	_, counting := rb.zones[key].since[wait]
+	rb.mu.Unlock()
+	if watching != "" || !counting {
+		t.Errorf("the DS wait that read no word undid the go-on: watching %q, its wait counting %v", watching, counting)
+	}
+	if _, err := r.conf.goOnPastParent(r.zone); err == nil {
+		t.Error("a second go-on was taken at a DS watch the word had ended")
+	}
+}
+
 // A word given for one step's watch does not end another's: the DS watch still
 // watches after the word at the NS watch.
 func TestAWordAtTheNSWatchLeavesTheDSWatch(t *testing.T) {
