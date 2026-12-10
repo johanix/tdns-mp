@@ -1075,11 +1075,13 @@ func TestAProviderZonesFirstLoadPublishThatFailedIsTriedAgain(t *testing.T) {
 // #365; the project owner's choice of 2026-12-09). Run where it was made, a
 // sync that read the zone before a hand-over that withdraws the names, and
 // wrote after it, served them again, and as neither failed nothing tried
-// again. The hook holds the sync between its read and its writes until the
-// hand-over is done, or for holdFor: on the loop the hand-over waits for it.
+// again. What runs off the loop runs before the loop does, and syncs
+// nothing; the loop's turn syncs, and the hand-over after it withdraws the
+// names. A hook that let a held sync go on after a while (CodeRabbit on
+// #365) passed one run off the loop that read and wrote before a slow
+// hand-over came.
 func TestAFirstLoadOrARefreshSyncsTheDsbootNamesOnTheLoop(t *testing.T) {
 	const params = `servers="alpha" signers="alpha" nsmgmt="agent" parentsync="agent" pubcds`
-	const holdFor = 300 * time.Millisecond
 	for _, tc := range []struct {
 		name string
 		// offLoop readies the zones, and is what runs off the loop
@@ -1119,20 +1121,25 @@ func TestAFirstLoadOrARefreshSyncsTheDsbootNamesOnTheLoop(t *testing.T) {
 			}
 			offLoop := tc.offLoop(d)
 
-			read, handedOver := make(chan struct{}), make(chan struct{})
-			var first atomic.Bool
+			var synced atomic.Bool
 			hook := func(z string) {
-				if z != zone || !first.CompareAndSwap(false, true) {
-					return
-				}
-				close(read)
-				select {
-				case <-handedOver:
-				case <-time.After(holdFor):
+				if z == zone {
+					synced.Store(true)
 				}
 			}
 			dsbootSyncRead.Store(&hook)
 			t.Cleanup(func() { dsbootSyncRead.Store(nil) }) // after the loop stops
+
+			ran := make(chan struct{})
+			go func() { defer close(ran); offLoop() }()
+			select {
+			case <-ran:
+			case <-time.After(10 * time.Second):
+				t.Fatal("what runs off the loop waited for the loop")
+			}
+			if synced.Load() {
+				t.Fatal("the sync ran off the loop")
+			}
 
 			// unbuffered: a send is taken when the loop is done with what
 			// came before it
@@ -1141,21 +1148,13 @@ func TestAFirstLoadOrARefreshSyncsTheDsbootNamesOnTheLoop(t *testing.T) {
 			done := make(chan struct{})
 			go func() { defer close(done); CombinerMsgHandler(ctx, d.conf, msgQs, nil, nil) }()
 			t.Cleanup(func() { cancel(); <-done })
+			waitUntil(t, "the loop did not run the sync posted", synced.Load)
 
-			ran := make(chan struct{})
-			go func() { defer close(ran); offLoop() }()
-			select {
-			case <-read:
-			case <-time.After(10 * time.Second):
-				t.Fatal("no sync read the zone")
-			}
 			h := handoverFor(t, zone, d.records(params)...)
 			h.Step, h.Sets.Pubcds = 2, false
 			msgQs.Msg <- &AgentMsgPostPlus{AgentMsgPost: AgentMsgPost{MessageType: AgentMsgNotify, OriginatorID: consentAgent, DeliveredBy: consentAgent,
 				Zone: ZoneName(zone), DistributionID: nextDistributionID(), Acting: h}}
 			msgQs.Beat <- nil
-			close(handedOver)
-			<-ran
 			if held, ok := actingHeld.Load().get(zone); !ok || held.handover.Step != 2 {
 				t.Fatalf("the hand-over was not taken: %+v", held.handover)
 			}
