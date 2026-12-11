@@ -1213,6 +1213,92 @@ func TestATruncatedDSReplyIsNotReadAsNoDS(t *testing.T) {
 	}
 }
 
+// nsTruncatingParent serves zone's NS RRset, ns, over UDP truncated with none of
+// it, and over TCP whole, or truncated again when tcpTruncated. Its DS RRset, ds,
+// is whole over either, a NODATA with the parent's SOA when ds is empty.
+func nsTruncatingParent(t *testing.T, zone string, ns, ds []string, tcpTruncated bool) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	pc, err := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", port))
+	if err != nil {
+		ln.Close()
+		t.Fatalf("listen udp on the tcp port: %v", err)
+	}
+	rr := func(s string) dns.RR {
+		got, err := dns.NewRR(s)
+		if err != nil {
+			t.Error(err)
+		}
+		return got
+	}
+	serve := func(overTCP bool) dns.HandlerFunc {
+		return func(w dns.ResponseWriter, q *dns.Msg) {
+			m := new(dns.Msg)
+			m.SetReply(q)
+			switch {
+			case q.Question[0].Qtype == dns.TypeDS:
+				m.Authoritative = true
+				for _, one := range ds {
+					m.Answer = append(m.Answer, rr(zone+" 600 IN DS "+one))
+				}
+				if len(ds) == 0 {
+					m.Ns = []dns.RR{rr("remove.example. 300 IN SOA ns. hostmaster. 1 1 1 1 1")}
+				}
+			case !overTCP || tcpTruncated:
+				m.Truncated = true
+			default:
+				for _, name := range ns {
+					m.Ns = append(m.Ns, rr(zone+" 300 IN NS "+name))
+				}
+			}
+			_ = w.WriteMsg(m)
+		}
+	}
+	var started sync.WaitGroup
+	started.Add(2)
+	tcpSrv := &dns.Server{Listener: ln, Handler: serve(true), NotifyStartedFunc: started.Done}
+	udpSrv := &dns.Server{PacketConn: pc, Handler: serve(false), NotifyStartedFunc: started.Done}
+	go func() { _ = tcpSrv.ActivateAndServe() }()
+	go func() { _ = udpSrv.ActivateAndServe() }()
+	started.Wait()
+	t.Cleanup(func() { _ = tcpSrv.Shutdown(); _ = udpSrv.Shutdown() })
+	return ln.Addr().String()
+}
+
+// An NS reply truncated over UDP is asked again over TCP: read as whole, the
+// truncated reply held none of the NS RRset, and the server was passed over
+// while another told the leaver's name gone. Truncated over TCP as well, the
+// server has not told its NS RRset, and a DS it serves is still read
+// (CodeRabbit 4872521818 on #373).
+func TestATruncatedNSReplyIsNotReadAsNoNS(t *testing.T) {
+	const zone = "nstc.remove.example."
+	const leaver = "2 15 2 " + "bb00000000000000000000000000000000000000000000000000000000000000"
+	ask := func(server string, rrtype uint16) ([]dns.RR, error) { return askParent(zone, server, rrtype) }
+
+	dropped := nsTruncatingParent(t, zone, []string{"ns1.a.example."}, nil, false)
+	names := nsTruncatingParent(t, zone, []string{"ns1.a.example.", "ns1.n.example."}, nil, false)
+	seen, err := parentAtEveryServer([]string{dropped, names}, ask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(seen.ns, "ns1.n.example.") || len(seen.each) != 2 || !seen.dsTold {
+		t.Errorf("the NS over TCP: %v, %d servers, told %v; want the leaver's name, both servers, told", seen.ns, len(seen.each), seen.dsTold)
+	}
+
+	silent := nsTruncatingParent(t, zone, []string{"ns1.a.example.", "ns1.n.example."}, []string{leaver}, true)
+	seen, err = parentAtEveryServer([]string{dropped, silent}, ask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seen.each) != 2 || !seen.each[1].noNS || seen.each[1].noDS || !slices.Contains(seen.ds, 2) {
+		t.Errorf("truncated over TCP as well: each %+v, DS %v; want that server's NS not told and its DS read", seen.each, seen.ds)
+	}
+}
+
 // The parent lowers the DS TTL while the leaver's DS is still served: what it
 // gave before can be held for the longer one from the look that saw it lowered.
 func TestALoweredDSTTLCountsUntilWhatItGaveHasRunOut(t *testing.T) {

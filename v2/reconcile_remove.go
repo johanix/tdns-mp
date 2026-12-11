@@ -485,12 +485,60 @@ var parentAsk = askParent
 // askParent asks one parent server for the zone's RRset of rrtype, as a look
 // asks it. The DS goes by askParentDS, over TCP when the reply is truncated:
 // what a truncated reply leaves out says nothing of the DS, and a server whose
-// reply is truncated there as well has not told it.
+// reply is truncated there as well has not told it. So does the NS RRset, by
+// askParentNS.
 func askParent(zone, server string, rrtype uint16) ([]dns.RR, error) {
-	if rrtype == dns.TypeDS {
+	switch rrtype {
+	case dns.TypeDS:
 		return askParentDS(zone, server)
+	case dns.TypeNS:
+		return askParentNS(zone, server)
 	}
 	return tdns.AuthQuery(zone, server, rrtype)
+}
+
+// askParentNS asks one parent server for the zone's NS RRset, read as
+// tdns.AuthQuery reads it, over TCP when the reply is truncated: tdns.AuthQuery
+// reads a truncated reply as whole, and one that holds none of the NS RRset, or
+// a part of it, would tell that the parent does not name what it left out. A
+// reply truncated over TCP as well is an error: the server has not told its NS
+// RRset (CodeRabbit 4872521818 on #373).
+func askParentNS(zone, server string) ([]dns.RR, error) {
+	m := new(dns.Msg)
+	m.SetQuestion(zone, dns.TypeNS)
+	ctx, cancel := context.WithTimeout(context.Background(), parentDSAskBound) // the DS query's bound, a retry over TCP included
+	defer cancel()
+	res, err := exchangeServing(ctx, m, server)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", server, err)
+	}
+	if res.Rcode != dns.RcodeSuccess {
+		return nil, fmt.Errorf("%s: %s NS: %s", server, zone, dns.RcodeToString[res.Rcode])
+	}
+	var rrs []dns.RR
+	if len(res.Answer) > 0 {
+		for _, rr := range res.Answer {
+			switch rr.Header().Rrtype {
+			case dns.TypeNS:
+				rrs = append(rrs, rr)
+			case dns.TypeRRSIG:
+			default:
+				return nil, fmt.Errorf("%s: an answer that is not NS: %s", server, rr)
+			}
+		}
+		return rrs, nil
+	}
+	for _, section := range [][]dns.RR{res.Ns, res.Extra} {
+		for _, rr := range section {
+			if rr.Header().Rrtype == dns.TypeNS && rr.Header().Name == zone {
+				rrs = append(rrs, rr)
+			}
+		}
+		if len(rrs) > 0 {
+			break
+		}
+	}
+	return rrs, nil
 }
 
 // parentAtEveryServer is parentSeen from asking each of servers. A server tells
