@@ -189,7 +189,8 @@ func reportCliConfig(cv CoordinatedValues, l fsLayout, w io.Writer) {
 // when all is set.
 func entryLines(want cliEntry, have tdnscli.ApiDetails, all bool) []string {
 	var out []string
-	if all || !strings.EqualFold(have.Role, want.Name) {
+	// Exact, as tdns looks the role up (roleToClientKey[e.Role]).
+	if all || have.Role != want.Name {
 		out = append(out, "      role:     "+want.Name+differs(have.Role, want.Name))
 	}
 	if all || have.BaseURL != want.BaseURL {
