@@ -162,11 +162,13 @@ func readExistingCoordinated(l fsLayout) (CoordinatedValues, error) {
 	}
 	if seeds.apiAddr != "" {
 		// The agent's apiserver address is a bind target → InternalIP.
-		cv.Global.InternalIP = hostOnly(seeds.apiAddr)
+		// Canonical, as the interview gives it: the agent's NOTIFY
+		// address below is compared in that form.
+		cv.Global.InternalIP = canonicalIP(hostOnly(seeds.apiAddr))
 	}
 	if net.ParseIP(seeds.publicIP) != nil {
 		// The address the agent publishes to peers → PublicIP.
-		cv.Global.PublicIP = seeds.publicIP
+		cv.Global.PublicIP = canonicalIP(seeds.publicIP)
 	}
 	cv.Signer.Secondaries = signerSecondaries(signerNotify, cv)
 	return cv, nil
@@ -174,11 +176,13 @@ func readExistingCoordinated(l fsLayout) (CoordinatedValues, error) {
 
 // signerSecondaries returns the downstream secondaries among the signer's
 // mpzone NOTIFY targets: every one but the agent, which configure adds
-// itself. An address that is not IP:port (a hand edit) is left out, and
-// so dropped by the next apply, which the preview shows.
+// itself. Both sides are compared in the one form hostPortAddr gives, so
+// an IP written another way ("2001:DB8::5") is still the agent. An
+// address that is not IP:port (a hand edit) is left out, and so dropped
+// by the next apply, which the preview shows.
 func signerSecondaries(notify []string, cv CoordinatedValues) []string {
 	internal := OrDefault(cv.Global.InternalIP, defaultInternalIP)
-	agent := net.JoinHostPort(internal, strconv.Itoa(cv.Ports.withDefaults().AgentDns))
+	agent := hostPortAddr(internal, cv.Ports.withDefaults().AgentDns)
 	var out []string
 	for _, n := range notify {
 		addr, err := secondaryAddr(n)

@@ -33,6 +33,9 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		auditor bool
+		// internalIP is the answer at the internal IP prompt ("": the
+		// default, 127.0.0.1), wantInternal the form configure writes.
+		internalIP, wantInternal string
 		// ports are the answers from the port-53 question to the port
 		// layout's last yes.
 		ports           []string
@@ -59,10 +62,10 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 			name:    "ports changed, the signer on 53, two secondaries",
 			auditor: true,
 			ports: []string{
-				"y",                             // signer on 53
-				"192.0.2.7 [2001:db8::53]:5353", // downstream secondaries
-				"n",                             // the layout: change it
-				"53", "8153", "7153",            // signer DNS (53 refused), management API
+				"y",                            // signer on 53
+				"192.0.2.7 198.51.100.53:5353", // downstream secondaries
+				"n",                            // the layout: change it
+				"53", "8153", "7153",           // signer DNS (53 refused), management API
 				"", "", // combiner: the defaults
 				"8154", "", "9154", // agent DNS, management API, sync API
 				"", "", "9156", // auditor DNS, management API, sync API
@@ -71,7 +74,23 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 			},
 			want: PortLayout{SignerDns: 8153, SignerApi: 7153, SignerPort53: true, CombinerDns: 8055, CombinerApi: 7055,
 				AgentDns: 8154, AgentApi: 7054, AgentSyncApi: 9154, AuditorDns: 8056, AuditorApi: 7056, AuditorSyncApi: 9156},
-			wantSecondaries: []string{"192.0.2.7:53", "[2001:db8::53]:5353"},
+			wantSecondaries: []string{"192.0.2.7:53", "198.51.100.53:5353"},
+		},
+		{
+			// Typed in another form than net.IP prints, the internal IP
+			// is written in that form, so a re-run reads the agent's
+			// NOTIFY entry back as the agent, not as a secondary.
+			name:         "an IPv6 internal IP in uppercase, two secondaries",
+			auditor:      true,
+			internalIP:   "2001:DB8::5",
+			wantInternal: "2001:db8::5",
+			ports: []string{
+				"",                                   // signer on 53: no
+				"[2001:DB8::53]:5353 2001:db8:0::54", // downstream secondaries
+				"",                                   // the layout: yes
+			},
+			want:            defaults,
+			wantSecondaries: []string{"[2001:db8::53]:5353", "[2001:db8::54]:53"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -81,7 +100,7 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 				filepath.Join(root, "keys"),  // keys directory
 				filepath.Join(root, "certs"), // certs directory
 				"203.0.113.5",                // public IP
-				"",                           // internal IP: the default, 127.0.0.1
+				tc.internalIP,                // internal IP
 				"agent.alpha.example",        // configure makes it an FQDN
 				"signer.alpha.example.",
 				"combiner.alpha.example.",
@@ -101,6 +120,10 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 			if !strings.Contains(out, "\nDone.") {
 				t.Fatalf("configure did not finish:\n%s", out)
 			}
+			if !strings.Contains(out, "(zone file "+l.exampleZoneFile()+",") {
+				t.Errorf("the example zone line does not name %s:\n%s", l.exampleZoneFile(), out)
+			}
+			internal := OrDefault(tc.wantInternal, "127.0.0.1")
 
 			paths := []string{l.mpagent(), l.mpsigner(), l.mpcombiner(), l.mpcli()}
 			if tc.auditor {
@@ -122,12 +145,12 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 					loadDaemonConfig(t, path)
 				}
 			}
-			has53 := listensOn(t, signer, "127.0.0.1:53")
+			has53 := listensOn(t, signer, net.JoinHostPort(internal, "53"))
 			if has53 != tc.want.SignerPort53 {
 				t.Errorf("the signer listens on %v: port 53 %v, want %v", signer.Listeners.Addresses, has53, tc.want.SignerPort53)
 			}
 			_, notify := zonePeers(t, signer, exampleZone)
-			wantNotify := append([]string{net.JoinHostPort("127.0.0.1", strconv.Itoa(tc.want.AgentDns))}, tc.wantSecondaries...)
+			wantNotify := append([]string{net.JoinHostPort(internal, strconv.Itoa(tc.want.AgentDns))}, tc.wantSecondaries...)
 			if !slices.Equal(notify, wantNotify) {
 				t.Errorf("the signer notifies %v, want %v", notify, wantNotify)
 			}
@@ -140,7 +163,7 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 				wantAuditor = "auditor.alpha.example."
 			}
 			if cv.Agent.Identity != "agent.alpha.example." || cv.Auditor.Identity != wantAuditor ||
-				cv.Global.PublicIP != "203.0.113.5" || cv.Global.InternalIP != "127.0.0.1" {
+				cv.Global.PublicIP != "203.0.113.5" || cv.Global.InternalIP != internal {
 				t.Errorf("configure wrote %+v, not what it was told", cv)
 			}
 			// What a config without an auditor reads back for the auditor's

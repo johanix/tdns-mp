@@ -212,6 +212,10 @@ func isIPv6(ip string) bool {
 }
 
 func makeRenderCtx(cv CoordinatedValues, l fsLayout) renderCtx {
+	// One form for each address, as the interview and a re-run give it,
+	// also for a caller that did not interview.
+	cv.Global.InternalIP = canonicalIP(cv.Global.InternalIP)
+	cv.Global.PublicIP = canonicalIP(cv.Global.PublicIP)
 	internal := cv.Global.InternalIP
 	hpInternal := func(port int) string {
 		return net.JoinHostPort(internal, strconv.Itoa(port))
@@ -308,6 +312,9 @@ func renderAllIn(cv CoordinatedValues, l fsLayout) (map[string]string, error) {
 	// The interview refuses a layout with a port used twice; so does
 	// this, for a caller that did not interview.
 	if err := cv.Ports.withDefaults().check(cv.Auditor.Identity != ""); err != nil {
+		return nil, err
+	}
+	if err := secondariesError(cv); err != nil {
 		return nil, err
 	}
 	ctx := makeRenderCtx(cv, l)

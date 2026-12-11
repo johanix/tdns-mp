@@ -429,9 +429,9 @@ func TestRenderedConfigsLoad(t *testing.T) {
 	}{
 		{"ipv4 with auditor", "127.0.0.1", "203.0.113.5", true, false, nil},
 		{"ipv4 without auditor, signer on 53", "192.0.2.5", "203.0.113.5", false, true, nil},
-		{"ipv6 with auditor, signer on 53", "::1", "2001:db8::5", true, true, nil},
+		{"ipv6 with auditor, signer on 53, a secondary", "::1", "2001:db8::5", true, true, []string{"[2001:db8::53]:53"}},
 		{"ipv4, two secondaries, one of them on the internal address", "192.0.2.5", "203.0.113.5", false, false,
-			[]string{"198.51.100.7:53", "192.0.2.5:5353", "[2001:db8::53]:53"}},
+			[]string{"198.51.100.7:53", "192.0.2.5:5353"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()

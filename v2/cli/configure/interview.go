@@ -36,20 +36,20 @@ const (
 // runInterview walks the minimum prompt set. `current` seeds
 // defaults; on first run pass a zero CoordinatedValues. It fails only
 // when the input closes while the port layout is invalid.
-func runInterview(p *Prompter, current CoordinatedValues) (CoordinatedValues, error) {
+func runInterview(p *Prompter, current CoordinatedValues, l fsLayout) (CoordinatedValues, error) {
 	out := current
 
 	fmt.Fprintln(p.Out, "\n=== Global ===")
 	out.Global.KeysDir = p.Ask("keys directory", OrDefault(current.Global.KeysDir, defaultKeysDir), AbsDir)
 	out.Global.CertsDir = p.Ask("certs directory", OrDefault(current.Global.CertsDir, defaultCertsDir), AbsDir)
-	out.Global.PublicIP = p.Ask("public IP (advertised to peers, in TLS certs and in the example zone)", OrDefault(current.Global.PublicIP, defaultPublicIP), ipLiteral)
+	out.Global.PublicIP = askIP(p, "public IP (advertised to peers, in TLS certs and in the example zone)", OrDefault(current.Global.PublicIP, defaultPublicIP))
 
 	// InternalIP is what each role binds and what the roles dial each other on.
 	// On a same-host deployment 127.0.0.1 is correct; on AWS EC2 / multi-host
 	// setups the operator must supply a private IP that is actually on the
 	// local interface (the public IP often is not).
 	internalSeed := OrDefault(current.Global.InternalIP, defaultInternalIP)
-	out.Global.InternalIP = p.Ask("internal IP (bind address + inter-role dial target; 127.0.0.1 for single-host)", internalSeed, ipLiteral)
+	out.Global.InternalIP = askIP(p, "internal IP (bind address + inter-role dial target; 127.0.0.1 for single-host)", internalSeed)
 
 	fmt.Fprintln(p.Out, "\n=== Identities ===")
 	out.Agent.Identity = p.AskIdentity("agent identity", current.Agent.Identity)
@@ -66,6 +66,11 @@ func runInterview(p *Prompter, current CoordinatedValues) (CoordinatedValues, er
 		out.Auditor.Identity = p.AskIdentity("auditor identity", current.Auditor.Identity)
 	} else {
 		out.Auditor.Identity = ""
+		if current.Auditor.Identity != "" {
+			// configure neither writes nor removes it, and reads it
+			// back: the next run offers the auditor again.
+			fmt.Fprintf(p.Out, "  note: %s stays on disk, unchanged and no longer checked against the port layout; remove it to drop the auditor for good, or the next run offers it again\n", l.mpauditor())
+		}
 	}
 
 	// The agent has an auto-created zone (the agent identity itself, e.g.
@@ -89,15 +94,21 @@ func runInterview(p *Prompter, current CoordinatedValues) (CoordinatedValues, er
 	// public when the signer serves no DNS on port 53: configure renders
 	// them into the signer's config and reads them back on a re-run, so a
 	// re-run keeps them.
-	secSeed := strings.Join(current.Signer.Secondaries, " ")
-	secAns := p.Ask(`downstream secondaries of tdns-mpsigner (IP or IP:port of each nameserver that transfers the signed zones and gets the signer's NOTIFYs; port 53 if none; whitespace-separated; "-" for none)`, secSeed, secondaryList)
+	secSeed := strings.Join(usableSecondaries(p.Out, current.Signer.Secondaries, out), " ")
+	secAns := p.Ask(`downstream secondaries of tdns-mpsigner (IP or IP:port of each nameserver that transfers the signed zones and gets the signer's NOTIFYs; port 53 if none; whitespace-separated; "-" for none)`, secSeed, secondaryListFor(out))
 	out.Signer.Secondaries = parseSecondaryList(secAns)
 
 	fmt.Fprintf(p.Out, "\nExample zone: %s, this provider's label %q\n  (zone file %s, written only if absent)\n",
-		exampleZone, providerLabel(out.Agent.Identity), defaultLayout.exampleZoneFile())
+		exampleZone, providerLabel(out.Agent.Identity), l.exampleZoneFile())
 	for {
 		showPortTable(p.Out, out.Ports, withAuditor)
-		if err := out.Ports.check(withAuditor); err != nil {
+		// A port changed here may make a downstream secondary the
+		// agent's or the signer's own address.
+		err := out.Ports.check(withAuditor)
+		if err == nil {
+			err = secondariesError(out)
+		}
+		if err != nil {
 			if p.closed {
 				return out, fmt.Errorf("input closed with the port layout invalid: %w", err)
 			}
@@ -138,6 +149,9 @@ func fqdnList(s string) error {
 func nsNameError(tok string) error {
 	if isIPLiteral(tok) {
 		return fmt.Errorf("%q is an IP address; NS records name hosts (e.g. ns1.example.net.)", tok)
+	}
+	if dns.Fqdn(tok) == "." {
+		return fmt.Errorf("%q is the root, not a host; NS records name hosts (e.g. ns1.example.net.)", tok)
 	}
 	// dns.IsDomainName accepts both fqdn and partial; we only need a
 	// coarse check that it is not garbage.
@@ -254,7 +268,85 @@ func secondaryAddr(tok string) (string, error) {
 	if portNumber(port) != nil {
 		return "", fmt.Errorf("%q: %q is not a port number (1-65535)", tok, port)
 	}
-	return net.JoinHostPort(ip.String(), port), nil
+	n, _ := strconv.Atoi(port)
+	return hostPortAddr(ip.String(), n), nil
+}
+
+// hostPortAddr is the address of host, an IP address, on port, in the one
+// form configure writes and compares: the IP as canonicalIP gives it,
+// "2001:db8::5" for "2001:DB8::5", and the port without leading zeros.
+func hostPortAddr(host string, port int) string {
+	return net.JoinHostPort(canonicalIP(host), strconv.Itoa(port))
+}
+
+// secondaryError says why addr, a downstream secondary as secondaryAddr
+// gives it, cannot be one of the signer that cv configures, or returns nil.
+// The signer's DNS service listens on the wildcard of the internal IP's
+// address family only (makeRenderCtx), so a secondary of the other family
+// could not transfer the zones from it. The agent's NOTIFY address and the
+// signer's own are no downstream secondaries: configure notifies the agent
+// itself, and a signer that notified itself would serve no one.
+func secondaryError(addr string, cv CoordinatedValues) error {
+	internal := canonicalIP(OrDefault(cv.Global.InternalIP, defaultInternalIP))
+	ports := cv.Ports.withDefaults()
+	if isIPv6(hostOnly(addr)) != isIPv6(internal) {
+		family, wildcard, other := "IPv4", "0.0.0.0", "IPv6"
+		if isIPv6(internal) {
+			family, wildcard, other = "IPv6", "::", "IPv4"
+		}
+		return fmt.Errorf("downstream secondary %s is %s, but tdns-mpsigner listens on %s, %s only (the family of the internal IP %s): the secondary could not transfer the zones from it", addr, other, wildcard, family, internal)
+	}
+	switch {
+	case addr == hostPortAddr(internal, ports.AgentDns):
+		return fmt.Errorf("downstream secondary %s is tdns-mpagent's DNS address (internal IP, agent DNS port), which the signer notifies already; a secondary is another nameserver", addr)
+	case addr == hostPortAddr(internal, ports.SignerDns),
+		ports.SignerPort53 && addr == hostPortAddr(internal, signerDns53Port):
+		return fmt.Errorf("downstream secondary %s is tdns-mpsigner's own DNS address (internal IP, signer DNS port); a secondary is another nameserver", addr)
+	}
+	return nil
+}
+
+// secondariesError is secondaryError for the first of cv's secondaries
+// that cannot be one, or nil.
+func secondariesError(cv CoordinatedValues) error {
+	for _, a := range cv.Signer.Secondaries {
+		if err := secondaryError(a, cv); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// usableSecondaries returns the secondaries that can be ones of the signer
+// cv configures, and says in one line each which it dropped and why. Kept
+// as the default, such a secondary would be refused on every Enter (the
+// internal IP's family changed, say).
+func usableSecondaries(w io.Writer, secondaries []string, cv CoordinatedValues) []string {
+	var keep []string
+	for _, a := range secondaries {
+		if err := secondaryError(a, cv); err != nil {
+			fmt.Fprintf(w, "  not offered as a downstream secondary: %v\n", err)
+			continue
+		}
+		keep = append(keep, a)
+	}
+	return keep
+}
+
+// secondaryListFor is secondaryList for the signer that cv configures:
+// each secondary must also pass secondaryError.
+func secondaryListFor(cv CoordinatedValues) Validator {
+	return func(s string) error {
+		if err := secondaryList(s); err != nil {
+			return err
+		}
+		for _, a := range parseSecondaryList(s) {
+			if err := secondaryError(a, cv); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 }
 
 // secondaryList accepts whitespace-separated IP or IP:port tokens, or
@@ -305,4 +397,27 @@ func ipLiteral(s string) error {
 		return fmt.Errorf("%q is not an IP literal (hostnames not accepted here)", s)
 	}
 	return nil
+}
+
+// askIP asks for an IP address and returns it as canonicalIP gives it,
+// saying so when that is not how it was typed: the address is written into
+// the configs and compared with what a re-run reads back, so it has one
+// form.
+func askIP(p *Prompter, label, dflt string) string {
+	raw := p.Ask(label, canonicalIP(dflt), ipLiteral)
+	ip := canonicalIP(raw)
+	if ip != raw {
+		fmt.Fprintf(p.Out, "  using %s\n", ip)
+	}
+	return ip
+}
+
+// canonicalIP returns s, an IP address, in the form net.IP prints it
+// ("2001:db8::5" for "2001:DB8::5", "::1" for "0:0:0:0:0:0:0:1"), and
+// anything else as it is.
+func canonicalIP(s string) string {
+	if ip := net.ParseIP(s); ip != nil {
+		return ip.String()
+	}
+	return s
 }

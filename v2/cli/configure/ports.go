@@ -122,13 +122,13 @@ func portNumber(s string) error {
 }
 
 // signerDnsPort accepts a port number other than 53: whether the signer
-// serves port 53 is the port-53 question's, asked next.
+// serves port 53 is the port-53 question's, asked after the ports.
 func signerDnsPort(s string) error {
 	if err := portNumber(s); err != nil {
 		return err
 	}
 	if n, _ := strconv.Atoi(s); n == signerDns53Port {
-		return fmt.Errorf("port 53 is the next question's (should tdns-mpsigner also serve DNS on port 53?); give the signer a port of its own here")
+		return fmt.Errorf("port 53 is the port-53 question's, asked after the ports (should tdns-mpsigner also serve DNS on port 53?); give the signer a port of its own here")
 	}
 	return nil
 }
