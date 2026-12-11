@@ -6,6 +6,7 @@ package tdnsmp
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"slices"
 	"strings"
@@ -97,6 +98,20 @@ func TestParentPublishDelayHasADefaultAndRefusesANegative(t *testing.T) {
 	mp.Transitions.ParentPublishDelay = -1
 	if err := ValidateTransitions(mp); err == nil || !strings.Contains(err.Error(), "parent-publish-delay") {
 		t.Errorf("a negative: %v", err)
+	}
+	// one that a TTL added to would wrap negative, the wait ending at once
+	// (CodeRabbit 4872521886 on #373); the largest TTL is taken
+	wraps, largest := int64(9223372036), int64(math.MaxUint32)
+	mp.Transitions.ParentPublishDelay = int(wraps)
+	if err := ValidateTransitions(mp); err == nil || !strings.Contains(err.Error(), "parent-publish-delay") {
+		t.Errorf("a delay that overflows with a TTL: %v", err)
+	}
+	mp.Transitions.ParentPublishDelay = int(largest)
+	if err := ValidateTransitions(mp); err != nil {
+		t.Errorf("the largest TTL is refused: %v", err)
+	}
+	if sum := time.Duration(math.MaxUint32)*time.Second + parentPublishDelayFor(mp); sum <= 0 {
+		t.Errorf("the largest TTL and the largest delay wrap: %s", sum)
 	}
 }
 
