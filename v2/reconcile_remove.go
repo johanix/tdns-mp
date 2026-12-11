@@ -659,8 +659,9 @@ var parentLookGo = func(look func()) { go look() }
 // has found out yet. A look is asked when the last is older than
 // parentLookEvery; its answer brings a turn. A look that tells only one RRset
 // moves that one on from a look that told both; before any such look it has found
-// nothing out, as an RRset not told would read as empty. A look whose book is
-// gone when it ends, its transition done, is dropped: it is not the next one's.
+// nothing out, as an RRset not told would read as empty, though a DS it saw
+// served is kept for the first that counts (unread). A look whose book is gone
+// when it ends, its transition done, is dropped: it is not the next one's.
 func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 	rb := &conf.InternalMp.reconciles
 	key := canonicalName(zone)
@@ -684,11 +685,25 @@ func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 			lowered := false
 			read := err == nil || (len(got.each) > 0 && !zr.parent.at.IsZero())
 			if read {
+				last := zr.parent
+				if last.at.IsZero() {
+					last = zr.unread
+				}
 				got.keepUntold(zr.parent)
 				got.at = time.Now()
-				got.after(zr.parent)
+				got.after(last)
 				lowered = !got.nsHeldTo.Equal(zr.parent.nsHeldTo) || !got.dsHeldTo.Equal(zr.parent.dsHeldTo)
 				zr.parent = got
+			} else if len(got.dsRRs) > 0 {
+				// a DS a look saw served before the first look that counts stays
+				// seen, with its TTL: the first that counts may find it gone, and
+				// it would read as never there (CodeRabbit 4872521826 on #373)
+				for _, ds := range got.dsRRs {
+					if !slices.ContainsFunc(zr.unread.dsEver, func(held *dns.DS) bool { return dns.IsDuplicate(held, ds) }) {
+						zr.unread.dsEver = append(slices.Clip(zr.unread.dsEver), ds)
+					}
+				}
+				zr.unread.dsTTL, zr.unread.dsServed = max(zr.unread.dsTTL, got.dsTTL), true
 			}
 			rb.mu.Unlock()
 			if lowered {
