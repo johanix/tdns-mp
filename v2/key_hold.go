@@ -42,6 +42,10 @@ import (
 // The held sync is owed, and asked for when the hold ends: when the last
 // poll of the zone's key ends (keyPollEnded), when the key is retired to one,
 // and from the 30 s ticker (retestKeyHolds).
+//
+// All of that is for the UPDATE. A NOTIFY needs no key, so a parent that takes
+// one is told by it, alone, while the hold stands (sendDelegationSync, decision
+// 110).
 
 // trustWord is a key the parent said it trusts, and the lead that heard it.
 type trustWord struct {
@@ -702,17 +706,26 @@ func (conf *Config) zoneKeyLine(ctx context.Context, zone ZoneName) string {
 // bootstrapped: it marks the sync owed for the key, logs why (when the reason
 // is new, and then once an hour), and reports that nothing is to be sent. The
 // syncher calls it after the hold for the catch-up, in both arms; the
-// explicit arm answers its caller at once. Never waits.
+// explicit arm answers its caller at once. Never waits. A parent that takes a
+// NOTIFY holds nothing: that sync needs no key (sendDelegationSync).
 func (conf *Config) holdForZoneKey(ctx context.Context, ds tdns.DelegationSyncRequest) (held bool, why string) {
 	if !mpLeaderSync(conf, ds) {
 		return false, ""
 	}
 	zone := ZoneName(ds.ZoneName)
-	uses, why := conf.keyHold(ctx, zone)
-	if uses && why == "" && !conf.signingKeyCached(zone) {
-		why = "signing key differs"
-	}
+	why = conf.syncKeyHold(ctx, zone)
 	if why == "" {
+		return false, ""
+	}
+	if parentNotifyTarget(ctx, conf, ds.ZoneData) != nil {
+		if conf.InternalMp.reconciles.sayOnce(canonicalName(string(zone)), "notify passes the key's hold "+why) {
+			lgAgent.Info("an UPDATE waits for the zone's SIG(0) key; the sync goes by NOTIFY, which needs no key", "zone", zone, "reason", why)
+		}
+		return false, ""
+	}
+	// That look asks the parent, and the hold can end during it. A release then
+	// finds nothing owed, so read the hold again before owing the sync.
+	if why = conf.syncKeyHold(ctx, zone); why == "" {
 		return false, ""
 	}
 	conf.oweSyncForKey(zone)
@@ -747,6 +760,97 @@ func (conf *Config) oweSyncForKey(zone ZoneName) {
 	b.owed[canonZone(zone)] = true
 }
 
+// syncKeyHold says why an UPDATE of the leader's waits for the zone's key, or
+// "". Called on the syncher's goroutine only (signingKeyCached).
+func (conf *Config) syncKeyHold(ctx context.Context, zone ZoneName) string {
+	uses, why := conf.keyHold(ctx, zone)
+	if uses && why == "" && !conf.signingKeyCached(zone) {
+		why = "signing key differs"
+	}
+	return why
+}
+
+// parentNotifyTarget is where the parent takes a NOTIFY for the zone, in the
+// plan tdns's own walk of the schemes reads, so parentsync.schemes has its say:
+// nil if it offers none. A test stands in for it.
+var parentNotifyTarget = func(ctx context.Context, conf *Config, zd *tdns.ZoneData) *tdns.DsyncTarget {
+	if zd == nil || conf.Config == nil || conf.Config.Internal.ImrEngine == nil {
+		return nil
+	}
+	plan, err := zd.BuildParentSyncPlan(ctx, conf.zoneKeyDB(ZoneName(zd.ZoneName)), conf.Config.Internal.ImrEngine, tdns.SyncRoleChild)
+	if err != nil {
+		return nil
+	}
+	for _, cand := range plan.Candidates {
+		if cand.Scheme == "NOTIFY" {
+			return cand.Target
+		}
+	}
+	return nil
+}
+
+// sendDelegationSync is tdns's walk of the schemes. While the zone's key holds
+// an UPDATE, the only sync that passed the hold is a NOTIFY (holdForZoneKey),
+// and it goes alone: the walk would sign an UPDATE with that key first, and a
+// BADKEY starts a bootstrap of it. With no target now (the hold came after
+// holdForZoneKey, or this look failed) nothing goes: the sync fails, is asked
+// again, and holdForZoneKey decides again. A sync that trustBeforeSigning
+// refused is owed for the key instead, and its error says so (syncOwedForKey).
+func (conf *Config) sendDelegationSync(ctx context.Context, kdb *tdns.KeyDB, notifyq chan tdns.NotifyRequest, ds tdns.DelegationSyncRequest,
+	syncstate tdns.DelegationSyncStatus, imr *tdns.Imr) (string, uint8, tdns.UpdateResult, error) {
+	zd := ds.ZoneData
+	if !syncstate.InSync && mpLeaderSync(conf, ds) {
+		why := conf.syncKeyHold(ctx, ZoneName(ds.ZoneName))
+		// with several KEYs at the apex, only a key the parent trusts now
+		// signs an UPDATE (trustBeforeSigning); a NOTIFY needs none
+		var trustErr error
+		if why == "" {
+			if trustErr = conf.trustBeforeSigning(ctx, ds); trustErr != nil {
+				why = trustErr.Error()
+			}
+		}
+		if why != "" {
+			target := parentNotifyTarget(ctx, conf, zd)
+			if target == nil && trustErr != nil {
+				return "", 0, tdns.UpdateResult{}, fmt.Errorf("the zone's SIG(0) key holds an UPDATE (%w) and the parent gave no NOTIFY target", trustErr)
+			}
+			if target == nil {
+				return "", 0, tdns.UpdateResult{}, fmt.Errorf("the zone's SIG(0) key holds an UPDATE (%s) and the parent gave no NOTIFY target", why)
+			}
+			msg, rcode, err := zd.SyncZoneDelegationViaNotify(ctx, kdb, notifyq, syncstate, target)
+			return msg, rcode, tdns.UpdateResult{}, err
+		}
+	}
+	return zd.SyncZoneDelegation(ctx, kdb, notifyq, syncstate, imr)
+}
+
+// parentRefusesKey: the parent's last word on the key this agent holds as the
+// zone's is a refusal: which key, and the word. With several KEYs at the apex
+// that is this agent's one active key, the one the parent is asked about
+// (severalKEYsHold). It reads the keystore only.
+func (conf *Config) parentRefusesKey(zone ZoneName) (uint16, string, bool) {
+	kdb := conf.zoneKeyDB(zone)
+	if kdb == nil {
+		return 0, "", false
+	}
+	zk, err := readZoneKey(kdb, zone)
+	if err != nil {
+		return 0, "", false
+	}
+	key := zk.held
+	if zk.several() && len(zk.active) == 1 {
+		key = &zk.active[0]
+	}
+	if key == nil {
+		return 0, "", false
+	}
+	switch key.parentState {
+	case edns0.KeyStateRefused, edns0.KeyStateInvalid:
+		return key.keyid, edns0.KeyStateToString(key.parentState), true
+	}
+	return 0, "", false
+}
+
 // signingKeyCached: the key tdns signs the zone's UPDATE with, read through
 // its cache as tdns reads it (GetSig0Keys), is the zone's only active key. A
 // cache that still holds a retired key (tdns #943) is cleared once, and read
@@ -772,15 +876,20 @@ func (conf *Config) signingKeyCached(zone ZoneName) bool {
 }
 
 // releaseKeyHold asks for the sync held for the zone's key, when the key's
-// hold is over. The catch-up's hold, if any, keeps it owed. Called outside
-// every lock of the tracker's.
+// hold is over, or while it stands when that sync can go by NOTIFY
+// (owedSyncTakesNotify). The catch-up's hold, if any, keeps it owed. Called
+// outside every lock of the tracker's.
 func (conf *Config) releaseKeyHold(ctx context.Context, zone ZoneName) {
+	msg := "the zone's SIG(0) key is held and bootstrapped, asking for the sync that waited"
 	if why := conf.keyHoldReason(ctx, zone); why != "" {
-		return
+		if !conf.owedSyncTakesNotify(ctx, zone) {
+			return
+		}
+		msg = "the parent gives a NOTIFY target, which needs no key: asking for the sync that waited for the zone's SIG(0) key"
 	}
 	if t := conf.InternalMp.CatchUp; t != nil {
 		if t.releaseKeyOwed(zone) {
-			lgAgent.Info("the zone's SIG(0) key is held and bootstrapped, asking for the sync that waited", "zone", zone)
+			lgAgent.Info(msg, "zone", zone)
 			t.askOwed(ctx, zone)
 		}
 		return
@@ -792,9 +901,39 @@ func (conf *Config) releaseKeyHold(ctx context.Context, zone ZoneName) {
 	delete(b.owed, canonZone(zone))
 	b.mu.Unlock()
 	if owed {
-		lgAgent.Info("the zone's SIG(0) key is held and bootstrapped, asking for the sync that waited", "zone", zone)
+		lgAgent.Info(msg, "zone", zone)
 		conf.askOwedDelegationSync(ctx, zone)
 	}
+}
+
+// owedSyncTakesNotify: a sync is owed for the zone's key, and the parent gives
+// a NOTIFY target now. That sync needs no key (holdForZoneKey), though its own
+// look found no target, or failed, and nothing else looks again while the
+// key's hold stands: retestKeyHolds asks here every 30 s. With several KEYs at
+// the apex and one active, the parent's word at the send owes a sync too, one
+// that may have gone by NOTIFY (trustBeforeSigning); the owed mark cannot tell
+// the two apart, so there the sync waits for the hold to end, as it did.
+func (conf *Config) owedSyncTakesNotify(ctx context.Context, zone ZoneName) bool {
+	owed := slices.ContainsFunc(conf.InternalMp.CatchUp.keyOwedZones(), func(z ZoneName) bool {
+		return core.EqualNames(string(z), string(zone))
+	})
+	if !owed {
+		b := &conf.InternalMp.keyPolls
+		b.mu.Lock()
+		b.init()
+		owed = b.owed[canonZone(zone)]
+		b.mu.Unlock()
+	}
+	if !owed {
+		return false
+	}
+	if kdb := conf.zoneKeyDB(zone); kdb != nil {
+		if zk, err := readZoneKey(kdb, zone); err == nil && zk.several() && len(zk.active) == 1 {
+			return false
+		}
+	}
+	mpzd, ok := Zones.Get(string(zone))
+	return ok && mpzd != nil && parentNotifyTarget(ctx, conf, mpzd.ZoneData) != nil
 }
 
 // retestKeyHolds releases every key hold that is over: the backstop, from

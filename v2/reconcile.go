@@ -205,6 +205,7 @@ type heldStep struct {
 	InstrStep
 	sets Roles
 	at   time.Time
+	of   SerialDigest // the transition's: the active serial
 }
 
 // ttl is the TTL the step carries (InstrStep.TTL).
@@ -236,10 +237,15 @@ func (z *zoneSerials) stepHeldLocked() (heldStep, bool) {
 	if err != nil {
 		return heldStep{}, false
 	}
+	var of SerialDigest
+	if z.Active != nil {
+		of = z.Active.SerialDigest
+	}
 	return heldStep{
 		InstrStep: InstrStep{Number: z.Step, Of: z.StepOf, What: z.StepWhat, Sets: slices.Clone(z.Sets), Digest: digest, Taken: slices.Clone(z.Taken), TTL: z.StepTTL},
 		sets:      sets,
 		at:        z.StepAt,
+		of:        of,
 	}, true
 }
 
@@ -484,6 +490,10 @@ type zoneReconcile struct {
 	withdrawn map[string]bool      // by provider and type: the data engine says it is done
 	stepSync  bool                 // the step held asks the leader's sync (syncCauseFor)
 	syncAt    time.Time
+	watching  string          // the step held, while it watches the parent: its key (goOnPastParent)
+	watchedIn SerialDigest    // the transition that step is of
+	worded    map[string]bool // by wait (waitOf): the word was given here for its watch (unwatch)
+	warnedAt  time.Time
 }
 
 func (b *reconcileBook) zone(zone string) *zoneReconcile {
@@ -981,6 +991,9 @@ func (conf *Config) takeFrom(in reconcileInputs, st *toldStamp, why string) {
 	}
 	// the sync the step held here asked is not the step taken's own
 	conf.InternalMp.reconciles.stepTaken(canonicalName(in.name))
+	// a watch on the parent was the step before's: the step held notes its own
+	// when its wait is read, and until then a go-on is refused (goOnPastParent)
+	conf.InternalMp.reconciles.watches(canonicalName(in.name), "", SerialDigest{})
 	lg.Info("taking the zone's step from a member", "zone", in.name, "step", st.Step.Number, "member", st.identity, "why", why)
 	if mpzd, ok := Zones.Get(in.name); ok && mpzd != nil {
 		conf.onSetsChanged(mpzd, true)
@@ -1053,6 +1066,7 @@ func (conf *Config) transitionDone(zone string, serial uint32) {
 	lg.Info("transition done", "zone", zone, "serial", serial)
 	if conf.safeToRemove(zone) {
 		lg.Info("safe to remove", "zone", zone, "serial", serial)
+		conf.parentNow(zone) // the status says what the parent still names
 	}
 	if mpzd, ok := Zones.Get(zone); ok && mpzd != nil {
 		conf.onSetsChanged(mpzd, true)
