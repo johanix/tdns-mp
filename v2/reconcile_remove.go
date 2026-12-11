@@ -192,9 +192,18 @@ func (l leaver) steps(p planView) []plannedStep {
 		}
 	} else if l.signers {
 		// a signer that serves nothing leaves the confirmers at the first step,
-		// excused or not (design 5)
+		// excused or not (design 5): every such leaver at the first of their
+		// names steps, which is the reconciliation's first
+		quiet := []string{label}
+		for _, o := range leaversOf(p) {
+			if o.signers && !o.servers && o.Label != label {
+				quiet = append(quiet, o.Label)
+			}
+		}
 		names.sets = func(held Roles) Roles {
-			held.KeyConfirmers = withoutProvider(held.KeyConfirmers, label)
+			for _, q := range quiet {
+				held.KeyConfirmers = withoutProvider(held.KeyConfirmers, q)
+			}
 			return held
 		}
 	}
@@ -711,6 +720,16 @@ func (b *reconcileBook) passedLook(zone, wait string, byWord bool) {
 	zr.lookWord[wait] = byWord
 }
 
+// largestZoneNSTTL keeps the largest TTL of the zone's own NS RRset read in
+// the zone's transition, ttl among them, and returns it.
+func (b *reconcileBook) largestZoneNSTTL(zone string, ttl uint32) uint32 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	zr := b.zone(zone)
+	zr.zoneNSTTL = max(zr.zoneNSTTL, ttl)
+	return zr.zoneNSTTL
+}
+
 // forgetWait starts the zone's named wait over: what it counted from is no
 // longer so.
 func (b *reconcileBook) forgetWait(zone, wait string) {
@@ -840,7 +859,7 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 	if !ok && (!word || rb.unsure(key, wait)) {
 		conf.askStepSync(zone, "a removal's NS step")
 		rb.watches(key, step, in)
-		return "until the parent's NS RRset is known" + conf.parentRefusalNote(zone, id, step)
+		return "until the parent's NS RRset is known" + conf.parentRefusalNote(zone, id, step, in)
 	}
 	rm, _ := conf.InternalMp.Instructions.removal(zone, label, "")
 	var named []string
@@ -850,10 +869,12 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 		}
 	}
 	zoneNames, zoneTTL := zoneNSOf(zone)
+	// a resolver may hold the zone's NS RRset as served before: a lower TTL
+	// since shortens no wait
+	zoneTTL = rb.largestZoneNSTTL(key, zoneTTL)
 	if len(named) > 0 && !word {
 		conf.askStepSync(zone, "a removal's NS step")
-		rb.forgetWait(key, wait)
-		rb.watches(key, step, in)
+		rb.watchesAgain(key, step, in)
 		text := "until the parent no longer names " + strings.Join(named, ", ")
 		if !agentNS && slices.ContainsFunc(named, func(n string) bool { return slices.Contains(zoneNames, canonicalName(n)) }) {
 			text += " (the owner's NS RRset still names it)"
@@ -861,7 +882,7 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 		text += behindSaid(seen.behind(parentSeen.toldNS, func(one parentSeen) bool {
 			return slices.ContainsFunc(named, func(n string) bool { return slices.Contains(one.ns, canonicalName(n)) })
 		}))
-		return removalWaitSaid(conf, zone, id, "2 (its NS)", text+conf.parentRefusalNote(zone, id, step))
+		return removalWaitSaid(conf, zone, id, "2 (its NS)", text+conf.parentRefusalNote(zone, id, step, in))
 	}
 	rb.watches(key, "", SerialDigest{})
 	delay, largest := conf.delegationNotifyWait(zone)
@@ -878,6 +899,11 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 	}
 	if time.Now().Before(until) {
 		return removalWaitSaid(conf, zone, id, "2 (its NS)", "for the NS TTL until "+removalTime(until))
+	}
+	// a look from before the wait's end, kept while later ones fail, does not
+	// end it: the parent may serve the names again
+	if seen.at.Before(until) {
+		return removalWaitSaid(conf, zone, id, "2 (its NS)", "until a look at the parent after the NS TTL")
 	}
 	return ""
 }
@@ -927,7 +953,7 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	if !ok && (!word || rb.unsure(key, wait)) {
 		conf.askStepSync(zone, "a removal's DS step")
 		rb.watches(key, step, in)
-		return "until the parent's DS RRset is known" + conf.parentRefusalNote(zone, id, step)
+		return "until the parent's DS RRset is known" + conf.parentRefusalNote(zone, id, step, in)
 	}
 	theirs, keysHeld := leaverDS(conf, zone, id)
 	gone := func(one parentSeen) bool {
@@ -938,10 +964,9 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	}
 	if !word && !gone(seen) {
 		conf.askStepSync(zone, "a removal's DS step")
-		rb.forgetWait(key, wait)
-		rb.watches(key, step, in)
+		rb.watchesAgain(key, step, in)
 		text := behindSaid(seen.behind(parentSeen.toldDS, func(one parentSeen) bool { return !gone(one) }))
-		return removalWaitSaid(conf, zone, id, "3 (its DS)", "until the parent no longer serves its DS"+text+conf.parentRefusalNote(zone, id, step))
+		return removalWaitSaid(conf, zone, id, "3 (its DS)", "until the parent no longer serves its DS"+text+conf.parentRefusalNote(zone, id, step, in))
 	}
 	rb.watches(key, "", SerialDigest{})
 	ttl := removalTTLUnknown
@@ -976,6 +1001,9 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	}
 	if time.Now().Before(until) {
 		return removalWaitSaid(conf, zone, id, "3 (its DS)", said+" until "+removalTime(until))
+	}
+	if seen.at.Before(until) {
+		return removalWaitSaid(conf, zone, id, "3 (its DS)", "until a look at the parent after the DS and DNSKEY TTLs")
 	}
 	return ""
 }
@@ -1134,23 +1162,47 @@ func (b *reconcileBook) watches(zone, step string, in SerialDigest) {
 }
 
 // unwatch ends the watch the word was given at: step, in transition in. A
-// watch noted since, of another step or transition, is not the word's.
+// watch noted since, of another step or transition, is not the word's. The
+// word is noted for the step's wait: a wait that read none before it watches
+// again no more (watchesAgain).
 func (b *reconcileBook) unwatch(zone, step string, in SerialDigest) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if zr := b.zones[zone]; zr != nil && zr.watching == step && zr.watchedIn == in {
+	zr := b.zone(zone)
+	if zr.worded == nil {
+		zr.worded = map[string]bool{}
+	}
+	zr.worded[waitOf(step, in)] = true
+	if zr.watching == step && zr.watchedIn == in {
 		zr.watching, zr.watchedIn = "", SerialDigest{}
 	}
+}
+
+// watchesAgain notes the step's watch, in transition in, and starts its wait
+// over: the parent still serves what leaves. A wait that read no word may get
+// here after a go-on: the word's watch stays ended, and the wait it began
+// stands (decision 110).
+func (b *reconcileBook) watchesAgain(zone, step string, in SerialDigest) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	zr := b.zone(zone)
+	if zr.worded[waitOf(step, in)] {
+		return
+	}
+	delete(zr.since, waitOf(step, in))
+	zr.watching, zr.watchedIn = step, in
 }
 
 // parentRefusalNote is what a watch on the parent adds to the step's status
 // while the parent refuses the zone's key: no UPDATE goes (design 6), so the
 // parent moves by another route or the leader's operator gives the word. Past
 // leaving-timeout it also warns, once an hour. "" with the key not refused.
-func (conf *Config) parentRefusalNote(zone, id, step string) string {
+// in is the transition the step is of: a replacement's watch counts
+// leaving-timeout from its own start.
+func (conf *Config) parentRefusalNote(zone, id, step string, in SerialDigest) string {
 	rb := &conf.InternalMp.reconciles
 	key := canonicalName(zone)
-	wait := "refused " + step
+	wait := "refused " + waitOf(step, in)
 	keyid, state, refused := conf.parentRefusesKey(ZoneName(zone))
 	if !refused {
 		rb.forgetWait(key, wait)
@@ -1193,7 +1245,10 @@ func (s *InstructionStore) giveParentWord(zone, step string, active SerialDigest
 		if z.Active == nil || z.Active.SerialDigest != active {
 			return fmt.Errorf("zone %s: the transition to serial %d is no longer the one under way", zone, active.Serial)
 		}
-		if !z.reconciling() || slices.Contains(z.ParentWords, step) {
+		if !z.reconciling() {
+			return fmt.Errorf("zone %s: the transition to serial %d is done", zone, active.Serial)
+		}
+		if slices.Contains(z.ParentWords, step) {
 			return errToldUnchanged
 		}
 		z.ParentWords = append(z.ParentWords, step)
@@ -1282,11 +1337,20 @@ func stillConfirmsKeys(zone ZoneName, id AgentId) bool {
 // whichever step takes the provider out: a signer that serves nothing leaves
 // at the first.
 func (conf *Config) lookAgainAtDnskeyWaits(zone ZoneName) {
+	conf.lookAgainAtDnskeyWaitsOf(zone, conf.InternalMp.Instructions.removalIdentities(string(zone)))
+}
+
+// lookAgainAtDnskeyWaitsOf is lookAgainAtDnskeyWaits for the providers ids:
+// those whose removals the store held before a step taken from a member, or
+// the transition's end, dropped them. A member that skips the step that took
+// one out of the key confirmers holds its removal no more when its sets
+// change.
+func (conf *Config) lookAgainAtDnskeyWaitsOf(zone ZoneName, ids []string) {
 	tm := conf.InternalMp.MPTransport
 	if tm == nil {
 		return
 	}
-	for _, id := range conf.InternalMp.Instructions.removalIdentities(string(zone)) {
+	for _, id := range ids {
 		if !stillConfirmsKeys(zone, AgentId(id)) {
 			tm.lookAgainAtDnskeyPropagations(zone, AgentId(id))
 		}
