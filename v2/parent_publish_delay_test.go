@@ -822,17 +822,20 @@ func TestALeaversDSOfAKeyWithoutItsRecordHoldsTheStep(t *testing.T) {
 	}
 }
 
-// Every server told, at a real look: an address that gives no NS RRset, or whose
-// query fails, has not told. Other providers' DS do not take it back.
+// Every server told, at a real look as a look asks (askParent): an address that
+// gives no NS RRset, or whose query fails, has not told, nor has one whose DS
+// reply holds no DS and no SOA (parentDSIn). Other providers' DS do not take it
+// back (CodeRabbit 4872521797 on #373).
 func TestOnlyEveryServerAnsweringTellsOfTheDS(t *testing.T) {
 	const zone = "told.remove.example."
 	const ds = "1 15 2 " + "aa00000000000000000000000000000000000000000000000000000000000000"
-	ask := func(server string, rrtype uint16) ([]dns.RR, error) { return tdns.AuthQuery(zone, server, rrtype) }
+	ask := func(server string, rrtype uint16) ([]dns.RR, error) { return askParent(zone, server, rrtype) }
 	names := []string{"ns1.a.example."}
 	none := parentServer(t, zone, names, 300, nil, 0)
 	other := parentServer(t, zone, names, 300, nil, 0)
 	holds := parentServer(t, zone, names, 300, []string{ds}, 120)
 	empty := parentServer(t, zone, nil, 0, nil, 0)
+	noSOA := parentServerSOA(t, zone, names, 300, nil, 0, false)
 	gone := goneServer(t)
 	for _, tc := range []struct {
 		name    string
@@ -843,6 +846,7 @@ func TestOnlyEveryServerAnsweringTellsOfTheDS(t *testing.T) {
 		{"every server answers, one holds a DS", []string{none, holds}, true},
 		{"one does not answer", []string{none, gone}, false},
 		{"one has no NS RRset", []string{none, empty}, false},
+		{"one's DS reply has no DS and no SOA", []string{none, noSOA}, false},
 	} {
 		seen, err := parentAtEveryServer(tc.servers, ask)
 		if err != nil {
@@ -1019,8 +1023,15 @@ func TestTheDSWatchWaitsForEveryServerAndNamesTheOneBehind(t *testing.T) {
 }
 
 // parentServer answers as a parent's server does: the delegation in the
-// authority section, the DS in the answer, and its address is what it returns.
+// authority section, the DS in the answer, with no DS a NODATA with the
+// parent's SOA, and its address is what it returns.
 func parentServer(t *testing.T, zone string, ns []string, nsTTL uint32, ds []string, dsTTL uint32) string {
+	t.Helper()
+	return parentServerSOA(t, zone, ns, nsTTL, ds, dsTTL, true)
+}
+
+// parentServerSOA is parentServer, its NODATA with no SOA unless soa.
+func parentServerSOA(t *testing.T, zone string, ns []string, nsTTL uint32, ds []string, dsTTL uint32, soa bool) string {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -1046,6 +1057,9 @@ func parentServer(t *testing.T, zone string, ns []string, nsTTL uint32, ds []str
 			for _, one := range ds {
 				m.Answer = append(m.Answer, rr(fmt.Sprintf("%s %d IN DS %s", zone, dsTTL, one)))
 			}
+			if len(ds) == 0 && soa {
+				m.Ns = []dns.RR{rr("remove.example. 300 IN SOA ns. hostmaster. 1 1 1 1 1")}
+			}
 		}
 		if err := w.WriteMsg(m); err != nil {
 			t.Error(err)
@@ -1067,14 +1081,14 @@ func goneServer(t *testing.T) string {
 	return pc.LocalAddr().String()
 }
 
-// A real look at the wire, as parentLook asks it.
+// A real look at the wire, as parentLook asks it (askParent).
 func TestALookReadsEveryServerThatAnswers(t *testing.T) {
 	const zone = "wire.remove.example."
 	const (
 		dsKept = "1 15 2 " + "aa00000000000000000000000000000000000000000000000000000000000000"
 		dsGone = "2 15 2 " + "bb00000000000000000000000000000000000000000000000000000000000000"
 	)
-	ask := func(server string, rrtype uint16) ([]dns.RR, error) { return tdns.AuthQuery(zone, server, rrtype) }
+	ask := func(server string, rrtype uint16) ([]dns.RR, error) { return askParent(zone, server, rrtype) }
 
 	dropped := parentServer(t, zone, []string{"ns1.a.example."}, 300, []string{dsKept}, 120)
 	stale := parentServer(t, zone, []string{"ns1.a.example.", "NS1.N.example."}, 600, []string{dsKept, dsGone}, 900)
