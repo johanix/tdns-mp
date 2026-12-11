@@ -530,8 +530,8 @@ type zoneReconcile struct {
 	withdrawn map[string]bool      // by provider and type: the data engine says it is done
 	stepSync  bool                 // the step held asks the leader's sync (syncCauseFor)
 	syncAt    time.Time
-	watching  string       // the step held, while it watches the parent: its key (goOnPastParent)
-	watchedIn SerialDigest // the transition that step is of
+	watching  string          // the step held, while it watches the parent: its key (goOnPastParent)
+	watchedIn SerialDigest    // the transition that step is of
 	worded    map[string]bool // by wait (waitOf): the word was given here for its watch (unwatch)
 	warnedAt  time.Time
 	lookWord  map[string]bool // by wait (waitOf): its step's look last passed by the word, the parent not read (removalDSLook)
