@@ -475,7 +475,7 @@ func TestTheOperatorsWordEndsTheWatchAndNotWhatFollowsIt(t *testing.T) {
 		t.Fatalf("the word at the DS watch: %v", err)
 	}
 	r.next()
-	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "for the DS and DNSKEY TTLs until") {
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "for the DS TTL until") {
 		t.Fatalf("after the word at the DS watch: %q", line)
 	}
 	r.aged(3 * time.Hour)
@@ -637,7 +637,7 @@ func TestAWordFromBeforeARestartWaitsForTheParentToBeReadAgain(t *testing.T) {
 		t.Fatalf("the word given again, the parent not read: %v", err)
 	}
 	r.next()
-	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "for the DS and DNSKEY TTLs until") {
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "for the hour, as a server of the parent has not told of its DS, until") {
 		t.Fatalf("after the word given again: %q", line)
 	}
 }
@@ -806,7 +806,7 @@ func TestAReplacementTransitionCountsItsOwnWait(t *testing.T) {
 	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
 		t.Fatalf("the word at the DS watch: %v", err)
 	}
-	r.aged(3 * time.Hour) // past the DS and DNSKEY TTLs from the word
+	r.aged(3 * time.Hour) // past the DS TTL from the word
 	w := removalAt(t, 43, "agent", "a,b", "a")
 	r.holdUnjudged(w, time.Now())
 	if err := r.conf.activate(r.zone, Thaw{From: sd(r.v), To: sd(w)}, roleA); err != nil {
@@ -818,7 +818,7 @@ func TestAReplacementTransitionCountsItsOwnWait(t *testing.T) {
 	r.next() // names
 	r.next() // ds
 	r.next() // its wait
-	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "42->43") || !strings.Contains(line, "for the DS and DNSKEY TTLs until") {
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "42->43") || !strings.Contains(line, "for the DS TTL until") {
 		t.Fatalf("the DS step of the transition to 43: %q", line)
 	}
 	r.next()

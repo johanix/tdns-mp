@@ -127,12 +127,13 @@ type plannedStep struct {
 	// withdrawal, a sync: S16, S17b); wait what else the step waits for
 	// before it is held, given the step as held: since it was taken, and
 	// the TTL it carries ("" for nothing), looked at once every member
-	// holds it; ready what it waits for before it is taken. Nil for none.
+	// holds it; ready what it waits for before it is taken, given the
+	// transition it is of (the active serial). Nil for none.
 	// A wait that opens with "until " or "for the " says it itself in the
 	// status; any other names whom it waits for.
 	start func(conf *Config, zone string)
 	wait  func(conf *Config, zone string, step heldStep) string
-	ready func(conf *Config, zone string) string
+	ready func(conf *Config, zone string, in SerialDigest) string
 	// ttl is the TTL the step carries (InstrStep.TTL) when the leader
 	// takes it, from the step held before it. Nil for none.
 	ttl func(conf *Config, zone string, held heldStep) time.Duration
@@ -483,6 +484,7 @@ type zoneReconcile struct {
 
 	// What a removal's steps read, at the leader (S17b).
 	parent    parentSeen
+	unread    parentSeen // the DS looks saw before the first that told both RRsets (parentNow)
 	lookedAt  time.Time
 	looking   bool
 	zoneNSTTL uint32               // the largest TTL of the zone's own NS RRset an NS wait has read
@@ -494,6 +496,7 @@ type zoneReconcile struct {
 	watchedIn SerialDigest    // the transition that step is of
 	worded    map[string]bool // by wait (waitOf): the word was given here for its watch (unwatch)
 	warnedAt  time.Time
+	lookWord  map[string]bool // by wait (waitOf): its step's look last passed by the word, the parent not read (removalDSLook)
 }
 
 func (b *reconcileBook) zone(zone string) *zoneReconcile {
@@ -800,7 +803,7 @@ func (conf *Config) reconcileView(in reconcileInputs, told map[string]toldStamp,
 	case len(untaken) > 0:
 		v.next = &untaken[0]
 		if v.next.ready != nil && len(v.waits) == 0 {
-			if w := v.next.ready(conf, in.name); w != "" {
+			if w := v.next.ready(conf, in.name, in.active.SerialDigest); w != "" {
 				v.waits = append(v.waits, w)
 			}
 		}
