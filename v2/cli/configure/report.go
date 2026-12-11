@@ -16,20 +16,23 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strings"
 
 	"github.com/spf13/viper"
+	"gopkg.in/yaml.v3"
 
 	tdns "github.com/johanix/tdns/v2"
 	tdnscli "github.com/johanix/tdns/v2/cli"
 )
 
 // cliEntry is what configure puts in one apiservers entry for network
-// access. Pin is "" when the daemon's certificate is not there (pinNote
-// then says so).
+// access. Pin is "" when the daemon's certificate cannot be read (PinErr
+// then says why).
 type cliEntry struct {
-	Name, BaseURL, Pin, PinNote string
+	Name, BaseURL, Pin string
+	PinErr             error
 }
 
 // cliEntries are the CLI config's entries for cv: each daemon's, the
@@ -47,12 +50,7 @@ func cliEntries(cv CoordinatedValues, l fsLayout) []cliEntry {
 	var out []cliEntry
 	for _, e := range entries {
 		ce := cliEntry{Name: e.name, BaseURL: e.url}
-		pin, err := certFilePin(e.cert)
-		if err != nil {
-			ce.PinNote = fmt.Sprintf("(no pin: %v)", err)
-		} else {
-			ce.Pin = pin
-		}
+		ce.Pin, ce.PinErr = certFilePin(e.cert)
 		out = append(out, ce)
 	}
 	return out
@@ -104,8 +102,14 @@ func reportAccessFiles(cv CoordinatedValues, l fsLayout, w io.Writer) {
 			fmt.Fprintf(w, "\n%s has the client with the pin of\n%s, disabled: to switch it on,\n   tdns-mpcli %s client enable <its name>\n",
 				path, clientCert, d.name)
 		case accessLacking:
-			fmt.Fprintf(w, "\n%s is left as it is, and has\nno client with the pin of %s.\nFor network access, add under clients:\n   - name: %s\n     pin: %s\n     role: %s\nthen run tdns-mpcli %s config reload, and check with\n   tdns-mpcli --tcp %s ping\n",
-				path, clientCert, accessClientName, pin, accessClientRole, d.name, d.name)
+			// A file without a clients: line (an empty one) gets the
+			// block, one with it the entry to add under it.
+			add := "add under clients:"
+			if !hasClientsKey(path) {
+				add = "add the clients: block:\nclients:"
+			}
+			fmt.Fprintf(w, "\n%s is left as it is, and has\nno client with the pin of %s.\nFor network access, %s\n   - name: %s\n     pin: %s\n     role: %s\nthen run tdns-mpcli %s config reload, and check with\n   tdns-mpcli --tcp %s ping\n",
+				path, clientCert, add, accessClientName, pin, accessClientRole, d.name, d.name)
 		case accessUnreadable:
 			fmt.Fprintf(w, "\n%s does not load: %v\n", path, err)
 		case accessAbsent:
@@ -147,6 +151,21 @@ func reportAccessFiles(cv CoordinatedValues, l fsLayout, w io.Writer) {
 	default:
 		fmt.Fprintf(w, "tdns-mpcli on another host uses the public IP %s, on\nthe same ports, once it reaches %s: behind a NAT, forward\neach API port to it. On a host that has %s itself,\nre-run configure with it as the internal IP: configure renders\nthe daemons' configs anew on every run, so an address added to\napiserver.addresses by hand is gone after the next run.\n", public, internal, public)
 	}
+}
+
+// hasClientsKey says whether the access file at path, which loads, has a
+// top-level clients: key (with or without entries under it).
+func hasClientsKey(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var m map[string]any
+	if yaml.Unmarshal(data, &m) != nil {
+		return false
+	}
+	_, ok := m["clients"]
+	return ok
 }
 
 // reportCliConfig says what tdns-mpcli.yaml, which configure leaves as it
@@ -208,8 +227,13 @@ func entryLines(want cliEntry, have tdnscli.ApiDetails, all bool) []string {
 		out = append(out, "      baseurl:  "+want.BaseURL+differs(have.BaseURL, want.BaseURL))
 	}
 	switch {
+	case want.Pin == "" && len(have.Pins) > 0:
+		// It has pins, which may well be right: nothing to add, only that
+		// they could not be checked.
+		out = append(out, "      pins:     "+strings.Join(have.Pins, ", ")+
+			fmt.Sprintf("   (not compared: the certificate could not be read: %v)", want.PinErr))
 	case want.Pin == "":
-		out = append(out, "      pins:     "+want.PinNote)
+		out = append(out, fmt.Sprintf("      pins:     (no pin: %v)", want.PinErr))
 	case all || !slices.Contains(have.Pins, want.Pin):
 		line := "      pins:     [ '" + want.Pin + "' ]"
 		if len(have.Pins) > 0 {

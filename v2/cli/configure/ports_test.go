@@ -15,9 +15,15 @@ import (
 // prompts, one per line.
 func interview(t *testing.T, current CoordinatedValues, answers []string) (CoordinatedValues, string, error) {
 	t.Helper()
+	return interviewIn(t, defaultLayout, current, answers)
+}
+
+// interviewIn is interview with the files of layout l.
+func interviewIn(t *testing.T, l fsLayout, current CoordinatedValues, answers []string) (CoordinatedValues, string, error) {
+	t.Helper()
 	var out strings.Builder
 	p := &Prompter{In: bufio.NewReader(strings.NewReader(strings.Join(answers, "\n") + "\n")), Out: &out}
-	cv, err := runInterview(p, current, defaultLayout)
+	cv, err := runInterview(p, current, l)
 	return cv, out.String(), err
 }
 
@@ -187,7 +193,7 @@ func TestFqdnListRefusesIPLiterals(t *testing.T) {
 // forever), and "-" clears a default that is left.
 func TestNameserverSeedDropsIPLiterals(t *testing.T) {
 	current := CoordinatedValues{}
-	current.Agent.LocalNameservers = []string{"1.2.3.4.", "ns1.alpha.example.", "[2001:db8::1]."}
+	current.Agent.LocalNameservers = []string{"1.2.3.4.", "ns1.alpha.example.", "[2001:db8::1].", "."}
 	current.Agent.LocalNotify = []string{"192.0.2.7:53"}
 
 	answers := append([]string{}, firstRunAnswers...) // Enter at NS and NOTIFY
@@ -195,10 +201,20 @@ func TestNameserverSeedDropsIPLiterals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "not offered as nameservers") || !strings.Contains(out, "1.2.3.4.") {
-		t.Errorf("the dropped address is not reported:\n%s", out)
+	// Each dropped name with its own reason.
+	for _, want := range []string{
+		"  not offered as a nameserver: 1.2.3.4. is an IP address\n",
+		"  not offered as a nameserver: [2001:db8::1]. is an IP address\n",
+		"  not offered as a nameserver: . is the root, not a host\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q:\n%s", want, out)
+		}
 	}
-	if strings.Contains(out, "is an IP address") {
+	if strings.Contains(out, "not addresses") {
+		t.Errorf("a dropped name is reported as an address that is none:\n%s", out)
+	}
+	if strings.Contains(out, "NS records name hosts") {
 		t.Errorf("the default was refused:\n%s", out)
 	}
 	if got := cv.Agent.LocalNameservers; len(got) != 1 || got[0] != "ns1.alpha.example." {
@@ -378,13 +394,16 @@ func TestReadBackFromDisk(t *testing.T) {
 }
 
 // A downstream secondary is refused when it is the agent's NOTIFY address
-// or the signer's own (also on 53 when the signer serves it), at any
+// or the signer's own (also on 53 when the signer serves it), or the
+// combiner's or (with one) the auditor's DNS address, at any
 // address of this host, or of the other address family than the internal
 // IP's, whose wildcard the signer listens on. The address is compared in one form whichever way it is typed.
 func TestSecondaryError(t *testing.T) {
 	v4 := CoordinatedValues{Global: GlobalValues{InternalIP: "192.0.2.5", PublicIP: "203.0.113.5"}}
 	v4.Ports.SignerPort53 = true
 	v6 := CoordinatedValues{Global: GlobalValues{InternalIP: "2001:DB8::5"}}
+	withAuditor := v4
+	withAuditor.Auditor.Identity = "auditor.alpha.example."
 	for _, tc := range []struct {
 		cv   CoordinatedValues
 		tok  string
@@ -410,6 +429,14 @@ func TestSecondaryError(t *testing.T) {
 		{v6, "2001:db8::5", ""}, // the signer serves no 53
 		{v6, "192.0.2.7", "is IPv4, but tdns-mpsigner listens on ::, the wildcard of the internal IP 2001:db8::5, which takes IPv4 on some platforms only"},
 		{v6, "[::1]:8054", "tdns-mpagent's DNS address"},
+		// The combiner's and the auditor's DNS ports too, which bind the
+		// wildcard as well; the auditor's only with an auditor.
+		{v4, "192.0.2.5:8055", "tdns-mpcombiner's DNS address"},
+		{v4, "127.0.0.1:8055", "tdns-mpcombiner's DNS address"},
+		{v4, "192.0.2.5:8056", ""},
+		{withAuditor, "192.0.2.5:8056", "tdns-mpauditor's DNS address"},
+		{withAuditor, "203.0.113.5:8056", "tdns-mpauditor's DNS address"},
+		{v6, "[2001:db8::5]:8055", "tdns-mpcombiner's DNS address"},
 	} {
 		addr, err := secondaryAddr(tc.tok)
 		if err != nil {
@@ -453,20 +480,38 @@ func TestLayoutRefusesAPortThatMakesASecondaryTheAgent(t *testing.T) {
 }
 
 // A re-run whose answer drops the auditor says that its config stays on
-// disk, and what that means.
+// disk, and what that means; its access file too, when there is one.
 func TestDroppingTheAuditorSaysItsConfigStays(t *testing.T) {
 	current := CoordinatedValues{}
 	current.Auditor.Identity = "auditor.alpha.example."
-	cv, out, err := interview(t, current, append(append([]string{}, firstRunAnswers...), layoutDefaults...))
+	l := testLayout(t.TempDir())
+	answers := append(append([]string{}, firstRunAnswers...), layoutDefaults...)
+	cv, out, err := interviewIn(t, l, current, answers)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cv.Auditor.Identity != "" {
 		t.Errorf("auditor %q, want none after no", cv.Auditor.Identity)
 	}
-	l := defaultLayout
-	want := l.mpauditor() + ", " + l.accessFile(l.mpauditor()) + " and the auditor entry in " + l.mpcli() + " stay on disk"
+	want := "note: " + l.mpauditor() + " and the auditor entry in " + l.mpcli() + " stay on disk"
 	if !strings.Contains(out, want) || !strings.Contains(out, "next run offers it again") {
+		t.Errorf("no word that the auditor config and CLI entry stay:\n%s", out)
+	}
+	if strings.Contains(out, l.accessFile(l.mpauditor())) {
+		t.Errorf("the note names an access file that is not there:\n%s", out)
+	}
+	if err := os.MkdirAll(l.ConfigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(l.accessFile(l.mpauditor()), []byte("clients:\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, out, err = interviewIn(t, l, current, answers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = l.mpauditor() + ", " + l.accessFile(l.mpauditor()) + " and the auditor entry in " + l.mpcli() + " stay on disk"
+	if !strings.Contains(out, want) {
 		t.Errorf("no word that the auditor config, access file and CLI entry stay:\n%s", out)
 	}
 	_, out, err = interview(t, CoordinatedValues{}, append(append([]string{}, firstRunAnswers...), layoutDefaults...))

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -74,8 +75,13 @@ func runInterview(p *Prompter, current CoordinatedValues, l fsLayout) (Coordinat
 		if current.Auditor.Identity != "" {
 			// configure neither writes nor removes it, and reads it
 			// back: the next run offers the auditor again.
-			fmt.Fprintf(p.Out, "  note: %s, %s and the auditor entry in %s stay on disk, unchanged; the auditor config is no longer checked against the port layout. Remove the auditor config to drop the auditor for good, or the next run offers it again\n",
-				l.mpauditor(), l.accessFile(l.mpauditor()), l.mpcli())
+			// Its access file only when there is one.
+			files := l.mpauditor() + " and"
+			if _, err := os.Stat(l.accessFile(l.mpauditor())); err == nil {
+				files = l.mpauditor() + ", " + l.accessFile(l.mpauditor()) + " and"
+			}
+			fmt.Fprintf(p.Out, "  note: %s the auditor entry in %s stay on disk, unchanged; the auditor config is no longer checked against the port layout. Remove the auditor config to drop the auditor for good, or the next run offers it again\n",
+				files, l.mpcli())
 		}
 	}
 
@@ -153,23 +159,37 @@ func fqdnList(s string) error {
 // An NS record names a host, never an address: "1.2.3.4" would become
 // the name "1.2.3.4.".
 func nsNameError(tok string) error {
+	reason, hint := nsNameReason(tok)
+	if reason == "" {
+		return nil
+	}
+	if hint {
+		return fmt.Errorf("%q %s; NS records name hosts (e.g. ns1.example.net.)", tok, reason)
+	}
+	return fmt.Errorf("%q %s", tok, reason)
+}
+
+// nsNameReason is why tok cannot be an NS target ("is an IP address"), or
+// "" when it can. hint is set when the reason is that tok is something
+// other than a host, where an example of a host name helps.
+func nsNameReason(tok string) (reason string, hint bool) {
 	if isIPLiteral(tok) {
-		return fmt.Errorf("%q is an IP address; NS records name hosts (e.g. ns1.example.net.)", tok)
+		return "is an IP address", true
 	}
 	if dns.Fqdn(tok) == "." {
-		return fmt.Errorf("%q is the root, not a host; NS records name hosts (e.g. ns1.example.net.)", tok)
+		return "is the root, not a host", true
 	}
 	// dns.IsDomainName accepts both fqdn and partial; we only need a
 	// coarse check that it is not garbage.
 	if _, ok := dns.IsDomainName(tok); !ok {
-		return fmt.Errorf("%q is not a valid domain name", tok)
+		return "is not a valid domain name", false
 	}
 	// No host name has these; an address in another form (host:port,
 	// a URL) does.
 	if strings.ContainsAny(tok, ":[]%/") {
-		return fmt.Errorf("%q is not a host name; NS records name hosts (e.g. ns1.example.net.)", tok)
+		return "is not a host name", true
 	}
-	return nil
+	return "", false
 }
 
 // isIPLiteral reports whether tok is an IPv4 or IPv6 address, also in
@@ -200,20 +220,17 @@ func isIPLiteral(tok string) bool {
 	return true
 }
 
-// hostNamesOnly returns the names that can be NS targets, and says in
-// one line which it dropped. An earlier configure accepted an address
-// here; kept as the default, it would be refused on every Enter.
+// hostNamesOnly returns the names that can be NS targets, and says for
+// each it dropped why, one line each. An earlier configure accepted an
+// address here; kept as the default, it would be refused on every Enter.
 func hostNamesOnly(w io.Writer, names []string) []string {
-	var keep, dropped []string
+	var keep []string
 	for _, n := range names {
-		if nsNameError(n) != nil {
-			dropped = append(dropped, n)
+		if reason, _ := nsNameReason(n); reason != "" {
+			fmt.Fprintf(w, "  not offered as a nameserver: %s %s\n", n, reason)
 			continue
 		}
 		keep = append(keep, n)
-	}
-	if len(dropped) > 0 {
-		fmt.Fprintf(w, "  not offered as nameservers (NS records name hosts, not addresses): %s\n", strings.Join(dropped, " "))
 	}
 	return keep
 }
@@ -293,9 +310,10 @@ func hostPortAddr(host string, port int) string {
 // secondary of the other family may not be able to transfer the zones.
 // The agent's NOTIFY address and the signer's own are no downstream
 // secondaries: configure notifies the agent itself, and a signer that
-// notified itself would serve no one. Both bind the wildcard, so their
-// DNS port at any address of this host (the internal IP, the public IP,
-// loopback) is either of them.
+// notified itself would serve no one. Nor are the combiner's and the
+// auditor's: neither serves the signed zones. All of them bind the
+// wildcard, so their DNS port at any address of this host (the internal
+// IP, the public IP, loopback) is one of them.
 func secondaryError(addr string, cv CoordinatedValues) error {
 	internal := canonicalIP(OrDefault(cv.Global.InternalIP, defaultInternalIP))
 	ports := cv.Ports.withDefaults()
@@ -316,6 +334,10 @@ func secondaryError(addr string, cv CoordinatedValues) error {
 		return fmt.Errorf("downstream secondary %s is tdns-mpagent's DNS address (this host, agent DNS port %d), which the signer notifies already; a secondary is another nameserver", addr, port)
 	case port == ports.SignerDns, ports.SignerPort53 && port == signerDns53Port:
 		return fmt.Errorf("downstream secondary %s is tdns-mpsigner's own DNS address (this host, signer DNS port %d); a secondary is another nameserver", addr, port)
+	case port == ports.CombinerDns:
+		return fmt.Errorf("downstream secondary %s is tdns-mpcombiner's DNS address (this host, combiner DNS port %d), which sends the signer the unsigned zones; a secondary is another nameserver", addr, port)
+	case cv.Auditor.Identity != "" && port == ports.AuditorDns:
+		return fmt.Errorf("downstream secondary %s is tdns-mpauditor's DNS address (this host, auditor DNS port %d); a secondary is another nameserver", addr, port)
 	}
 	return nil
 }

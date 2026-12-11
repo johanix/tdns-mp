@@ -6,6 +6,7 @@ package configure
 import (
 	"bufio"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"testing"
 
 	tdns "github.com/johanix/tdns/v2"
+	tdnscli "github.com/johanix/tdns/v2/cli"
 )
 
 // configure as an operator runs it, into a temporary tree: the interview
@@ -325,6 +327,11 @@ func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
 	if err := os.Chmod(combinerAccess, 0o620); err != nil {
 		t.Fatal(err)
 	}
+	// And an empty one of the agent's: no clients: line to add under.
+	agentAccess := l.accessFile(l.mpagent())
+	if err := os.WriteFile(agentAccess, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	answers := []string{
 		filepath.Join(root, "keys"), filepath.Join(root, "certs"),
 		"203.0.113.5", "", // public IP, internal IP
@@ -359,6 +366,12 @@ func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
 		"\n     role: read-write\nthen run tdns-mpcli signer config reload, and check with\n   tdns-mpcli --tcp signer ping\n"
 	if !strings.Contains(out, wantAccess) {
 		t.Errorf("no notice for the access file that lacks the client:\nwant %s\nin\n%s", wantAccess, out)
+	}
+	wantEmpty := agentAccess + " is left as it is, and has\nno client with the pin of " + clientCert +
+		".\nFor network access, add the clients: block:\nclients:\n   - name: operator\n     pin: " + spkiPin(t, clientCert) +
+		"\n     role: read-write\nthen run tdns-mpcli agent config reload"
+	if !strings.Contains(out, wantEmpty) {
+		t.Errorf("no notice for the empty access file:\nwant %s\nin\n%s", wantEmpty, out)
 	}
 	if strings.Contains(out, "     signer    "+signerAccess) {
 		t.Errorf("the access file without the client is in the list to uncomment:\n%s", out)
@@ -396,6 +409,26 @@ func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
 	out = runConfigure(t, l, make([]string, 14))
 	if strings.Contains(out, "is left as it is. For network access") {
 		t.Errorf("a CLI config with everything is reported as lacking something:\n%s", out)
+	}
+}
+
+// An entry that has pins, for a daemon whose certificate cannot be read,
+// is not told to add a pin: the report says its pins could not be compared.
+// An entry without pins gets why there is no pin to add.
+func TestEntryLinesUnreadableCertificate(t *testing.T) {
+	want := cliEntry{Name: "signer", BaseURL: "https://127.0.0.1:7053/api/v1",
+		PinErr: errors.New("open /etc/tdns/certs/signer.crt: permission denied")}
+	have := tdnscli.ApiDetails{Name: "signer", Role: "signer", BaseURL: want.BaseURL,
+		Pins: []string{"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}
+	got := strings.Join(entryLines(want, have, false), "\n")
+	wantLine := "      pins:     AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=   (not compared: the certificate could not be read: open /etc/tdns/certs/signer.crt: permission denied)"
+	if got != wantLine {
+		t.Errorf("entry with pins, certificate unreadable:\n%s\nwant\n%s", got, wantLine)
+	}
+	have.Pins = nil
+	got = strings.Join(entryLines(want, have, false), "\n")
+	if !strings.Contains(got, "      pins:     (no pin: open /etc/tdns/certs/signer.crt: permission denied)") {
+		t.Errorf("entry without pins, certificate unreadable:\n%s", got)
 	}
 }
 
