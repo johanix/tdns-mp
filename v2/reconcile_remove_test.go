@@ -645,6 +645,9 @@ func (r *leaverRig) toDSStep() {
 	r.next()
 	r.next()
 	r.toNSGone()
+	told := r.parent
+	told.dsTold = true // the DS step's look hears every server tell of its DS (removalDSLook)
+	r.served(told)
 	r.next()
 	r.next()
 }
