@@ -447,6 +447,29 @@ func checkMpcli(t *testing.T, l fsLayout, out map[string]string, cv CoordinatedV
 	} else if _, err := tls.LoadX509KeyPair(cli.Client.Cert, cli.Client.Key); err != nil {
 		t.Errorf("mpcli client: not a usable pair: %v", err)
 	}
+	// With the APIs on loopback, the file says that no other host reaches
+	// them, and how to change that; it says nothing of reaching them from
+	// another host at the public IP. With them on another address that is
+	// not the public IP, it says how a copy on another host reaches them.
+	internal := net.ParseIP(cv.Global.InternalIP)
+	public := net.ParseIP(cv.Global.PublicIP)
+	loopback := internal != nil && internal.IsLoopback()
+	noOther := "so no\n# other host reaches them, not even through a forward of the public IP\n# (" + public.String() + ")"
+	rerun := "re-run configure with an internal IP that\n# the public IP reaches"
+	fromOther := "# From another host, a copy of this file reaches the daemons at the\n# public IP (" + public.String() + ")"
+	for _, c := range []struct {
+		text string
+		want bool
+	}{
+		{noOther, loopback},
+		{rerun, loopback},
+		{fromOther, !loopback && !internal.Equal(public)},
+	} {
+		if has := strings.Contains(out[l.mpcli()], c.text); has != c.want {
+			t.Errorf("mpcli: internal IP %s, public IP %s: %q present=%v, want present=%v\n%s",
+				internal, public, c.text, has, c.want, out[l.mpcli()])
+		}
+	}
 	seen := map[string]bool{}
 	for _, e := range cli.ApiServers {
 		file := mpcliRoleNames[e.Name]
@@ -497,11 +520,13 @@ func checkMpcli(t *testing.T, l fsLayout, out map[string]string, cv CoordinatedV
 			t.Errorf("mpcli %s: baseurl %q, want %q (the API's listen address)", e.Name, e.BaseURL, wantURL)
 		}
 		// The public IP's URL is beside it, for a copy on another host,
-		// when it is another address.
+		// when it is another address, and the API listens on one that the
+		// public IP can reach: not on loopback.
 		publicURL := "https://" + net.JoinHostPort(cv.Global.PublicIP, port) + "/api/v1"
 		note := "# from another host: baseurl: " + publicURL
-		if has := strings.Contains(out[l.mpcli()], note); has != (publicURL != wantURL) {
-			t.Errorf("mpcli %s: %q present=%v, want present=%v", e.Name, note, has, publicURL != wantURL)
+		wantNote := publicURL != wantURL && !loopback
+		if has := strings.Contains(out[l.mpcli()], note); has != wantNote {
+			t.Errorf("mpcli %s: %q present=%v, want present=%v", e.Name, note, has, wantNote)
 		}
 		if want := []string{spkiPin(t, conf.ApiServer.CertFile)}; !slices.Equal(e.Pins, want) {
 			t.Errorf("mpcli %s: pins %v, want %v (the pin of %s)", e.Name, e.Pins, want, conf.ApiServer.CertFile)

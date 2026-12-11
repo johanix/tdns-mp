@@ -119,10 +119,16 @@ type renderCtx struct {
 	AuditorLabel   string
 	PublicIPRRType string
 
+	// InternalLoopback is set when InternalIP is a loopback address: the
+	// APIs listen there only, so no other host reaches them, not even
+	// through a forward of the public IP.
+	InternalLoopback bool
+
 	// The CLI config's entries: each daemon's management API over TCP at
 	// the address it listens on (*BaseURL), and the SPKI pin of its API
 	// certificate (*Pin). *PublicURL is the same API at the public IP, what
-	// a tdns-mpcli on another host would use; "" when that is *BaseURL.
+	// a tdns-mpcli on another host would use; "" when that is *BaseURL, and
+	// when InternalLoopback, as no other host reaches the API.
 	// ClientCert and ClientKey are the client certificate pair tdns-mpcli
 	// presents over TCP.
 	SignerBaseURL     string
@@ -289,13 +295,21 @@ func makeRenderCtx(cv CoordinatedValues, l fsLayout) renderCtx {
 	baseURL := func(port int) string {
 		return apiBaseURL(internal, port)
 	}
+	loopback := false
+	if ip := net.ParseIP(internal); ip != nil && ip.IsLoopback() {
+		loopback = true
+	}
 	publicURL := func(port int) string {
+		if loopback {
+			return ""
+		}
 		if u := apiBaseURL(cv.Global.PublicIP, port); u != baseURL(port) {
 			return u
 		}
 		return ""
 	}
 	return renderCtx{
+		InternalLoopback:        loopback,
 		SignerBaseURL:           baseURL(ports.SignerApi),
 		CombinerBaseURL:         baseURL(ports.CombinerApi),
 		AgentBaseURL:            baseURL(ports.AgentApi),

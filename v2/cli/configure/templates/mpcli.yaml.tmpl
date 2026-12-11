@@ -30,7 +30,15 @@
 # (<its config>-access.yaml, beside it) has this client commented out.
 # Uncomment it, run `tdns-mpcli <name> config reload`, and check with
 # `tdns-mpcli --tcp <name> ping`.
-{{- if .SignerPublicURL}}
+{{- if .InternalLoopback}}
+#
+# The APIs listen on the loopback address {{.Global.InternalIP}} only, so no
+# other host reaches them, not even through a forward of the public IP
+# ({{.Global.PublicIP}}): only tdns-mpcli on this host does. For
+# tdns-mpcli on another host, re-run configure with an internal IP that
+# the public IP reaches (the address of an interface of this host, to
+# which a NAT forwards each API port, or the public IP itself).
+{{- else if .SignerPublicURL}}
 #
 # From another host, a copy of this file reaches the daemons at the
 # public IP ({{.Global.PublicIP}}): the "from another host" URL beside each

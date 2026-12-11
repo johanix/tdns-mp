@@ -195,7 +195,6 @@ apiservers:
      config-file:  /etc/tdns/tdns-mpsigner.yaml
      command:      /usr/local/libexec/tdns-mpsigner
      baseurl:      https://127.0.0.1:7053/api/v1
-     # from another host: baseurl: https://203.0.113.5:7053/api/v1
      pins:         [ '<SPKI SHA-256 pin of /etc/tdns/certs/signer.crt>' ]
    ...
 client:
@@ -217,20 +216,29 @@ served over TCP too, to the role the daemon's access
 file gives the client; admin commands only on the
 socket.
 
-The comment beside each `baseurl:` is the same API at
-the public IP: what a copy of the file on another host
-uses. The APIs listen on the internal IP only, so the
-public IP must reach it first: in a NAT setup, forward
-each API port of the public IP to the internal IP. On a
-host that has the public IP itself, re-run configure
-with it as the internal IP: configure renders the
-daemons' configs anew on every run, so an address added
-to `apiserver.addresses` by hand is gone after the next
-run. With the internal IP
-`127.0.0.1`, no other host reaches the APIs at all;
-re-run configure with an internal IP the public IP
-reaches. The comment is left out where the public IP is
-the internal IP.
+With the default internal IP `127.0.0.1`, as above, the
+APIs listen on loopback only: no other host reaches
+them, not even through a forward of the public IP, and
+the generated file says so. For tdns-mpcli on another
+host, re-run configure with an internal IP the public IP
+reaches. With such an internal IP, a comment beside each
+`baseurl:` gives the same API at the public IP, what a
+copy of the file on another host uses:
+
+```yaml
+     baseurl:      https://192.0.2.5:7053/api/v1
+     # from another host: baseurl: https://203.0.113.5:7053/api/v1
+```
+
+The APIs listen on the internal IP only, so the public
+IP must reach it first: in a NAT setup, forward each API
+port of the public IP to the internal IP. On a host that
+has the public IP itself, re-run configure with it as
+the internal IP: configure renders the daemons' configs
+anew on every run, so an address added to
+`apiserver.addresses` by hand is gone after the next
+run. The comment is left out where the public IP is the
+internal IP.
 
 Each access file has the client commented out, so the
 daemon takes no client over TCP:
