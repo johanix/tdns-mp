@@ -291,13 +291,16 @@ func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
 	root := t.TempDir()
 	l := testLayout(root)
 	// An old file: the socket model, no auditor, no client: block.
-	old := `apiservers:
+	// Its keys in another case, as viper (tdns-mpcli) takes them, and
+	// the agent entry with another role.
+	old := `ApiServers:
    - name:         signer
      config-file:  ` + l.mpsigner() + `
    - name:         combiner
      config-file:  ` + l.mpcombiner() + `
      baseurl:      https://198.51.100.9:7055/api/v1
    - name:         agent
+     Role:         signer
      config-file:  ` + l.mpagent() + `
 `
 	if err := os.MkdirAll(l.ConfigDir, 0o755); err != nil {
@@ -311,6 +314,14 @@ func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
 	const otherPin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 	ownAccess := "clients:\n   - name: someone\n     pin: " + otherPin + "\n     role: read-only\n"
 	if err := os.WriteFile(signerAccess, []byte(ownAccess), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// And one of the combiner's that group may write: the daemon refuses it.
+	combinerAccess := l.accessFile(l.mpcombiner())
+	if err := os.WriteFile(combinerAccess, []byte("clients:\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(combinerAccess, 0o620); err != nil {
 		t.Fatal(err)
 	}
 	answers := []string{
@@ -351,9 +362,19 @@ func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
 	if strings.Contains(out, "     signer    "+signerAccess) {
 		t.Errorf("the access file without the client is in the list to uncomment:\n%s", out)
 	}
+	if !strings.Contains(out, combinerAccess+": combiner refuses it:\naccess file "+combinerAccess+" is writable by group or others") {
+		t.Errorf("no notice that the daemon refuses the group-writable access file:\n%s", out)
+	}
+	if strings.Contains(out, "     combiner  "+combinerAccess) {
+		t.Errorf("the refused access file is in the list to uncomment:\n%s", out)
+	}
+	if strings.Contains(notice0(out, l), "no entry named signer") {
+		t.Errorf("the entries under ApiServers: are taken as missing:\n%s", out)
+	}
 	for _, want := range []string{
 		"   signer:\n      role:     signer\n      baseurl:  https://127.0.0.1:7053/api/v1\n      pins:     [ '" + spkiPin(t, p.SignerCert) + "' ]",
 		"      baseurl:  https://127.0.0.1:7055/api/v1   (it has https://198.51.100.9:7055/api/v1)",
+		"   agent:\n      role:     agent   (it has signer)\n",
 		"   no entry named auditor; configure would have added it, with\n      role:     auditor",
 		"      pins:     [ '" + spkiPin(t, p.AuditorCert) + "' ]",
 		"   client:   (at the top level)\n      cert:     " + clientCert + "\n      key:      " + clientKey,
@@ -426,4 +447,10 @@ func checkAccessFile(t *testing.T, path, clientPin string) {
 	if !reflect.DeepEqual(af.Clients, want) {
 		t.Errorf("%s with the client uncommented has %+v, want %+v", path, af.Clients, want)
 	}
+}
+
+// notice0 is the CLI config notice in out, "" when there is none.
+func notice0(out string, l fsLayout) string {
+	_, notice, _ := strings.Cut(out, l.mpcli()+" is left as it is. For network access")
+	return notice
 }

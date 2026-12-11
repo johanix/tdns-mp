@@ -19,8 +19,9 @@ import (
 	"slices"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"github.com/spf13/viper"
 
+	tdns "github.com/johanix/tdns/v2"
 	tdnscli "github.com/johanix/tdns/v2/cli"
 )
 
@@ -87,6 +88,13 @@ func reportAccessFiles(cv CoordinatedValues, l fsLayout, w io.Writer) {
 	for _, d := range daemons {
 		path := l.accessFile(d.cfg)
 		state, err := readAccessState(path, pin)
+		if state != accessAbsent && state != accessUnreadable {
+			// The daemon refuses a file others may write, whatever it holds.
+			if merr := tdns.CheckAccessFileMode(path); merr != nil {
+				fmt.Fprintf(w, "\n%s: %s refuses it:\n%v\n", path, d.name, merr)
+				continue
+			}
+		}
 		switch state {
 		case accessOn:
 			on = append(on, d.name)
@@ -139,22 +147,26 @@ func reportCliConfig(cv CoordinatedValues, l fsLayout, w io.Writer) {
 	if err != nil || body == "" {
 		return
 	}
-	var have struct {
-		Apiservers []tdnscli.ApiDetails  `yaml:"apiservers"`
-		Client     tdnscli.CliClientConf `yaml:"client"`
-	}
+	// Read as tdns-mpcli reads it: viper, whose keys are case-insensitive.
+	var have tdnscli.CliConf
 	var lines []string
-	if err := yaml.Unmarshal([]byte(body), &have); err != nil {
+	v := viper.New()
+	v.SetConfigType("yaml")
+	err = v.ReadConfig(strings.NewReader(body))
+	if err == nil {
+		err = v.Unmarshal(&have)
+	}
+	if err != nil {
 		lines = append(lines, fmt.Sprintf("   (it does not read as YAML: %v)", err))
 	}
 	for _, want := range cliEntries(cv, l) {
-		i := slices.IndexFunc(have.Apiservers, func(e tdnscli.ApiDetails) bool { return e.Name == want.Name })
+		i := slices.IndexFunc(have.ApiServers, func(e tdnscli.ApiDetails) bool { return e.Name == want.Name })
 		if i < 0 {
 			lines = append(lines, fmt.Sprintf("   no entry named %s; configure would have added it, with", want.Name))
 			lines = append(lines, entryLines(want, tdnscli.ApiDetails{}, true)...)
 			continue
 		}
-		if more := entryLines(want, have.Apiservers[i], false); len(more) > 0 {
+		if more := entryLines(want, have.ApiServers[i], false); len(more) > 0 {
 			lines = append(lines, "   "+want.Name+":")
 			lines = append(lines, more...)
 		}
@@ -172,12 +184,13 @@ func reportCliConfig(cv CoordinatedValues, l fsLayout, w io.Writer) {
 		l.mpcli(), strings.Join(lines, "\n"))
 }
 
-// entryLines are the lines of want that have lacks: role:, baseurl: (or
-// another one), pins: without want's pin. All of them when all is set.
+// entryLines are the lines of want that have lacks: role: (or another
+// one), baseurl: (or another one), pins: without want's pin. All of them
+// when all is set.
 func entryLines(want cliEntry, have tdnscli.ApiDetails, all bool) []string {
 	var out []string
-	if all || have.Role == "" {
-		out = append(out, "      role:     "+want.Name)
+	if all || !strings.EqualFold(have.Role, want.Name) {
+		out = append(out, "      role:     "+want.Name+differs(have.Role, want.Name))
 	}
 	if all || have.BaseURL != want.BaseURL {
 		out = append(out, "      baseurl:  "+want.BaseURL+differs(have.BaseURL, want.BaseURL))
