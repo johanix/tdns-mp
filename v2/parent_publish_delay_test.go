@@ -354,7 +354,9 @@ func TestADSSeenByALookBeforeTheFirstThatCountsIsNotNeverSeen(t *testing.T) {
 }
 
 // With the parent not read, its CDS stays, and the leader's operator's word goes
-// on past that.
+// on past that. The word says its TTLs are counted from when the withdrawal is
+// confirmed, not from now: the step's wait starts there (CodeRabbit 4872521870
+// on #373). A word at the DS step's own watch counts them from now.
 func TestTheDSStepWaitsForALookBeforeItsWithdrawal(t *testing.T) {
 	r := newLeaverRigAt(t, "dslook.remove.example.", removalAt(t, 41, "agent", "a,b", "a,n"), removalAt(t, 42, "agent", "a,b", "a"),
 		parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1, 2}, dsTTL: 120, dsTold: true})
@@ -367,12 +369,33 @@ func TestTheDSStepWaitsForALookBeforeItsWithdrawal(t *testing.T) {
 	if len(r.withdrawals) != 0 {
 		t.Fatalf("its CDS went with the parent not read: %v, steps %v", r.withdrawals, r.taken())
 	}
-	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+	msg, err := r.conf.goOnPastParent(r.zone)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(msg, "counted from when the CDS withdrawal is confirmed") || strings.Contains(msg, "from now") {
+		t.Errorf("the word at the look: %q", msg)
 	}
 	r.next()
 	if !slices.Contains(r.withdrawals, "n.role.example CDS") {
 		t.Errorf("the word did not go on past it: %v, steps %v", r.withdrawals, r.taken())
+	}
+
+	r = newLeaverRigAt(t, "dslookwatch.remove.example.", removalAt(t, 41, "agent", "a,b", "a,n"), removalAt(t, 42, "agent", "a,b", "a"),
+		parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1, 2}, dsTTL: 120, dsTold: true})
+	r.dsThere = func(seen parentSeen) bool { return !slices.Contains(seen.ds, 2) }
+	for range 4 {
+		r.next()
+	}
+	if !slices.Contains(r.withdrawals, "n.role.example CDS") {
+		t.Fatalf("its CDS did not go: %v, steps %v", r.withdrawals, r.taken())
+	}
+	msg, err = r.conf.goOnPastParent(r.zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg, "its TTLs are counted from now") {
+		t.Errorf("the word at the DS step's watch: %q", msg)
 	}
 }
 

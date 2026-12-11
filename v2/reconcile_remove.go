@@ -1348,7 +1348,9 @@ func (s *InstructionStore) parentWord(zone, step string) bool {
 // goOnPastParent is the word of the operator of this agent, the zone's leader
 // (agent parentsync go-on, decision 110): the step held, which watches a parent
 // that does not move, stops watching it. What follows the watch runs as ever,
-// its TTLs counted from now. Refused unless a step here watches the parent.
+// its TTLs counted from now; a DS step's look, before its CDS goes, has its TTLs
+// counted from its first read past the withdrawal (removalDSLook), and says so.
+// Refused unless a step here watches the parent.
 func (conf *Config) goOnPastParent(zone string) (string, error) {
 	rb := &conf.InternalMp.reconciles
 	key := canonicalName(zone)
@@ -1361,6 +1363,9 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 	if step == "" {
 		return "", fmt.Errorf("no removal's step here watches the parent of zone %s", zone)
 	}
+	// the step not taken yet: the watch is its look, before its CDS goes
+	in, ok := conf.InternalMp.Instructions.reconcileInputs(zone)
+	look := ok && in.hasStep && !slices.Contains(in.step.Taken, step)
 	if err := conf.InternalMp.Instructions.giveParentWord(zone, step, active); err != nil && !errors.Is(err, errToldUnchanged) {
 		return "", fmt.Errorf("zone %s: the word for step %q could not be kept: %w", zone, step, err)
 	}
@@ -1372,6 +1377,11 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 	seen, _ := conf.parentNow(zone)
 	lg.Warn("the leader's operator gave the word: a removal's step no longer watches the parent", "zone", zone, "step", step, "parent_ns", seen.ns, "parent_ds", seen.ds)
 	conf.askThaw(zone)
+	if look {
+		// its wait starts at its first read past the withdrawal, not here
+		// (CodeRabbit 4872521870 on #373)
+		return fmt.Sprintf("Zone %s: step %q no longer waits for a look at the parent before its CDS goes, and the parent may still hold what leaves; its TTLs are counted from when the CDS withdrawal is confirmed", zone, step), nil
+	}
 	return fmt.Sprintf("Zone %s: step %q no longer watches the parent, which may still hold what leaves; its TTLs are counted from now", zone, step), nil
 }
 
