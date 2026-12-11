@@ -98,7 +98,7 @@ func serverRoleHolds(conf *Config, zone string, step InstrStep) bool {
 // wants; and at the provider's own agent,
 // once the step has waited transferHelpAfter, what its operator must point
 // where.
-func serverRoleStatus(conf *Config, zone string, step heldStep, now time.Time) string {
+func serverRoleStatus(conf *Config, zone string, step heldStep, in *Instructions, now time.Time) string {
 	id, ok := serverRoleOf(step.InstrStep)
 	mp := conf.MpConfig()
 	if !ok || mp == nil {
@@ -113,7 +113,6 @@ func serverRoleStatus(conf *Config, zone string, step heldStep, now time.Time) s
 	}
 	// where no provider signs there is no upstream to name, nor to point
 	// at: the serial alone is checked (servingFromUpstream)
-	in := instructionsFor(ZoneName(zone))
 	if noProviderSigns(in, id) {
 		return fmt.Sprintf("waiting for %s's nameservers to serve the zone at serial %d or later", id, copySerial(zone))
 	}
@@ -317,9 +316,9 @@ func noProviderSigns(in *Instructions, id string) bool {
 // nameservers: the SOA serial at min or later, signed by its upstream's keys
 // (servingChainOK); where no provider signs, the serial alone. An upstream or
 // a signer named whose keys have not reached this agent is waited for. mp is
-// the config the check read, never nil.
-func (conf *Config) servingFromUpstream(ctx context.Context, mp *MultiProviderConf, zone string, min uint32) (uint32, error) {
-	in := instructionsFor(ZoneName(zone))
+// the config the check read, never nil; in, the reading its step is named
+// under (confirmed).
+func (conf *Config) servingFromUpstream(ctx context.Context, mp *MultiProviderConf, zone string, in *Instructions, min uint32) (uint32, error) {
 	if noProviderSigns(in, mp.Identity) {
 		return servingSerialOK(ctx, zone, mp.Local.Nameservers, min)
 	}
@@ -392,6 +391,16 @@ func (conf *Config) stepName(zone string, step InstrStep) string {
 	return stepNameAt(serial, step)
 }
 
+// activeReading is the zone's active serial and its reading, read together;
+// with no active serial known, 0 and the zone's instructions, as stepName
+// and instructionsFor have them.
+func (conf *Config) activeReading(zone string) (uint32, *Instructions) {
+	if in, ok := conf.InternalMp.Instructions.reconcileInputs(zone); ok {
+		return in.active.Serial, in.active.Reading
+	}
+	return 0, instructionsFor(ZoneName(zone))
+}
+
 func stepNameAt(serial uint32, step InstrStep) string {
 	if len(step.Taken) == 0 {
 		return ""
@@ -411,9 +420,12 @@ func (z *zoneSerials) stepName() string {
 // confirmed is whether this agent's nameservers serve the zone as step
 // needs, at the serial floor gives or later; a check starts when none runs
 // and the latest is older than transferRecheck. Once confirmed it stays so
-// for the step.
+// for the step. The check goes by the reading the step is named under, read
+// with its serial: read again at the check, an activation meanwhile had it
+// check the next serial's upstream for this step (CodeRabbit on #365).
 func (b *transferBook) confirmed(conf *Config, zone string, step InstrStep, floor func(context.Context) (uint32, error)) bool {
-	name := conf.stepName(zone, step)
+	serial, in := conf.activeReading(zone)
+	name := stepNameAt(serial, step)
 	b.mu.Lock()
 	if b.zones == nil {
 		b.zones = map[string]*transferCheck{}
@@ -430,7 +442,7 @@ func (b *transferBook) confirmed(conf *Config, zone string, step InstrStep, floo
 	start := b.start
 	b.mu.Unlock()
 	if kick {
-		check := func() { conf.checkTransfer(zone, name, floor) }
+		check := func() { conf.checkTransfer(zone, name, in, floor) }
 		if start == nil {
 			go check()
 		} else {
@@ -452,7 +464,7 @@ func (b *transferBook) held(zone, name string) bool {
 // its upstream (servingFromUpstream): at an SOA serial no lower than floor
 // gives, signed by its upstream's keys where a provider signs. The outcome is
 // logged when it changes.
-func (conf *Config) checkTransfer(zone, name string, floor func(context.Context) (uint32, error)) {
+func (conf *Config) checkTransfer(zone, name string, in *Instructions, floor func(context.Context) (uint32, error)) {
 	b := &conf.InternalMp.transfers
 	mp := conf.MpConfig()
 	if mp == nil {
@@ -470,7 +482,7 @@ func (conf *Config) checkTransfer(zone, name string, floor func(context.Context)
 	var served uint32
 	min, err := floor(ctx)
 	if err == nil {
-		served, err = conf.servingFromUpstream(ctx, mp, zone, min)
+		served, err = conf.servingFromUpstream(ctx, mp, zone, in, min)
 	}
 	b.mu.Lock()
 	c := b.zones[canonicalName(zone)]

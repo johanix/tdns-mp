@@ -222,7 +222,7 @@ func TestALiftedCopyDoesNotStallTheServerRoleStep(t *testing.T) {
 	step := serverRoleStep(srNewcomer)
 	want := "waiting for n.role.example.'s nameservers to serve the zone from its upstream at serial 40 or later"
 	now := time.Now()
-	if got := serverRoleStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, now); got != want {
+	if got := serverRoleStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, instructionsFor(ZoneName(r.zone)), now); got != want {
 		t.Errorf("the status: %q, want %q", got, want)
 	}
 	serving(t, soa(t, r.zone, 39, r.key, r.priv), nil)
@@ -298,7 +298,7 @@ func TestAServerRoleWithNoSignerHoldsAtTheSerialAlone(t *testing.T) {
 	}
 	// the status names no upstream, and tells no operator to point at one
 	now := time.Now()
-	if got, want := serverRoleStatus(conf, zone, heldStep{InstrStep: step, at: now.Add(-transferHelpAfter)}, now), "waiting for n.role.example.'s nameservers to serve the zone at serial 1 or later"; got != want {
+	if got, want := serverRoleStatus(conf, zone, heldStep{InstrStep: step, at: now.Add(-transferHelpAfter)}, instructionsFor(ZoneName(zone)), now), "waiting for n.role.example.'s nameservers to serve the zone at serial 1 or later"; got != want {
 		t.Errorf("no signer: the status %q, want %q", got, want)
 	}
 	conf.InternalMp.transfers.zones[canonicalName(zone)].at = time.Now().Add(-transferRecheck)
@@ -371,22 +371,22 @@ func TestTheStatusSaysWhatTheOperatorMustPoint(t *testing.T) {
 	want := "waiting for n.role.example.'s nameservers to serve the zone from its upstream at serial 1 or later"
 	point := "its operator must point ns1.n.example., ns2.n.example. at a.role.example. for the zone's transfer"
 	now := time.Now()
-	if got := serverRoleStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, now); got != want {
+	if got := serverRoleStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, instructionsFor(ZoneName(r.zone)), now); got != want {
 		t.Errorf("the status: %q, want %q", got, want)
 	}
-	got := serverRoleStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now.Add(-transferHelpAfter)}, now)
+	got := serverRoleStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now.Add(-transferHelpAfter)}, instructionsFor(ZoneName(r.zone)), now)
 	if !strings.HasPrefix(got, want) || !strings.HasSuffix(got, point) {
 		t.Errorf("the status after a while: %q, want what to point where", got)
 	}
 	other := newServingRig(t, "status.other.serving.example.", "b.role.example.")
-	if got := serverRoleStatus(other.conf, other.zone, heldStep{InstrStep: step, at: now.Add(-transferHelpAfter)}, now); !strings.HasPrefix(got, "waiting for n.role.example.'s") || strings.Contains(got, "point") {
+	if got := serverRoleStatus(other.conf, other.zone, heldStep{InstrStep: step, at: now.Add(-transferHelpAfter)}, instructionsFor(ZoneName(other.zone)), now); !strings.HasPrefix(got, "waiting for n.role.example.'s") || strings.Contains(got, "point") {
 		t.Errorf("another agent's status: %q", got)
 	}
 	serving(t, soa(t, r.zone, 1, r.key, r.priv), nil)
 	if !serverRoleHolds(r.conf, r.zone, step) {
 		t.Fatal("not held")
 	}
-	if got := serverRoleStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, now); got != "" {
+	if got := serverRoleStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, instructionsFor(ZoneName(r.zone)), now); got != "" {
 		t.Errorf("the status once held: %q", got)
 	}
 }
@@ -408,6 +408,51 @@ func TestWhatTheOperatorMustPointAtIsByTheStatussReading(t *testing.T) {
 	want := "; its operator must point ns1.n.example., ns2.n.example. at b.role.example. for the zone's transfer"
 	if got := operatorMustPoint(r.conf, r.conf.MpConfig(), in, r.zone, srNewcomer); got != want {
 		t.Errorf("by the reading handed: %q, want %q", got, want)
+	}
+}
+
+// The status runners go by the reading handed, the active reading the step
+// was read with (CodeRabbit on #365). Read again, an activation meanwhile
+// had one line tell one serial's step by the next one's reading: its wait,
+// and the upstream to point at. The zone's own reading has the newcomer's
+// upstream a; one reading handed has b, another no upstream and no signer.
+func TestTheStatusRunnersGoByTheReadingHanded(t *testing.T) {
+	r := newServingRig(t, "handed.serving.example.", srNewcomer)
+	reading := func(zone string, records ...string) *Instructions {
+		t.Helper()
+		instrTestZone(t, zone, records...)
+		in := instructionsFor(ZoneName(zone))
+		if in == nil {
+			t.Fatalf("no reading of %s", zone)
+		}
+		return in
+	}
+	toB := reading("b.handed.serving.example.", `3600 IN HSYNC3 ON a `+srUpstream+` .`, `3600 IN HSYNC3 ON b b.role.example. .`,
+		`3600 IN HSYNC3 ON n `+srNewcomer+` b`, `3600 IN HSYNCPARAM `+numberedText(`servers="a,b,n" signers="a,b"`))
+	unsigned := reading("unsigned.handed.serving.example.", `3600 IN HSYNC3 ON n `+srNewcomer+` .`, `3600 IN HSYNCPARAM `+numberedText(`servers="n"`))
+	const atB = "at b.role.example. for the zone's transfer"
+	now := time.Now()
+	waited := heldStep{InstrStep: serverRoleStep(srNewcomer), at: now.Add(-transferHelpAfter)}
+	if got := serverRoleStatus(r.conf, r.zone, waited, toB, now); !strings.HasSuffix(got, atB) {
+		t.Errorf("a server role's status by a reading with the upstream b: %q", got)
+	}
+	if got, want := serverRoleStatus(r.conf, r.zone, waited, unsigned, now), "waiting for n.role.example.'s nameservers to serve the zone at serial 1 or later"; got != want {
+		t.Errorf("a server role's status by a reading where no provider signs: %q, want %q", got, want)
+	}
+	step := r.holdingUpstreamStep(t)
+	if got := upstreamStatus(r.conf, r.zone, heldStep{InstrStep: step, at: now}, toB, now); !strings.HasSuffix(got, atB) {
+		t.Errorf("an upstream's status by a reading with the upstream b: %q", got)
+	}
+	// the status line hands its runners the active reading it read the step
+	// with: the store's, b, where the zone's own copy says a
+	store := loadStore(t, nil)
+	knownAs(t, store, r.zone, toB)
+	if err := store.setStep(r.zone, sd(toB), step, nil); err != nil {
+		t.Fatal(err)
+	}
+	r.conf.InternalMp.Instructions = store
+	if line := r.conf.reconcileLine(r.zone, now); !strings.Contains(line, atB) {
+		t.Errorf("the status line by the store's reading, with the upstream b: %q", line)
 	}
 }
 

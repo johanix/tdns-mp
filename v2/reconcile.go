@@ -77,7 +77,9 @@ type stepRunner struct {
 	holds func(conf *Config, zone string, step InstrStep) bool
 	// status is what the step held waits for, as this agent's status shows
 	// it (S18a: a newcomer's nameservers); "" for nothing. Nil for none.
-	status func(conf *Config, zone string, step heldStep, now time.Time) string
+	// in is the active reading the step was read with: read again, a line
+	// could tell one serial's step by the next one's reading.
+	status func(conf *Config, zone string, step heldStep, in *Instructions, now time.Time) string
 }
 
 // stepRunners are the runners registered, in the order they were.
@@ -1185,7 +1187,7 @@ func (conf *Config) reconcileLine(zone string, now time.Time) string {
 		if r.status == nil || !in.hasStep {
 			continue
 		}
-		if s := r.status(conf, in.name, in.step, now); s != "" {
+		if s := r.status(conf, in.name, in.step, in.active.Reading, now); s != "" {
 			line += ", " + s
 		}
 	}
