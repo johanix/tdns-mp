@@ -165,8 +165,12 @@ Once you accept the layout and confirm the preview, it:
 Re-runs are safe: existing values (the port layout and
 the signer's downstream secondaries among them) become
 the prompt defaults, existing key material and the
-example zone file are left alone, and you are asked
-before any live server's config is replaced. A re-run
+example zone file are left alone (missing ones are
+made, also on a run that changes no config), and you
+are asked before any live server's config is replaced.
+A new client certificate has a new pin: an access file
+configure left as it is then lacks it, and the run says
+what to add. A re-run
 renders the daemon configs anew, though: any other hand
 edit of them is replaced. The preview compares the old
 and the new file line by line, by position: an edited
@@ -206,9 +210,9 @@ certificate the daemon serves there; tdns-mpcli trusts
 the daemon by it, and presents the `client:`
 certificate. Run as root on the daemon's host,
 tdns-mpcli uses the daemon's local admin socket (it does
-so for an entry whose `baseurl:` is an address the
-daemon listens on), and goes over TCP only when it is
-not root or with `--tcp`. The tdns-mp commands are
+not for an entry whose `baseurl:` is an address of
+another host), and goes over TCP with `--tcp`, or where
+the socket cannot be used. The tdns-mp commands are
 served over TCP too, to the role the daemon's access
 file gives the client; admin commands only on the
 socket.
@@ -217,9 +221,12 @@ The comment beside each `baseurl:` is the same API at
 the public IP: what a copy of the file on another host
 uses. The APIs listen on the internal IP only, so the
 public IP must reach it first: in a NAT setup, forward
-each API port of the public IP to the internal IP; on a
-host that has the public IP, add it to the daemon's
-`apiserver.addresses`. With the internal IP
+each API port of the public IP to the internal IP. On a
+host that has the public IP itself, re-run configure
+with it as the internal IP: configure renders the
+daemons' configs anew on every run, so an address added
+to `apiserver.addresses` by hand is gone after the next
+run. With the internal IP
 `127.0.0.1`, no other host reaches the APIs at all;
 re-run configure with an internal IP the public IP
 reaches. The comment is left out where the public IP is
