@@ -23,7 +23,9 @@ func interview(t *testing.T, current CoordinatedValues, answers []string) (Coord
 
 // The prompts before the port layout, on a first run without an auditor.
 var firstRunAnswers = []string{
-	"", "", "", "", // keys, certs, public IP, internal IP: the defaults
+	"", "", // keys, certs: the defaults
+	"203.0.113.5", // public IP: a first run has no default
+	"",            // internal IP: the default
 	"agent.alpha.example.", "signer.alpha.example.", "combiner.alpha.example.",
 	"n",    // no auditor
 	"", "", // the agent zone's NS and NOTIFY: none

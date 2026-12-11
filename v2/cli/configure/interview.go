@@ -25,11 +25,11 @@ import (
 	"github.com/miekg/dns"
 )
 
-// Defaults used when a prompt has no seed value (first run).
+// Defaults used when a prompt has no seed value (first run). The public
+// IP has none: publicIPDefault.
 const (
 	defaultKeysDir    = "/etc/tdns/keys"
 	defaultCertsDir   = "/etc/tdns/certs"
-	defaultPublicIP   = "127.0.0.1"
 	defaultInternalIP = "127.0.0.1"
 )
 
@@ -42,14 +42,19 @@ func runInterview(p *Prompter, current CoordinatedValues, l fsLayout) (Coordinat
 	fmt.Fprintln(p.Out, "\n=== Global ===")
 	out.Global.KeysDir = p.Ask("keys directory", OrDefault(current.Global.KeysDir, defaultKeysDir), AbsDir)
 	out.Global.CertsDir = p.Ask("certs directory", OrDefault(current.Global.CertsDir, defaultCertsDir), AbsDir)
-	out.Global.PublicIP = askIP(p, "public IP (advertised to peers, in TLS certs and in the example zone)", OrDefault(current.Global.PublicIP, defaultPublicIP))
+	out.Global.PublicIP = askIP(p, "public IP (advertised to peers, in TLS certs, in the example zone and in tdns-mpcli's baseurl:)",
+		publicIPDefault(current.Global), publicIP)
+	if out.Global.PublicIP == "" {
+		// Only when the input closed: the prompt takes no empty answer.
+		return out, fmt.Errorf("input closed with no public IP")
+	}
 
 	// InternalIP is what each role binds and what the roles dial each other on.
 	// On a same-host deployment 127.0.0.1 is correct; on AWS EC2 / multi-host
 	// setups the operator must supply a private IP that is actually on the
 	// local interface (the public IP often is not).
 	internalSeed := OrDefault(current.Global.InternalIP, defaultInternalIP)
-	out.Global.InternalIP = askIP(p, "internal IP (bind address + inter-role dial target; 127.0.0.1 for single-host)", internalSeed)
+	out.Global.InternalIP = askIP(p, "internal IP (bind address + inter-role dial target; 127.0.0.1 for single-host)", internalSeed, ipLiteral)
 
 	fmt.Fprintln(p.Out, "\n=== Identities ===")
 	out.Agent.Identity = p.AskIdentity("agent identity", current.Agent.Identity)
@@ -399,12 +404,52 @@ func ipLiteral(s string) error {
 	return nil
 }
 
-// askIP asks for an IP address and returns it as canonicalIP gives it,
-// saying so when that is not how it was typed: the address is written into
-// the configs and compared with what a re-run reads back, so it has one
-// form.
-func askIP(p *Prompter, label, dflt string) string {
-	raw := p.Ask(label, canonicalIP(dflt), ipLiteral)
+// publicIP accepts an IP address that peers and a tdns-mpcli on another
+// host can reach this provider at: not loopback (all of 127.0.0.0/8, ::1),
+// not unspecified (0.0.0.0, ::), not multicast, not link-local, not the
+// limited broadcast address. Private addresses (RFC 1918, IPv6 ULA) are
+// accepted, so a stack can be tried out on a local network.
+func publicIP(s string) error {
+	if err := ipLiteral(s); err != nil {
+		return err
+	}
+	ip := net.ParseIP(s)
+	var why string
+	switch {
+	case ip.IsLoopback():
+		why = "a loopback address"
+	case ip.IsUnspecified():
+		why = "the unspecified address"
+	case ip.IsMulticast():
+		why = "a multicast address"
+	case ip.IsLinkLocalUnicast():
+		why = "a link-local address"
+	case ip.Equal(net.IPv4bcast):
+		why = "the broadcast address"
+	default:
+		return nil
+	}
+	return fmt.Errorf("%s is %s; the public IP is where peers and a tdns-mpcli on another host reach this provider (a private address such as 10.0.0.5 or fd00::5 is fine for a local test)", s, why)
+}
+
+// publicIPDefault is the public IP prompt's default: the public IP of the
+// configs on disk when the prompt takes it, else their internal IP when it
+// does, else none, and the operator types one.
+func publicIPDefault(g GlobalValues) string {
+	for _, ip := range []string{g.PublicIP, g.InternalIP} {
+		if ip != "" && publicIP(canonicalIP(ip)) == nil {
+			return ip
+		}
+	}
+	return ""
+}
+
+// askIP asks for an IP address that v takes and returns it as canonicalIP
+// gives it, saying so when that is not how it was typed: the address is
+// written into the configs and compared with what a re-run reads back, so
+// it has one form. "" only when the input closed with no default.
+func askIP(p *Prompter, label, dflt string, v Validator) string {
+	raw := p.Ask(label, canonicalIP(dflt), v)
 	ip := canonicalIP(raw)
 	if ip != raw {
 		fmt.Fprintf(p.Out, "  using %s\n", ip)
