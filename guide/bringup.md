@@ -49,11 +49,12 @@ sudo tdns-mpcli configure
 
 Answer the interview prompts (keys dir, certs dir,
 public IP, internal IP, identities for each role,
-whether the signer also serves DNS on port 53, and the
-port layout). The signer gets port 53 only if you say
-so: a signer that ships its zones to downstream
-secondaries does not need it. On re-runs the existing
-values become defaults.
+whether the signer also serves DNS on port 53, the
+signer's downstream secondaries, and the port layout).
+The signer gets port 53 only if you say so: a signer
+that ships its zones to downstream secondaries does not
+need it. On re-runs the existing values become
+defaults.
 
 The command writes `/etc/tdns/{tdns-mpcombiner,
 tdns-mpsigner, tdns-mpagent, tdns-mpcli}.yaml` (plus

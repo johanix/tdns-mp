@@ -80,12 +80,15 @@ The interview asks for:
   port 53; one that ships the signed zones to downstream
   secondaries does not. On a re-run the default is
   whether the signer's config listens on 53.
-
-configure does not ask for those downstream secondaries.
-The generated signer allows zone transfers only from the
-internal address and NOTIFYs only the agent; add each
-secondary by hand to `downstreams` and `notify` of
-the `mpzone` template in `tdns-mpsigner.yaml`.
+- **Downstream secondaries of the signer** — the IP
+  address (or IP:port; port 53 if none) of each
+  nameserver that transfers the signed zones from the
+  signer's DNS port and serves them to the public.
+  configure puts each one in `notify` and `downstreams`
+  of the `mpzone` template in `tdns-mpsigner.yaml`,
+  besides the agent and the internal address. Optional;
+  `-` gives none. A signer without port 53 reaches the
+  public only through them.
 
 It then shows the port layout (the defaults below, with
 53 for the signer only if you said yes):
@@ -128,11 +131,15 @@ Once you accept the layout and confirm the preview, it:
    admin sockets before overwriting their config, so you
    do not get blindsided by a restart-on-edit.
 
-Re-runs are safe: existing values (the port layout
-among them) become the prompt defaults, existing key
-material and the example zone
-file are left alone, and you are asked before any live
-server's config is replaced.
+Re-runs are safe: existing values (the port layout and
+the signer's downstream secondaries among them) become
+the prompt defaults, existing key material and the
+example zone file are left alone, and you are asked
+before any live server's config is replaced. A re-run
+renders the daemon configs anew, though: any other hand
+edit of them is replaced. The preview shows it as
+removed lines; answer no there and redo the edit
+afterwards, or keep it out of configure's way.
 
 ## 3. Start the Daemons
 
