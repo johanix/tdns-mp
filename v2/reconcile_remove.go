@@ -771,29 +771,16 @@ func (b *reconcileBook) lookByWord(zone, wait string) bool {
 	return zr != nil && zr.lookWord[wait]
 }
 
-// lookPartly: the step's look last passed on a look a server of the parent
-// had not told its DS in; wait is the step's (waitOf).
-func (b *reconcileBook) lookPartly(zone, wait string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	zr := b.zones[zone]
-	return zr != nil && zr.lookPart[wait]
-}
-
 // passedLook keeps how the step's look passed: by the word, the parent not
-// read, or by a read, partly when a server of the parent had not told its DS
-// in it; wait is the step's (waitOf).
-func (b *reconcileBook) passedLook(zone, wait string, byWord, partly bool) {
+// read, or by a read; wait is the step's (waitOf).
+func (b *reconcileBook) passedLook(zone, wait string, byWord bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	zr := b.zone(zone)
 	if zr.lookWord == nil {
 		zr.lookWord = map[string]bool{}
 	}
-	if zr.lookPart == nil {
-		zr.lookPart = map[string]bool{}
-	}
-	zr.lookWord[wait], zr.lookPart[wait] = byWord, partly
+	zr.lookWord[wait] = byWord
 }
 
 // largestZoneNSTTL keeps the largest TTL of the zone's own NS RRset read in
@@ -990,11 +977,11 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 // one that reads the parent. The leader's operator's word goes on past it; in is
 // the transition the step is of, kept with the watch as the waits keep it.
 func (conf *Config) removalDSLook(zone, step string, in SerialDigest) string {
-	if seen, ok := conf.parentNow(zone); ok || conf.InternalMp.Instructions.parentWord(zone, step) {
+	if _, ok := conf.parentNow(zone); ok || conf.InternalMp.Instructions.parentWord(zone, step) {
 		// the step is not taken yet: its wait counts from its first read past
 		// its CDS withdrawal, not from a word given here (goOnPastParent)
 		conf.InternalMp.reconciles.forgetWait(canonicalName(zone), waitOf(step, in))
-		conf.InternalMp.reconciles.passedLook(canonicalName(zone), waitOf(step, in), !ok, ok && !seen.dsTold)
+		conf.InternalMp.reconciles.passedLook(canonicalName(zone), waitOf(step, in), !ok)
 		return ""
 	}
 	conf.InternalMp.reconciles.watches(canonicalName(zone), step, in)
@@ -1010,12 +997,10 @@ func (conf *Config) removalDSLook(zone, step string, in SerialDigest) string {
 // told, or its KSKs not held here (none of them, or not every one it names:
 // leaverDS), what is left cannot be read: an hour plus the delay, and with its
 // KSKs not held the watch goes by dsLeft. So too past a look the word passed,
-// the parent not read, or one a server of the parent had not told its DS in: the
-// parent may have dropped its DS with its CDS, before any read of that server
-// here (CodeRabbit 4872521858 on #373). The leader's operator's word ends the
-// watch, not what follows it; a word kept from before a restart waits for the
-// parent to be read again (unsure); in is the transition the step is of. "" once
-// passed.
+// the parent not read: the parent may have dropped its DS with its CDS, before
+// any read here. The leader's operator's word ends the watch, not what follows
+// it; a word kept from before a restart waits for the parent to be read again
+// (unsure); in is the transition the step is of. "" once passed.
 func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) string {
 	if !conf.removalWithdrawn(zone, id, "CDS") {
 		// nothing counts before the withdrawal, a word given earlier included
@@ -1060,8 +1045,6 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 		outcome, said = "server-silent", "for the hour, as a server of the parent has not told of its DS,"
 	case rb.lookByWord(key, wait):
 		outcome, said = "unread-before", "for the hour, as the parent was not read before its CDS went,"
-	case rb.lookPartly(key, wait):
-		outcome, said = "untold-before", "for the hour, as a server of the parent had not told of its DS before its CDS went,"
 	default:
 		if rb.sayOnce(key, wait+" at once") {
 			lg.Info("a removal's DS step ends at once", "zone", zone, "provider", id, "outcome", "never-seen", "parent_servers", len(seen.each))

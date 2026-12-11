@@ -295,44 +295,6 @@ func TestAParentDroppingTheDSAtTheWithdrawalDoesNotMakeItNeverSeen(t *testing.T)
 	}
 }
 
-// The look the DS step passed on, before its CDS went, did not hear every server
-// tell of its DS: one that did not may have served the leaver's DS and dropped
-// it with its CDS. A later look at every server finding none does not make it
-// never seen: the hour stays (CodeRabbit 4872521858 on #373).
-func TestALookBeforeTheWithdrawalWithAServerUntoldKeepsTheHour(t *testing.T) {
-	logs := captureLog(t)
-	r := newLeaverRigAt(t, "dspartly.remove.example.", removalAt(t, 41, "agent", "a,b", "a,n"), removalAt(t, 42, "agent", "a,b", "a"),
-		parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1}, dsTTL: 120})
-	r.newLook()
-	withdraw := askWithdrawal
-	askWithdrawal = func(conf *Config, zone string, w Withdraw) {
-		withdraw(conf, zone, w)
-		if w.RRtype == "CDS" {
-			r.served(parentSeen{ns: r.parent.ns, nsTTL: 60, ds: []uint16{1}, dsTTL: 120, dsTold: true})
-		}
-	}
-	for range 4 {
-		r.next()
-	}
-	if !slices.Contains(r.withdrawals, "n.role.example CDS") {
-		t.Fatalf("its CDS did not go: %v, steps %v", r.withdrawals, r.taken())
-	}
-	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") || strings.Contains(logs.String(), "outcome=never-seen") {
-		t.Fatalf("its DNSKEY went at once, a server not heard before its CDS went: %v, steps %v", r.withdrawals, r.taken())
-	}
-	if !strings.Contains(logs.String(), "outcome=untold-before") {
-		t.Errorf("no untold-before wait: %s", logs)
-	}
-	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "for the hour, as a server of the parent had not told of its DS before its CDS went, until ") {
-		t.Errorf("the status: %q", line)
-	}
-	r.aged(66 * time.Minute)
-	r.next()
-	if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
-		t.Errorf("its DNSKEY did not go after the hour and the delay: %v, steps %v", r.withdrawals, r.taken())
-	}
-}
-
 // A look before the first that counts, no server telling the NS RRset, saw the
 // leaver's DS served; the first that counts finds it gone. It was seen, so the
 // step waits its TTL and the delay: it does not end at once (CodeRabbit
