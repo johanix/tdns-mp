@@ -339,9 +339,10 @@ func TestADSSeenOnlyBeforeTheFirstLookThatCountsShortensNoWait(t *testing.T) {
 		name string
 		ttl  uint32        // the DS TTL the look before the first that counts saw
 		wait time.Duration // the DS step's wait, the delay left out
+		said string        // the status's
 	}{
-		{"short", 120, removalTTLUnknown},
-		{"long", 7200, 2 * time.Hour},
+		{"short", 120, removalTTLUnknown, "for the hour, as a server of the parent has not told of its DS, until "},
+		{"long", 7200, 2 * time.Hour, "for the DS TTL of 2h0m0s, as a server of the parent has not told of its DS, until "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLog(t)
@@ -363,6 +364,9 @@ func TestADSSeenOnlyBeforeTheFirstLookThatCountsShortensNoWait(t *testing.T) {
 			}
 			if want := "parent_ds_ttl=" + tc.wait.String(); !strings.Contains(logs.String(), "outcome=server-silent") || !strings.Contains(logs.String(), want) {
 				t.Errorf("no server-silent wait with %s: %s", want, logs)
+			}
+			if line := r.conf.thawLine(r.zone); !strings.Contains(line, tc.said) {
+				t.Errorf("the status: %q", line)
 			}
 			r.aged(tc.wait + parentPublishDelayDefault - time.Minute)
 			r.next()

@@ -1055,18 +1055,18 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	unread := rb.unreadDS(key)
 	theirsUnread := keysHeld && slices.ContainsFunc(unread.dsEver, theirs)
 	ttl, ttlSeen := removalTTLUnknown, false
-	outcome, said := "ds-seen", "for the DS TTL"
+	outcome, said, why := "ds-seen", "for the DS TTL", "" // why: what keeps the hour
 	switch {
 	case keysHeld && slices.ContainsFunc(seen.dsEver, theirs):
 		if seen.dsTTLKnown() {
 			ttl, ttlSeen = time.Duration(seen.dsTTL)*time.Second, true
 		}
 	case !keysHeld:
-		outcome, said = "keys-unknown", "for the hour, as this agent does not hold its KSKs,"
+		outcome, why = "keys-unknown", "as this agent does not hold its KSKs,"
 	case !seen.dsTold:
-		outcome, said = "server-silent", "for the hour, as a server of the parent has not told of its DS,"
+		outcome, why = "server-silent", "as a server of the parent has not told of its DS,"
 	case rb.lookByWord(key, wait):
-		outcome, said = "unread-before", "for the hour, as the parent was not read before its CDS went,"
+		outcome, why = "unread-before", "as the parent was not read before its CDS went,"
 	case theirsUnread:
 		outcome, ttl = "ds-seen-unread", 0
 		if seen.dsTTLKnown() {
@@ -1088,6 +1088,13 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 		}
 		if u >= ttl {
 			ttl, ttlSeen = u, true
+		}
+	}
+	if why != "" {
+		said = "for the hour, " + why
+		if ttl > removalTTLUnknown {
+			// the floor above, not the hour: the status names the TTL it waits
+			said = "for the DS TTL of " + ttl.String() + ", " + why
 		}
 	}
 	publish := parentPublishDelayFor(conf.MpConfig())
