@@ -647,7 +647,8 @@ func (conf *Config) offerHeld(ctx context.Context, zone ZoneName) (held bool, wh
 			lgAgent.Info("the zone's SIG(0) key is offered during the transition: a rollover under way waits for the parent to trust it", "zone", zone)
 			return false, ""
 		}
-		// a removal's NS or DS step (S17b), the step that takes the parent sync up (S20), or a joiner's DS step (S18b)
+		// a removal's NS or DS step (S17b), a take-up of the parent sync
+		// (S20), or a joiner's DS step (S18b)
 		if conf.InternalMp.reconciles.asksSync(canonicalName(string(zone))) || conf.parentSyncTakenUp(string(zone)) || conf.joinersDSAsked(string(zone)) {
 			lgAgent.Info("the zone's SIG(0) key is published and offered during the transition: a step's own sync waits for it", "zone", zone)
 			return false, ""

@@ -37,6 +37,7 @@ package tdnsmp
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -185,6 +186,12 @@ type parentSyncZone struct {
 	asked        time.Time // when the take-up last asked the leader's set-up
 	noKey        bool      // the zone's parent takes no UPDATE: no KEY to wait for
 	keyConfirmed bool      // every recipient has confirmed the take-up's KEY
+	// booked, bookedAt: the distribution of the KEY this take-up booked
+	// (publishZoneKey), and the serial of the instructions it ran under. A
+	// booking no transition's end forgets, an earlier take-up's, is not
+	// this one's (takeUpWait)
+	booked   string
+	bookedAt uint32
 }
 
 func (b *parentSyncBook) zone(zone string) *parentSyncZone {
@@ -268,7 +275,12 @@ func (conf *Config) turnCtx() context.Context {
 
 // agentsKeyWait is what step 3 waits for: this leader's try at the parent, in
 // the background, as a wait may not block the turn. A new leader, or one
-// restarted, tries again, and finds what the parent trusts now.
+// restarted, tries again, and finds what the parent trusts now. The try is
+// the lead's that asked for it: a run of that hold (delegationSyncRun),
+// which the hold's end stops (stopRunsOfLostLead), as every canceller of
+// the zone's parent work does (cancelParentWork, endDelegationSyncWork); a
+// try the hold has outlived, or that was stopped, sends nothing more and
+// keeps nothing.
 func (conf *Config) agentsKeyWait(zone string) string {
 	b := &conf.InternalMp.parentSyncs
 	done := false
@@ -276,8 +288,19 @@ func (conf *Config) agentsKeyWait(zone string) string {
 	if done {
 		return ""
 	}
+	hold := conf.holdOf(zone)
 	b.try(zone, func() {
-		conf.deleteAgentsKey(conf.turnCtx(), ZoneName(zone))
+		ctx, end := conf.delegationSyncRun(conf.turnCtx(), zone)
+		defer end()
+		if conf.holdOf(zone) != hold {
+			lg.Info("the lead that asked for the agents' SIG(0) key to be deleted at the parent has ended: nothing is sent", "zone", zone)
+			return
+		}
+		conf.deleteAgentsKey(ctx, ZoneName(zone))
+		if ctx.Err() != nil {
+			lg.Info("the delete of the agents' SIG(0) key at the parent was stopped: the next try goes again", "zone", zone, "why", context.Cause(ctx))
+			return
+		}
 		b.with(zone, func(z *parentSyncZone) { z.keyDone = true })
 		conf.askThaw(zone)
 	})
@@ -291,6 +314,12 @@ func (conf *Config) agentsKeyWait(zone string) string {
 func (conf *Config) deleteAgentsKey(ctx context.Context, zone ZoneName) {
 	b := &conf.InternalMp.parentSyncs
 	tell := func(keyids []uint16, why error) {
+		// a try that was stopped (the lead's end, the zone's parent work
+		// cancelled or ended) tells the owner nothing: the next try goes
+		// again
+		if ctx.Err() != nil {
+			return
+		}
 		what := "the zone's owner has to delete the agents' SIG(0) key at the parent"
 		if len(keyids) > 0 {
 			what = fmt.Sprintf("the parent may still trust the agents' SIG(0) key %v: the zone's owner has to delete it", keyids)
@@ -428,6 +457,10 @@ func (conf *Config) takeUpWait(zone string) string {
 		return published
 	}
 	st, booked := tm.rollKEYs.state(z)
+	if booked {
+		serial, _ := conf.InternalMp.Instructions.takenAt(zone, parentSyncTakeUpKey)
+		b.with(zone, func(z *parentSyncZone) { booked = z.booked == st.distID && z.bookedAt == serial })
+	}
 	if !booked {
 		conf.askTakeUp(zone)
 		return published
@@ -543,6 +576,11 @@ func (conf *Config) pickTakeUpKey(kdb *tdns.KeyDB, zone ZoneName, zk *zoneKey, m
 		return nil, err
 	}
 	if err := saveRoll(kdb, &sig0Roll{zone: zone, phase: rollTakeUp, oldKeyid: zk.held.keyid, newKeyid: newKeyid, started: time.Now()}); err != nil {
+		// a key with no record no later set-up finds: it goes, before
+		// anything has seen it, and the next set-up makes one again
+		if derr := sig0KeyChange(kdb, tdns.KeystorePost{Command: "sig0-mgmt", SubCommand: "delete", Zone: string(zone), Keyname: string(zone), Keyid: newKeyid}); derr != nil {
+			lg.Warn("the take-up's new SIG(0) key, kept under no record, could not be deleted", "zone", zone, "keyid", newKeyid, "err", derr)
+		}
 		return nil, fmt.Errorf("the take-up's new SIG(0) key of %s could not be kept: %w", zone, err)
 	}
 	lg.Info("the agents take the parent sync up with a new SIG(0) key", "zone", zone, "old", zk.held.keyid, "new", newKeyid)
@@ -554,22 +592,35 @@ func (conf *Config) pickTakeUpKey(kdb *tdns.KeyDB, zone ZoneName, zk *zoneKey, m
 }
 
 // madeSinceHandBack: keyid is the zone's take-up key (MPSig0TakeUp), made
-// under the instructions that took the sync up, serial, or later ones. A key
-// with no such record is older than the hand-back.
+// under the instructions that took the sync up, serial, or later ones, by
+// the serials' order (CompareSerial): a tag from before a wrap of the serial
+// is older, and one in RFC 1982's undefined half is not later. A key with no
+// such record is older than the hand-back.
 func madeSinceHandBack(kdb *tdns.KeyDB, zone ZoneName, keyid uint16, serial uint32) bool {
 	tagged, at, ok := loadTakeUpKey(kdb, zone)
-	return ok && tagged == keyid && at >= serial
+	return ok && tagged == keyid && (at == serial || CompareSerial(at, serial) > 0)
 }
 
 // loadTakeUpKey reads the zone's take-up key: its id and the serial it was
 // made under; ok false with none.
 func loadTakeUpKey(kdb *tdns.KeyDB, zone ZoneName) (keyid uint16, serial uint32, ok bool) {
+	keyid, serial, ok, _ = readTakeUpKey(kdb, zone)
+	return keyid, serial, ok
+}
+
+// readTakeUpKey is loadTakeUpKey with the error of a read that failed: a
+// zone with no take-up key has none (ok false), with no error.
+func readTakeUpKey(kdb *tdns.KeyDB, zone ZoneName) (keyid uint16, serial uint32, ok bool, err error) {
 	var id int
 	var at int64
-	if err := kdb.QueryRow(`SELECT keyid, serial FROM MPSig0TakeUp WHERE zonename = ?`, canonicalName(string(zone))).Scan(&id, &at); err != nil {
-		return 0, 0, false
+	err = kdb.QueryRow(`SELECT keyid, serial FROM MPSig0TakeUp WHERE zonename = ?`, canonicalName(string(zone))).Scan(&id, &at)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return 0, 0, false, nil
+	case err != nil:
+		return 0, 0, false, err
 	}
-	return uint16(id), uint32(at), true
+	return uint16(id), uint32(at), true, nil
 }
 
 // saveTakeUpKey keeps keyid as the zone's take-up key, made under serial,

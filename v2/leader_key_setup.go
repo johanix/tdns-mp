@@ -208,7 +208,15 @@ func (conf *Config) publishZoneKey(ctx context.Context, zone ZoneName, tk *keyPo
 		if err != nil {
 			return err
 		}
-		return conf.publishRolledKEY(zone, key)
+		if err := conf.publishRolledKEY(zone, key); err != nil {
+			return err
+		}
+		// the booking is this take-up's: one an earlier take-up left is no
+		// confirmation of this one's KEY (takeUpWait)
+		if st, ok := conf.InternalMp.MPTransport.rollKEYs.state(zone); ok {
+			conf.InternalMp.parentSyncs.with(string(zone), func(z *parentSyncZone) { z.booked, z.bookedAt = st.distID, serial })
+		}
+		return nil
 	}
 	lead, locations := lem.LeadStart(zone), publishLocations(zone)
 	if _, _, _, err := sendZoneKEYAt(conf.InternalMp.MPTransport, zone, keyRR, "", locations); err != nil {

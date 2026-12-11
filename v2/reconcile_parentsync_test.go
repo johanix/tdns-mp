@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -433,6 +434,139 @@ func TestParentsyncToOwnerDeletesTheAgentsKeyAtTheParent(t *testing.T) {
 			t.Errorf("the parent still trusts %v (old %d, new %d)", trusts, r.old.keyid, newKeyid)
 		}
 	})
+}
+
+// ctxParent is rollTestParent, which sends nothing on a context that is done,
+// as tdns's parent does.
+type ctxParent struct{ *rollTestParent }
+
+func (p ctxParent) update(ctx context.Context, zone ZoneName, adds, removes []dns.RR, signer *tdns.PrivateKeyCache) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return p.rollTestParent.update(ctx, zone, adds, removes, signer)
+}
+
+func (p ctxParent) keyState(ctx context.Context, zone ZoneName, keyid uint16) (uint8, error) {
+	state, err := p.rollTestParent.keyState(ctx, zone, keyid)
+	if cerr := ctx.Err(); cerr != nil {
+		return 0, cerr
+	}
+	return state, err
+}
+
+// Step 3's delete at the parent is the lead's that asked for it: the lead lost
+// while the try runs stops it, nothing more goes to the parent, the owner is
+// told nothing, and the step is not taken for done here, so this agent, if it
+// leads again, tries again. Before, the try ran under the turns' context, a
+// former leader sent the delete, and kept the step done (CodeRabbit
+// 4860586779).
+func TestStep3sDeleteStopsWhenTheLeadIsLost(t *testing.T) {
+	r := newParentSyncRig(t, "lost.parentsync.example.", "agent", "owner")
+	const hold = 7
+	le := r.lem.elections[ZoneName(r.zone)]
+	le.mu.Lock()
+	le.leadStart, le.holdStart = hold, hold
+	le.mu.Unlock()
+	r.conf.InternalMp.rollParent = ctxParent{r.parent}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	r.parent.mu.Lock()
+	r.parent.gate = func(uint16) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	r.parent.mu.Unlock()
+	r.agree()
+	r.thawNow()
+	r.toStep(psStep2)
+	r.passTTL()
+	r.toStep(psStep3)
+	r.next()
+	if _, ok := recvWithin(entered, 5*time.Second); !ok {
+		t.Fatal("step 3 did not ask the parent")
+	}
+	// another agent takes the lead, as noteLeaderLocked has it
+	r.lead(roleB, time.Now().Add(time.Hour))
+	r.conf.stopRunsOfLostLead(hold)
+	close(release)
+	r.conf.InternalMp.parentSyncs.wait()
+	if u := r.parent.updates(); len(u) != 0 {
+		t.Errorf("the parent got %+v after the lead was lost", u)
+	}
+	done := false
+	r.conf.InternalMp.parentSyncs.with(r.zone, func(z *parentSyncZone) { done = z.keyDone })
+	if done {
+		t.Error("step 3 is done here though its try was stopped")
+	}
+	if line := r.conf.InternalMp.parentSyncs.ownerTold(r.zone); line != "" {
+		t.Errorf("the owner was told: %q", line)
+	}
+}
+
+// Step 3's try is a run of the zone's parent work, so every canceller of
+// that work stops it, not only the lead's loss: the group's leader
+// invalidated (cancelParentWork), and the work ended with no cause
+// (endDelegationSyncWork). A try stopped so tells the owner nothing and is
+// not taken for done; the next try sends the delete. Before, only a lost
+// lead was told apart: the stopped try told the owner to delete the key and
+// kept the step done with no delete sent.
+func TestStep3sTryStoppedOnPurposeIsNotDone(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		stop func(conf *Config, zone string)
+	}{
+		{"the group's leader invalidated", func(conf *Config, zone string) {
+			conf.cancelParentWork(zone, "the group's leader is invalidated")
+		}},
+		{"the zone's parent work ended", func(conf *Config, zone string) { conf.endDelegationSyncWork(zone) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newParentSyncRig(t, "stopped.parentsync.example.", "agent", "owner")
+			r.conf.InternalMp.rollParent = ctxParent{r.parent}
+			entered, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			r.parent.mu.Lock()
+			r.parent.gate = func(uint16) {
+				once.Do(func() {
+					close(entered)
+					<-release
+				})
+			}
+			r.parent.mu.Unlock()
+			r.agree()
+			r.thawNow()
+			r.toStep(psStep2)
+			r.passTTL()
+			r.toStep(psStep3)
+			r.next()
+			if _, ok := recvWithin(entered, 5*time.Second); !ok {
+				t.Fatal("step 3 did not ask the parent")
+			}
+			c.stop(r.conf, r.zone)
+			close(release)
+			r.conf.InternalMp.parentSyncs.wait()
+			done := false
+			r.conf.InternalMp.parentSyncs.with(r.zone, func(z *parentSyncZone) { done = z.keyDone })
+			if done {
+				t.Errorf("step 3 is done here though its try was stopped (the parent got %+v)", r.parent.updates())
+			}
+			if line := r.conf.InternalMp.parentSyncs.ownerTold(r.zone); line != "" {
+				t.Errorf("the owner was told: %q", line)
+			}
+			r.conf.agentsKeyWait(r.zone)
+			r.conf.InternalMp.parentSyncs.wait()
+			if u := r.parent.updates(); len(u) != 1 || u[0].what != "delete" || u[0].keyid != r.key.keyid {
+				t.Errorf("the next try sent %+v, want one delete of %d", u, r.key.keyid)
+			}
+			r.conf.InternalMp.parentSyncs.with(r.zone, func(z *parentSyncZone) { done = z.keyDone })
+			if !done {
+				t.Error("step 3 is not done after the next try")
+			}
+		})
+	}
 }
 
 // The KEY stays until the key is deleted at the parent: a combiner applies it
@@ -882,6 +1016,35 @@ func TestATakeUpsRefusedKEYIsPublishedAgain(t *testing.T) {
 	}
 }
 
+// A KEY booking an earlier take-up left, which no transition's end forgets,
+// is not this take-up's: the step publishes its own KEY and waits for its
+// confirmations. Before, the earlier booking's confirmations ended the step,
+// with no KEY published, and the key the hand-over deleted at the parent was
+// offered (CodeRabbit 4860586790).
+func TestATakeUpDoesNotTakeAnEarlierTakeUpsConfirmations(t *testing.T) {
+	r := takeUpRig(t, "earlier.takeup.example.")
+	zone := string(r.zone)
+	r.lem.SetOnZoneJoined(func(z ZoneName) error {
+		return r.conf.leaderKeySetup(r.ctx, z, false)
+	})
+	tm := r.conf.InternalMp.MPTransport
+	const earlier = "an-earlier-take-up"
+	tm.rollKEYs.expect(r.zone, earlier, []string{canonicalName(string(r.them))})
+	tm.rollKEYs.heard(earlier, string(r.them), "SUCCESS", "", false)
+	if w := r.conf.takeUpWait(zone); w != "the zone's KEY to be published" {
+		t.Fatalf("an earlier take-up's booking, and the step waits for %q", w)
+	}
+	r.notPolled(t, "on an earlier take-up's confirmations")
+	waitUntil(t, "the take-up's own KEY is not booked", func() bool {
+		st, ok := tm.rollKEYs.state(r.zone)
+		return ok && st.distID != earlier
+	})
+	r.conf.InternalMp.parentSyncs.wait()
+	if w := r.conf.takeUpWait(zone); !strings.HasPrefix(w, "the zone's KEY confirmed by ") {
+		t.Errorf("the take-up's own KEY is booked, and the step waits for %q", w)
+	}
+}
+
 // The parent's trust stays owed under keyPending, not under the transition:
 // with the KEY confirmed the step is done while the parent has not taken the
 // key, and a sync waits for the key. A zone that uses no key has no KEY to
@@ -1215,6 +1378,112 @@ func TestANewLeaderInATakeUpKeepsAKeyMadeSinceTheHandBack(t *testing.T) {
 				t.Errorf("the take-up offered key %d, want the key taken, %d", keyid, k.keyid)
 			}
 		})
+	}
+}
+
+// A take-up's key taken from a peer whose take-up record cannot be kept here
+// is not taken: the round asks again, and the key is not left here as one
+// older than the hand-back, which the leader would replace with a key of its
+// own. Before, the import reported success with the key added and no record
+// (CodeRabbit 4860586706).
+func TestATakeUpsKeyWhoseRecordCannotBeKeptIsNotTaken(t *testing.T) {
+	r := takeUpRig(t, "unrecorded.takeup.example.")
+	kdb := r.mpzd.KeyDB
+	k := r.madeElsewhere(t)
+	r.publish(t, k)
+	if _, err := kdb.DB.Exec(HsyncTables["MPSig0TakeUp"]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kdb.DB.Exec(`CREATE TRIGGER no_takeup BEFORE INSERT ON MPSig0TakeUp BEGIN SELECT RAISE(ABORT, 'no take-up kept'); END`); err != nil {
+		t.Fatal(err)
+	}
+	answer := takeUpAnswer(k, strconv.FormatUint(uint64(r.takeUpSerial(t)), 10))
+	r.decide(map[AgentId]keyReply{r.them: answer})
+	if sig0RowByID(kdb, r.zone, tdns.Sig0StateActive, k.keyid) != nil {
+		t.Fatal("the key was taken with no take-up's record kept")
+	}
+	if _, err := kdb.DB.Exec(`DROP TRIGGER no_takeup`); err != nil {
+		t.Fatal(err)
+	}
+	r.decide(map[AgentId]keyReply{r.them: answer})
+	if sig0RowByID(kdb, r.zone, tdns.Sig0StateActive, k.keyid) == nil {
+		t.Fatal("the key was not taken once its record could be kept")
+	}
+	if ro := r.roll(t); ro != nil {
+		t.Errorf("the take-up made a key of its own in place of the one taken: %+v", ro)
+	}
+	if keyid, _, ok := loadTakeUpKey(kdb, r.zone); !ok || keyid != k.keyid {
+		t.Errorf("the take-up's key here: %d (%v), want %d", keyid, ok, k.keyid)
+	}
+}
+
+// A take-up key's serial is ordered as the instructions' serials are
+// (CompareSerial): across a wrap of the serial, an earlier take-up's key is
+// older than the hand-back, and a key made under later instructions is not.
+// Before, the plain numbers were compared, and the key the hand-over before
+// the wrap deleted at the parent was kept (CodeRabbit 4860586816).
+func TestATakeUpKeysSerialIsOrderedAcrossAWrap(t *testing.T) {
+	kdb := newMPTestKeyDB(t)
+	zone := ZoneName("wrap.takeup.example.")
+	const keyid = 4711
+	for _, tc := range []struct {
+		name       string
+		at, serial uint32
+		since      bool
+	}{
+		{"the same serial", 7, 7, true},
+		{"a later serial", 8, 7, true},
+		{"an earlier serial", 6, 7, false},
+		{"an earlier take-up's, before the wrap", 4294967295, 1, false},
+		{"made under later instructions, after the wrap", 1, 4294967295, true},
+		{"RFC 1982's undefined half", 7 + 1<<31, 7, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := saveTakeUpKey(kdb, zone, keyid, tc.at); err != nil {
+				t.Fatal(err)
+			}
+			if got := madeSinceHandBack(kdb, zone, keyid, tc.serial); got != tc.since {
+				t.Errorf("a key tagged %d, the take-up at %d: made since the hand-back %v, want %v", tc.at, tc.serial, got, tc.since)
+			}
+		})
+	}
+}
+
+// A take-up's new key whose roll record cannot be kept is deleted: no later
+// set-up would find it, and each would make one more. Before, every failed
+// save left a private key behind in the keystore (CodeRabbit 4860586802).
+func TestATakeUpKeyWhoseRecordCannotBeKeptGoes(t *testing.T) {
+	r := takeUpRig(t, "unkept.takeup.example.")
+	kdb := r.mpzd.KeyDB
+	if _, err := kdb.DB.Exec(HsyncTables["MPSig0Rolls"]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kdb.DB.Exec(`CREATE TRIGGER no_roll BEFORE INSERT ON MPSig0Rolls BEGIN SELECT RAISE(ABORT, 'no roll kept'); END`); err != nil {
+		t.Fatal(err)
+	}
+	before := r.keyCount(t)
+	zk, err := readZoneKey(kdb, r.zone)
+	if err != nil || zk.held == nil {
+		t.Fatalf("the zone's key: %+v (%v)", zk, err)
+	}
+	if _, err := r.conf.takeUpKey(kdb, r.zone, zk, false, r.takeUpSerial(t)); err == nil {
+		t.Fatal("the take-up's key was taken with no record kept")
+	}
+	if n := r.keyCount(t); n != before {
+		t.Errorf("the keystore holds %d keys after the failed save, want %d", n, before)
+	}
+	if _, err := kdb.DB.Exec(`DROP TRIGGER no_roll`); err != nil {
+		t.Fatal(err)
+	}
+	key, err := r.conf.takeUpKey(kdb, r.zone, zk, false, r.takeUpSerial(t))
+	if err != nil {
+		t.Fatalf("the take-up's key once the record can be kept: %v", err)
+	}
+	if ro := r.roll(t); ro == nil || ro.phase != rollTakeUp || ro.newKeyid != key.keyid {
+		t.Errorf("the take-up's record: %+v, want key %d", ro, key.keyid)
+	}
+	if n := r.keyCount(t); n != before+1 {
+		t.Errorf("the keystore holds %d keys, want %d", n, before+1)
 	}
 }
 
