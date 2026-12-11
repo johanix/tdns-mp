@@ -1358,7 +1358,9 @@ func (conf *Config) wireStamps(tm *MPTransportBridge, mp *MultiProviderConf, cry
 		}
 		t.stepHeld = conf.holdsStep
 		t.fetch = conf.fetchZone
-		t.copyStuck = func(zone string, told uint32, member string) { go warnCopyStuck(zone, told, member) }
+		t.copyStuck = func(zone string, told uint32, member string) {
+			go warnCopyStuck(conf.InternalMp.Instructions, zone, told, member)
+		}
 		t.work = func(peer string) map[string]bool { return conf.workWith(tm, peer) }
 		if !crypto {
 			lgGossip.Warn("payload encryption is off: no transition of a zone this agent votes for is thawed")
@@ -1434,9 +1436,15 @@ func tdnsZoneNamed(zone string) (*tdns.ZoneData, bool) {
 // upstream whose chain changed, a signer moved from another provider's to its own.
 // With an upstream at or above the copy a refresh can still replace it, and one
 // that does not answer may be that upstream, so the operator looks at it first.
-func warnCopyStuck(zone string, told uint32, member string) {
+// The refresh asked with it may have brought the serial told by then: store
+// holds it, and nothing is said (CodeRabbit review 6280074628 on #373).
+func warnCopyStuck(store *InstructionStore, zone string, told uint32, member string) {
+	brought := func() bool {
+		own, ok := store.ownView(zone)
+		return ok && CompareSerial(told, own.highest) <= 0
+	}
 	zd, ok := tdnsZoneNamed(zone)
-	if !ok || zd == nil {
+	if !ok || zd == nil || brought() {
 		return
 	}
 	soa, err := zd.GetSOA()
@@ -1461,6 +1469,9 @@ func warnCopyStuck(zone string, told uint32, member string) {
 				notAbove = true
 			}
 		}
+	}
+	if brought() {
+		return
 	}
 	msg := "a member tells newer instructions and refreshing the zone has not brought them"
 	switch {
