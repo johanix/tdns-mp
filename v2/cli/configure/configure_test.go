@@ -355,7 +355,7 @@ func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
 		t.Fatalf("no notice for the CLI config left as it is:\n%s", out)
 	}
 	wantAccess := signerAccess + " is left as it is, and has\nno client with the pin of " + clientCert +
-		".\nFor network access, add under clients:\n   - name: mpoperator\n     pin: " + spkiPin(t, clientCert) +
+		".\nFor network access, add under clients:\n   - name: operator\n     pin: " + spkiPin(t, clientCert) +
 		"\n     role: read-write\nthen run tdns-mpcli signer config reload, and check with\n   tdns-mpcli --tcp signer ping\n"
 	if !strings.Contains(out, wantAccess) {
 		t.Errorf("no notice for the access file that lacks the client:\nwant %s\nin\n%s", wantAccess, out)
@@ -444,7 +444,7 @@ func checkAccessFile(t *testing.T, path, clientPin string) {
 	if err != nil {
 		t.Fatalf("%s with the client uncommented does not load: %v\n%s", path, err, on)
 	}
-	want := []tdns.AccessClient{{Name: "mpoperator", Pin: clientPin, Role: "read-write"}}
+	want := []tdns.AccessClient{{Name: "operator", Pin: clientPin, Role: "read-write"}}
 	if !reflect.DeepEqual(af.Clients, want) {
 		t.Errorf("%s with the client uncommented has %+v, want %+v", path, af.Clients, want)
 	}
@@ -505,7 +505,7 @@ func TestMissingClientPairIsMadeOnARerunWithNoChanges(t *testing.T) {
 	}
 	for _, cfg := range []string{l.mpsigner(), l.mpcombiner(), l.mpagent(), l.mpauditor()} {
 		want := l.accessFile(cfg) + " is left as it is, and has\nno client with the pin of " + clientCert +
-			".\nFor network access, add under clients:\n   - name: mpoperator\n     pin: " + newPin + "\n"
+			".\nFor network access, add under clients:\n   - name: operator\n     pin: " + newPin + "\n"
 		if !strings.Contains(out, want) {
 			t.Errorf("the report does not say what %s needs:\n%s", l.accessFile(cfg), out)
 		}

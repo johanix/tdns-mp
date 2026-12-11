@@ -237,7 +237,7 @@ daemon takes no client over TCP:
 
 ```yaml
 clients:
-#   - name: mpoperator
+#   - name: operator
 #     pin: <the pin of /etc/tdns/certs/client.crt>
 #     role: read-write
 ```
@@ -254,7 +254,7 @@ To switch network access on, for each daemon:
 
 ```
 # tdns-mpcli --tcp signer ping
-pong (TLS, read-write, certificate mpoperator) from tdns-mpsigner @ <hostname>: pings: 1, pongs: 2, ...
+pong (TLS, read-write, certificate operator) from tdns-mpsigner @ <hostname>: pings: 1, pongs: 2, ...
 ```
 
 configure prints these steps at the end of every run

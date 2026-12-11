@@ -36,7 +36,7 @@ import (
 )
 
 // accessClientName is the name the access files give the operator's client.
-const accessClientName = "mpoperator"
+const accessClientName = "operator"
 
 // accessClientRole is the role the access files give it.
 const accessClientRole = "read-write"
