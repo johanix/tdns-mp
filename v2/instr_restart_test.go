@@ -32,6 +32,39 @@ func (r *thawRig) noRecord(copies ...*Instructions) {
 	}
 }
 
+// loseRecord is noRecord for a zone in any phase: the record lost, as on a
+// disk that lost it, is not the operator's Forget (design rule 3), which a
+// zone that agrees refuses. A zone active at 41 that holds a newer serial
+// taking every role away agrees on it once S17b (#352) builds the taking of
+// a role, and is steady, its newest refused, while that is not built: the
+// record goes either way.
+func (r *thawRig) loseRecord(copies ...*Instructions) {
+	r.t.Helper()
+	s := r.store
+	s.mu.Lock()
+	z := s.zones[r.zone]
+	if z == nil {
+		s.mu.Unlock()
+		r.t.Fatalf("zone %s: no serials kept", r.zone)
+	}
+	hadActive := z.Active != nil
+	err := s.forgetLocked(r.zone)
+	s.mu.Unlock()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	// the active serial goes: told once the lock is let go, as Forget does
+	if hadActive && s.onActive != nil {
+		s.onActive(r.zone)
+	}
+	for _, in := range copies {
+		r.store.Note(r.zone, in, nil)
+	}
+	if !r.store.activeUnknown(r.zone) {
+		r.t.Fatal("an active serial is known with no record")
+	}
+}
+
 // restart is the agent's start: its store and its lists read from disk, a
 // new epoch, and nothing heard or thawed yet.
 func (r *thawRig) restart() {
@@ -182,8 +215,10 @@ func TestASerialWithNoVotingMemberIsKnownAtOnce(t *testing.T) {
 	}
 	// the serials forgotten, then a newer one with no voting member, at a
 	// turn a leaving timeout after the first wait: the rule waits afresh, and
-	// does not take the newest on the first wait's time
-	c.noRecord(c.n, freezeAt(t, 93, "none", "", ""))
+	// does not take the newest on the first wait's time. 41 known with 92
+	// held agrees on 92 once S17b (#352) is built: the record is lost, not
+	// forgotten by the operator, whom an agreeing zone refuses (loseRecord)
+	c.loseRecord(c.n, freezeAt(t, 93, "none", "", ""))
 	later := time.Now().Add(leavingTimeoutFor(c.conf.MpConfig()) + time.Second)
 	if v, _ := c.conf.restartView(c.zone, later); v.take != nil || len(v.waits) == 0 {
 		t.Errorf("after a forget, the first wait's time counts: take %v, waits %q", v.take, v.waits)
@@ -355,7 +390,9 @@ func TestAKnowWhileTheRuleLooksPutsNoWaitBack(t *testing.T) {
 	if kept {
 		t.Errorf("a wait put back after the active serial was known, since %s", since.Format(time.TimeOnly))
 	}
-	k.noRecord(k.n, freezeAt(t, 92, "none", "", ""))
+	// 41 known with 92 held agrees on 92 once S17b (#352) is built: the
+	// record is lost, not forgotten by the operator (loseRecord)
+	k.loseRecord(k.n, freezeAt(t, 92, "none", "", ""))
 	later := asked.Add(leavingTimeoutFor(k.conf.MpConfig()) + time.Second)
 	if v, _ := k.conf.restartView(k.zone, later); v.take != nil || len(v.waits) == 0 {
 		t.Errorf("after a forget, a leaving timeout after the status request: take %v, waits %q", v.take, v.waits)
