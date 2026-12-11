@@ -13,7 +13,8 @@
  * back-derived from the agent's existing paths/addresses if present.
  * The port layout is read from each role's listeners, apiserver and
  * sync API addresses; a port not found stays zero and takes its
- * built-in default in the interview.
+ * built-in default in the interview. The signer's downstream
+ * secondaries are read from its mpzone template's notify: list.
  */
 package configure
 
@@ -21,6 +22,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	"gopkg.in/yaml.v3"
@@ -62,7 +64,8 @@ type syncAPIYAML struct {
 	Addresses struct {
 		Listen []string `yaml:"listen"`
 	} `yaml:"addresses"`
-	Port     int    `yaml:"port"`
+	// Port is a string so that a quoted port reads too.
+	Port     string `yaml:"port"`
 	CertFile string `yaml:"certfile"`
 }
 
@@ -75,6 +78,27 @@ type mpsignerYAML struct {
 	APIServer struct {
 		Addresses []string `yaml:"addresses"`
 	} `yaml:"apiserver"`
+	// The mpzone template's notify: names the agent and the downstream
+	// secondaries.
+	Templates []struct {
+		Name   string     `yaml:"name"`
+		Notify []peerAddr `yaml:"notify"`
+	} `yaml:"templates"`
+}
+
+// peerAddr is the address of a notify: entry, { addr: ..., key: ... }.
+// Any other shape (a hand edit) reads as no address, never as an error:
+// configure reads the knobs it owns and claims no authority over the rest.
+type peerAddr string
+
+func (a *peerAddr) UnmarshalYAML(n *yaml.Node) error {
+	var e struct {
+		Addr string `yaml:"addr"`
+	}
+	if n.Kind == yaml.MappingNode && n.Decode(&e) == nil {
+		*a = peerAddr(e.Addr)
+	}
+	return nil
 }
 
 type mpcombinerYAML struct {
@@ -119,7 +143,8 @@ func readExistingCoordinated(l fsLayout) (CoordinatedValues, error) {
 	if err := parseAgentFile(l.mpagent(), &cv.Agent, &cv.Ports, &seeds); err != nil {
 		return cv, err
 	}
-	if err := parseSignerFile(l.mpsigner(), &cv.Signer, &cv.Ports); err != nil {
+	var signerNotify []string
+	if err := parseSignerFile(l.mpsigner(), &cv.Signer, &cv.Ports, &signerNotify); err != nil {
 		return cv, err
 	}
 	if err := parseCombinerFile(l.mpcombiner(), &cv.Combiner, &cv.Ports); err != nil {
@@ -143,7 +168,26 @@ func readExistingCoordinated(l fsLayout) (CoordinatedValues, error) {
 		// The address the agent publishes to peers → PublicIP.
 		cv.Global.PublicIP = seeds.publicIP
 	}
+	cv.Signer.Secondaries = signerSecondaries(signerNotify, cv)
 	return cv, nil
+}
+
+// signerSecondaries returns the downstream secondaries among the signer's
+// mpzone NOTIFY targets: every one but the agent, which configure adds
+// itself. An address that is not IP:port (a hand edit) is left out, and
+// so dropped by the next apply, which the preview shows.
+func signerSecondaries(notify []string, cv CoordinatedValues) []string {
+	internal := OrDefault(cv.Global.InternalIP, defaultInternalIP)
+	agent := net.JoinHostPort(internal, strconv.Itoa(cv.Ports.withDefaults().AgentDns))
+	var out []string
+	for _, n := range notify {
+		addr, err := secondaryAddr(n)
+		if err != nil || addr == agent || slices.Contains(out, addr) {
+			continue
+		}
+		out = append(out, addr)
+	}
+	return out
 }
 
 // hostOnly returns just the host portion of a host:port string.
@@ -189,7 +233,7 @@ func parseAgentFile(path string, out *AgentValues, ports *PortLayout, seeds *age
 	return nil
 }
 
-func parseSignerFile(path string, out *SignerValues, ports *PortLayout) error {
+func parseSignerFile(path string, out *SignerValues, ports *PortLayout, notify *[]string) error {
 	content, err := ReadFileIfExists(path)
 	if err != nil {
 		return err
@@ -204,6 +248,14 @@ func parseSignerFile(path string, out *SignerValues, ports *PortLayout) error {
 	out.Identity = y.MultiProvider.Identity
 	ports.SignerDns, ports.SignerPort53 = signerDnsPorts(y.Listeners.Addresses)
 	ports.SignerApi = firstPort(y.APIServer.Addresses)
+	for _, t := range y.Templates {
+		if t.Name != signerZoneTemplate {
+			continue
+		}
+		for _, n := range t.Notify {
+			*notify = append(*notify, string(n))
+		}
+	}
 	return nil
 }
 
@@ -275,16 +327,15 @@ func (a syncAPIYAML) port() int {
 	if n := firstPort(a.Addresses.Listen); n != 0 {
 		return n
 	}
-	if a.Port >= 1 && a.Port <= 65535 {
-		return a.Port
+	if n, err := strconv.Atoi(a.Port); err == nil && n >= 1 && n <= 65535 {
+		return n
 	}
 	return 0
 }
 
 // signerDnsPorts reads the signer's listeners: its DNS port, and whether
-// it also serves port 53. A signer with a listener on 53 and one on
-// another port serves 53 besides its DNS port; one that listens on 53
-// only has 53 as its DNS port.
+// it also serves port 53. A signer that listens on 53 only serves 53 and
+// has no DNS port of its own (0: the default), which configure adds.
 func signerDnsPorts(addrs []string) (dnsPort int, port53 bool) {
 	for _, a := range addrs {
 		switch n := portOf(a); {
@@ -294,9 +345,6 @@ func signerDnsPorts(addrs []string) (dnsPort int, port53 bool) {
 		case dnsPort == 0:
 			dnsPort = n
 		}
-	}
-	if dnsPort == 0 && port53 {
-		return signerDns53Port, false
 	}
 	return dnsPort, port53
 }

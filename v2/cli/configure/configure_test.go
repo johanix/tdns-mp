@@ -5,9 +5,12 @@ package configure
 
 import (
 	"bufio"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -17,32 +20,49 @@ import (
 // certificates by openssl, the example zone) and the files it writes. What
 // it wrote must load as the daemons and tdns-mpcli load it. A second run
 // that takes every default must change nothing: the values configure reads
-// back from the configs it wrote are the ones it asked for, the port layout
-// and the signer's port 53 among them. TestRenderedConfigsLoad
+// back from the configs it wrote are the ones it asked for, the port layout,
+// the signer's port 53 and its downstream secondaries among them. Without an
+// auditor, configure writes no auditor config. TestRenderedConfigsLoad
 // checks the templates with material of its own; this checks the command.
 func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 	if _, err := exec.LookPath("openssl"); err != nil {
 		t.Skip("configure makes the certificates with openssl, which is not on PATH")
 	}
+	defaults := PortLayout{SignerDns: 8053, SignerApi: 7053, CombinerDns: 8055, CombinerApi: 7055,
+		AgentDns: 8054, AgentApi: 7054, AgentSyncApi: 9054, AuditorDns: 8056, AuditorApi: 7056, AuditorSyncApi: 9056}
 	for _, tc := range []struct {
-		name string
+		name    string
+		auditor bool
 		// ports are the answers from the port-53 question to the port
 		// layout's last yes.
-		ports []string
-		want  PortLayout
+		ports           []string
+		want            PortLayout
+		wantSecondaries []string
 	}{
 		{
-			name:  "the default layout, no port 53",
-			ports: []string{"", ""}, // signer on 53: the default, no; the layout: yes
-			want: PortLayout{SignerDns: 8053, SignerApi: 7053, CombinerDns: 8055, CombinerApi: 7055,
-				AgentDns: 8054, AgentApi: 7054, AgentSyncApi: 9054, AuditorDns: 8056, AuditorApi: 7056, AuditorSyncApi: 9056},
+			name:    "the default layout, no port 53",
+			auditor: true,
+			ports: []string{
+				"", // signer on 53: the default, no
+				"", // no downstream secondaries
+				"", // the layout: yes
+			},
+			want: defaults,
 		},
 		{
-			name: "ports changed, the signer on 53",
+			name:    "three roles: no auditor, so no auditor config",
+			auditor: false,
+			ports:   []string{"", "", ""},
+			want:    defaults,
+		},
+		{
+			name:    "ports changed, the signer on 53, two secondaries",
+			auditor: true,
 			ports: []string{
-				"y",            // signer on 53
-				"n",            // the layout: change it
-				"8153", "7153", // signer DNS, management API
+				"y",                             // signer on 53
+				"192.0.2.7 [2001:db8::53]:5353", // downstream secondaries
+				"n",                             // the layout: change it
+				"53", "8153", "7153",            // signer DNS (53 refused), management API
 				"", "", // combiner: the defaults
 				"8154", "", "9154", // agent DNS, management API, sync API
 				"", "", "9156", // auditor DNS, management API, sync API
@@ -51,6 +71,7 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 			},
 			want: PortLayout{SignerDns: 8153, SignerApi: 7153, SignerPort53: true, CombinerDns: 8055, CombinerApi: 7055,
 				AgentDns: 8154, AgentApi: 7054, AgentSyncApi: 9154, AuditorDns: 8056, AuditorApi: 7056, AuditorSyncApi: 9156},
+			wantSecondaries: []string{"192.0.2.7:53", "[2001:db8::53]:5353"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -64,11 +85,16 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 				"agent.alpha.example",        // configure makes it an FQDN
 				"signer.alpha.example.",
 				"combiner.alpha.example.",
-				"y", // an auditor too
-				"auditor.alpha.example.",
+			}
+			if tc.auditor {
+				answers = append(answers, "y", "auditor.alpha.example.")
+			} else {
+				answers = append(answers, "") // no auditor: the default
+			}
+			answers = append(answers,
 				"ns1.alpha.example.", // the NS of the agent's identity zone
 				"",                   // no NOTIFY targets for it
-			}
+			)
 			answers = append(answers, tc.ports...)
 			answers = append(answers, "yes") // apply
 			out := runConfigure(t, l, answers)
@@ -76,8 +102,14 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 				t.Fatalf("configure did not finish:\n%s", out)
 			}
 
+			paths := []string{l.mpagent(), l.mpsigner(), l.mpcombiner(), l.mpcli()}
+			if tc.auditor {
+				paths = append(paths, l.mpauditor())
+			} else if _, err := os.Lstat(l.mpauditor()); err == nil {
+				t.Errorf("configure without an auditor wrote %s", l.mpauditor())
+			}
 			written := map[string]string{}
-			for _, path := range l.configPaths() {
+			for _, path := range paths {
 				body, err := os.ReadFile(path)
 				if err != nil {
 					t.Fatalf("configure did not write %s: %v", path, err)
@@ -85,39 +117,58 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 				written[path] = string(body)
 			}
 			signer, _ := loadDaemonConfig(t, l.mpsigner())
-			for _, path := range []string{l.mpagent(), l.mpcombiner(), l.mpauditor()} {
-				loadDaemonConfig(t, path)
+			for _, path := range paths {
+				if path != l.mpcli() && path != l.mpsigner() {
+					loadDaemonConfig(t, path)
+				}
 			}
 			has53 := listensOn(t, signer, "127.0.0.1:53")
 			if has53 != tc.want.SignerPort53 {
 				t.Errorf("the signer listens on %v: port 53 %v, want %v", signer.Listeners.Addresses, has53, tc.want.SignerPort53)
 			}
+			_, notify := zonePeers(t, signer, exampleZone)
+			wantNotify := append([]string{net.JoinHostPort("127.0.0.1", strconv.Itoa(tc.want.AgentDns))}, tc.wantSecondaries...)
+			if !slices.Equal(notify, wantNotify) {
+				t.Errorf("the signer notifies %v, want %v", notify, wantNotify)
+			}
 			cv, err := readExistingCoordinated(l)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cv.Agent.Identity != "agent.alpha.example." || cv.Auditor.Identity != "auditor.alpha.example." ||
+			wantAuditor := ""
+			if tc.auditor {
+				wantAuditor = "auditor.alpha.example."
+			}
+			if cv.Agent.Identity != "agent.alpha.example." || cv.Auditor.Identity != wantAuditor ||
 				cv.Global.PublicIP != "203.0.113.5" || cv.Global.InternalIP != "127.0.0.1" {
 				t.Errorf("configure wrote %+v, not what it was told", cv)
 			}
-			if cv.Ports != tc.want {
-				t.Errorf("configure wrote the ports %+v, want %+v", cv.Ports, tc.want)
+			// What a config without an auditor reads back for the auditor's
+			// ports is not known (zero): the defaults then.
+			if got := cv.Ports.withDefaults(); got != tc.want {
+				t.Errorf("configure wrote the ports %+v, want %+v", got, tc.want)
+			}
+			if !slices.Equal(cv.Signer.Secondaries, tc.wantSecondaries) {
+				t.Errorf("configure wrote the secondaries %v, want %v", cv.Signer.Secondaries, tc.wantSecondaries)
 			}
 			checkExampleZone(t, cv, l)
 			checkMpcli(t, l, written, cv)
 
 			// Every default, which are the values on disk now: nothing to
 			// apply, and no key, certificate or zone file made again. The
-			// layout and port 53 are kept.
+			// layout, port 53 and the secondaries are kept.
 			p := makeRolePaths(cv.Global.KeysDir, cv.Global.CertsDir)
-			material := []string{p.AgentJosePriv, p.SignerJosePriv, p.CombinerJosePriv, p.AuditorJosePriv,
-				p.AgentCert, p.SignerCert, p.CombinerCert, p.AuditorCert, l.exampleZoneFile()}
+			material := []string{p.AgentJosePriv, p.SignerJosePriv, p.CombinerJosePriv,
+				p.AgentCert, p.SignerCert, p.CombinerCert, l.exampleZoneFile()}
+			if tc.auditor {
+				material = append(material, p.AuditorJosePriv, p.AuditorCert)
+			}
 			before := readAll(t, material)
-			out = runConfigure(t, l, make([]string, 13))
+			out = runConfigure(t, l, make([]string, 14))
 			if !strings.Contains(out, "No changes to apply.") {
 				t.Errorf("a second run with every default would change the configs:\n%s", out)
 			}
-			for _, path := range l.configPaths() {
+			for _, path := range paths {
 				if body, _ := os.ReadFile(path); string(body) != written[path] {
 					t.Errorf("a second run with every default rewrote %s", path)
 				}

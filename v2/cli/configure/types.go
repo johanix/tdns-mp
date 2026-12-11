@@ -59,8 +59,15 @@ type AgentValues struct {
 }
 
 // SignerValues is the coordinated config for tdns-mpsigner.
+//
+// Secondaries are the downstream nameservers (IP:port) that transfer the
+// signed zones from the signer and get its NOTIFYs: the mpzone template's
+// notify and downstreams name each, besides the agent and the local
+// roles. A signer that does not serve DNS on port 53 reaches the public
+// only through them. Empty is fine.
 type SignerValues struct {
-	Identity string
+	Identity    string
+	Secondaries []string
 }
 
 // CombinerValues is the coordinated config for tdns-mpcombiner.

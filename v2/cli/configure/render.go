@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"text/template"
 
@@ -33,6 +34,18 @@ var templateFS embed.FS
 // zone file standing in for the zone owner, the signer signs it, and the
 // agent (and the auditor) pull it.
 const exampleZone = "mptest.example."
+
+// signerZoneTemplate is the signer's zone template, which the example zone
+// and customer zones use; its notify: and downstreams: name the downstream
+// secondaries.
+const signerZoneTemplate = "mpzone"
+
+// signerSecondary is a downstream secondary of the signer: the address
+// it is NOTIFYed on, and the prefix that lets it transfer the zones.
+type signerSecondary struct {
+	Addr   string
+	Prefix string
+}
 
 type renderCtx struct {
 	Global   GlobalValues
@@ -88,6 +101,13 @@ type renderCtx struct {
 	// downstreams: ACL that lets the local roles transfer zones from
 	// each other.
 	InternalPrefix string
+
+	// SignerSecondaries are the signer's downstream secondaries.
+	// SignerSecondaryPrefixes are their prefixes for the downstreams:
+	// ACL, each once and without InternalPrefix, which it has already.
+	SignerZoneTemplate      string
+	SignerSecondaries       []signerSecondary
+	SignerSecondaryPrefixes []string
 
 	// ExampleZone and the HSYNC3 labels of its parties. PublicIPRRType
 	// is A or AAAA, for the address records the example zone publishes.
@@ -218,40 +238,55 @@ func makeRenderCtx(cv CoordinatedValues, l fsLayout) renderCtx {
 	if ports.SignerPort53 {
 		signer53 = hpAny(signerDns53Port)
 	}
+	var secondaries []signerSecondary
+	var secondaryPrefixes []string
+	for _, a := range cv.Signer.Secondaries {
+		pfx := hostOnly(a) + "/32"
+		if isIPv6(hostOnly(a)) {
+			pfx = hostOnly(a) + "/128"
+		}
+		secondaries = append(secondaries, signerSecondary{Addr: a, Prefix: pfx})
+		if pfx != prefix && !slices.Contains(secondaryPrefixes, pfx) {
+			secondaryPrefixes = append(secondaryPrefixes, pfx)
+		}
+	}
 	paths := makeRolePaths(cv.Global.KeysDir, cv.Global.CertsDir)
 	paths.ExampleZoneFile = l.exampleZoneFile()
 	return renderCtx{
-		Global:               cv.Global,
-		Agent:                cv.Agent,
-		Signer:               cv.Signer,
-		Combiner:             cv.Combiner,
-		Auditor:              cv.Auditor,
-		Layout:               l,
-		Paths:                paths,
-		AgentDnsListen:       hpAny(ports.AgentDns),
-		AgentApiListen:       hpInternal(ports.AgentApi),
-		AgentDnsDial:         hpInternal(ports.AgentDns),
-		SignerDnsListen:      hpAny(ports.SignerDns),
-		SignerDnsListen53:    signer53,
-		SignerApiListen:      hpInternal(ports.SignerApi),
-		SignerDnsDial:        hpInternal(ports.SignerDns),
-		CombinerDnsListen:    hpAny(ports.CombinerDns),
-		CombinerApiListen:    hpInternal(ports.CombinerApi),
-		CombinerDnsDial:      hpInternal(ports.CombinerDns),
-		AuditorDnsListen:     hpAny(ports.AuditorDns),
-		AuditorApiListen:     hpInternal(ports.AuditorApi),
-		AuditorDnsDial:       hpInternal(ports.AuditorDns),
-		AgentSyncApiListen:   hpInternal(ports.AgentSyncApi),
-		AuditorSyncApiListen: hpInternal(ports.AuditorSyncApi),
-		AgentDnsPort:         ports.AgentDns,
-		AuditorDnsPort:       ports.AuditorDns,
-		AgentSyncApiPort:     ports.AgentSyncApi,
-		AuditorSyncApiPort:   ports.AuditorSyncApi,
-		InternalPrefix:       prefix,
-		ExampleZone:          exampleZone,
-		ProviderLabel:        provider,
-		AuditorLabel:         auditorLabel(provider),
-		PublicIPRRType:       rrtype,
+		SignerZoneTemplate:      signerZoneTemplate,
+		SignerSecondaries:       secondaries,
+		SignerSecondaryPrefixes: secondaryPrefixes,
+		Global:                  cv.Global,
+		Agent:                   cv.Agent,
+		Signer:                  cv.Signer,
+		Combiner:                cv.Combiner,
+		Auditor:                 cv.Auditor,
+		Layout:                  l,
+		Paths:                   paths,
+		AgentDnsListen:          hpAny(ports.AgentDns),
+		AgentApiListen:          hpInternal(ports.AgentApi),
+		AgentDnsDial:            hpInternal(ports.AgentDns),
+		SignerDnsListen:         hpAny(ports.SignerDns),
+		SignerDnsListen53:       signer53,
+		SignerApiListen:         hpInternal(ports.SignerApi),
+		SignerDnsDial:           hpInternal(ports.SignerDns),
+		CombinerDnsListen:       hpAny(ports.CombinerDns),
+		CombinerApiListen:       hpInternal(ports.CombinerApi),
+		CombinerDnsDial:         hpInternal(ports.CombinerDns),
+		AuditorDnsListen:        hpAny(ports.AuditorDns),
+		AuditorApiListen:        hpInternal(ports.AuditorApi),
+		AuditorDnsDial:          hpInternal(ports.AuditorDns),
+		AgentSyncApiListen:      hpInternal(ports.AgentSyncApi),
+		AuditorSyncApiListen:    hpInternal(ports.AuditorSyncApi),
+		AgentDnsPort:            ports.AgentDns,
+		AuditorDnsPort:          ports.AuditorDns,
+		AgentSyncApiPort:        ports.AgentSyncApi,
+		AuditorSyncApiPort:      ports.AuditorSyncApi,
+		InternalPrefix:          prefix,
+		ExampleZone:             exampleZone,
+		ProviderLabel:           provider,
+		AuditorLabel:            auditorLabel(provider),
+		PublicIPRRType:          rrtype,
 	}
 }
 

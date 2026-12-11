@@ -5,6 +5,8 @@ package configure
 
 import (
 	"bufio"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -27,10 +29,14 @@ var firstRunAnswers = []string{
 	"", "", // the agent zone's NS and NOTIFY: none
 }
 
+// The answers from the port-53 question to the layout's yes, all defaults:
+// signer on 53, its downstream secondaries, the layout.
+var layoutDefaults = []string{"", "", ""}
+
 // A first run that takes every default: the built-in layout, and no
 // port 53 for the signer.
 func TestFirstRunTakesTheDefaultLayoutWithoutPort53(t *testing.T) {
-	cv, out, err := interview(t, CoordinatedValues{}, append(firstRunAnswers, "", ""))
+	cv, out, err := interview(t, CoordinatedValues{}, append(firstRunAnswers, layoutDefaults...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,9 +56,10 @@ func TestFirstRunTakesTheDefaultLayoutWithoutPort53(t *testing.T) {
 func TestNoToTheLayoutAsksEachPort(t *testing.T) {
 	answers := append([]string{}, firstRunAnswers...)
 	answers = append(answers,
-		"",              // signer on 53: no
-		"n",             // the layout: change it
-		"70000", "8153", // signer DNS: refused, then 8153
+		"",                    // signer on 53: no
+		"",                    // no downstream secondaries
+		"n",                   // the layout: change it
+		"70000", "53", "8153", // signer DNS: refused, 53 refused, then 8153
 		"",         // signer management API
 		"8054", "", // combiner DNS: the agent's port, which check refuses below
 		"", "", "", // agent
@@ -78,6 +85,7 @@ func TestNoToTheLayoutAsksEachPort(t *testing.T) {
 	}
 	for _, said := range []string{
 		`"70000" is not a port number`,
+		"port 53 is the next question's",
 		"port 8054 is used twice: tdns-mpcombiner DNS and tdns-mpagent DNS",
 		"tdns-mpsigner     8153, 53 ",
 	} {
@@ -94,7 +102,7 @@ func TestNoToTheLayoutAsksEachPort(t *testing.T) {
 // default when its config has it.
 func TestReRunKeepsTheLayoutAndPort53(t *testing.T) {
 	current := CoordinatedValues{Ports: PortLayout{SignerDns: 8153, SignerPort53: true, AgentSyncApi: 9154}}
-	cv, _, err := interview(t, current, append(firstRunAnswers, "", ""))
+	cv, _, err := interview(t, current, append(firstRunAnswers, layoutDefaults...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +110,7 @@ func TestReRunKeepsTheLayoutAndPort53(t *testing.T) {
 	if cv.Ports != want {
 		t.Errorf("ports %+v, want %+v", cv.Ports, want)
 	}
-	cv, _, err = interview(t, current, append(firstRunAnswers, "n", ""))
+	cv, _, err = interview(t, current, append(firstRunAnswers, "n", "", ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +136,7 @@ func TestSignerDnsPortsReadsPort53(t *testing.T) {
 		{[]string{"0.0.0.0:8053"}, 8053, false},
 		{[]string{"0.0.0.0:8053", "0.0.0.0:53"}, 8053, true},
 		{[]string{"[::]:53", "[::]:8153"}, 8153, true},
-		{[]string{"0.0.0.0:53"}, 53, false},
+		{[]string{"0.0.0.0:53"}, 0, true}, // 53 only: the default DNS port is added
 		{nil, 0, false},
 	} {
 		port, port53 := signerDnsPorts(tc.addrs)
@@ -142,18 +150,19 @@ func TestSignerDnsPortsReadsPort53(t *testing.T) {
 // name "1.2.3.4.".
 func TestFqdnListRefusesIPLiterals(t *testing.T) {
 	for _, bad := range []string{"1.2.3.4", "1.2.3.4.", "ns1.example. 192.0.2.1", "2001:db8::1",
-		"[2001:db8::1]", "[2001:db8::1].", "fe80::1%en0", "ns1.example:53"} {
+		"[2001:db8::1]", "[2001:db8::1].", "fe80::1%en0", "ns1.example:53",
+		"127.1", "01.2.3.4", "0x7f000001", "2130706433", "- ns1.example.", "ns1.example. -"} {
 		if err := fqdnList(bad); err == nil {
 			t.Errorf("fqdnList(%q) accepted an IP address", bad)
 		}
 	}
-	for _, good := range []string{"", "-", "ns1.example.", "ns1.example ns2.example.net."} {
+	for _, good := range []string{"", "-", "ns1.example.", "ns1.example ns2.example.net.", "ns1.4.example.", "ns-1.example."} {
 		if err := fqdnList(good); err != nil {
 			t.Errorf("fqdnList(%q): %v", good, err)
 		}
 	}
 	answers := append([]string{}, firstRunAnswers[:8]...)
-	answers = append(answers, "1.2.3.4", "ns1.alpha.example.", "", "", "")
+	answers = append(answers, "1.2.3.4", "ns1.alpha.example.", "", "", "", "")
 	cv, out, err := interview(t, CoordinatedValues{}, answers)
 	if err != nil {
 		t.Fatal(err)
@@ -175,7 +184,7 @@ func TestNameserverSeedDropsIPLiterals(t *testing.T) {
 	current.Agent.LocalNotify = []string{"192.0.2.7:53"}
 
 	answers := append([]string{}, firstRunAnswers...) // Enter at NS and NOTIFY
-	cv, out, err := interview(t, current, append(answers, "", ""))
+	cv, out, err := interview(t, current, append(answers, layoutDefaults...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +203,7 @@ func TestNameserverSeedDropsIPLiterals(t *testing.T) {
 
 	// Only an address: nothing is offered, and Enter gives none.
 	current.Agent.LocalNameservers = []string{"1.2.3.4."}
-	cv, _, err = interview(t, current, append(append([]string{}, firstRunAnswers...), "", ""))
+	cv, _, err = interview(t, current, append(append([]string{}, firstRunAnswers...), layoutDefaults...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +214,7 @@ func TestNameserverSeedDropsIPLiterals(t *testing.T) {
 	// "-" clears a default.
 	current.Agent.LocalNameservers = []string{"ns1.alpha.example."}
 	answers = append([]string{}, firstRunAnswers[:8]...)
-	answers = append(answers, "-", "-", "", "")
+	answers = append(answers, "-", "-", "", "", "")
 	cv, _, err = interview(t, current, answers)
 	if err != nil {
 		t.Fatal(err)
@@ -215,11 +224,70 @@ func TestNameserverSeedDropsIPLiterals(t *testing.T) {
 	}
 }
 
-// A clash with port 53 names it, not the signer's DNS port twice.
+// A clash with the signer's port 53 names it. 53 as the signer's own DNS
+// port is refused: it is the port-53 question's.
 func TestPort53ClashIsLabelled(t *testing.T) {
-	err := PortLayout{SignerDns: 53, SignerPort53: true}.withDefaults().check(false)
-	if err == nil || !strings.Contains(err.Error(), "tdns-mpsigner DNS and tdns-mpsigner DNS (port 53)") {
+	err := PortLayout{AgentDns: 53, SignerPort53: true}.withDefaults().check(false)
+	if err == nil || !strings.Contains(err.Error(), "tdns-mpsigner DNS (port 53) and tdns-mpagent DNS") {
 		t.Errorf("err %v", err)
+	}
+	for _, pl := range []PortLayout{{SignerDns: 53}, {SignerDns: 53, SignerPort53: true}} {
+		if err := pl.withDefaults().check(false); err == nil || !strings.Contains(err.Error(), "port-53 question") {
+			t.Errorf("%+v: err %v, want the signer's DNS port 53 refused", pl, err)
+		}
+	}
+}
+
+// The signer's downstream secondaries: an IP with or without a port (53),
+// each once; a name, a bad port or "-" among others is refused.
+func TestSecondaryList(t *testing.T) {
+	for _, bad := range []string{"ns1.example.", "ns1.example:53", "192.0.2.7:0", "192.0.2.7:70000",
+		"fe80::1%en0", "- 192.0.2.7", "192.0.2.7/32"} {
+		if err := secondaryList(bad); err == nil {
+			t.Errorf("secondaryList(%q) accepted it", bad)
+		}
+	}
+	for _, good := range []string{"", "-", "192.0.2.7", "192.0.2.7:5353 2001:db8::53 [2001:db8::54]:53"} {
+		if err := secondaryList(good); err != nil {
+			t.Errorf("secondaryList(%q): %v", good, err)
+		}
+	}
+	got := parseSecondaryList("192.0.2.7 192.0.2.7:53 2001:db8::53 [2001:db8::54]:5353")
+	want := []string{"192.0.2.7:53", "[2001:db8::53]:53", "[2001:db8::54]:5353"}
+	if !slices.Equal(got, want) {
+		t.Errorf("parseSecondaryList: %v, want %v", got, want)
+	}
+	if got := parseSecondaryList("-"); len(got) != 0 {
+		t.Errorf(`parseSecondaryList("-"): %v, want none`, got)
+	}
+
+	// The prompt: a name refused, then two addresses; a re-run offers
+	// them, and "-" clears them.
+	answers := append(append([]string{}, firstRunAnswers...), "", "ns1.example.", "192.0.2.7 [2001:db8::53]:5353", "")
+	cv, out, err := interview(t, CoordinatedValues{}, answers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, `"ns1.example." is not an IP address`) {
+		t.Errorf("the prompt does not refuse the name:\n%s", out)
+	}
+	want = []string{"192.0.2.7:53", "[2001:db8::53]:5353"}
+	if !slices.Equal(cv.Signer.Secondaries, want) {
+		t.Errorf("secondaries %v, want %v", cv.Signer.Secondaries, want)
+	}
+	cv, _, err = interview(t, cv, append(append([]string{}, firstRunAnswers...), layoutDefaults...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cv.Signer.Secondaries, want) {
+		t.Errorf("a re-run with every default: secondaries %v, want %v", cv.Signer.Secondaries, want)
+	}
+	cv, _, err = interview(t, cv, append(append([]string{}, firstRunAnswers...), "", "-", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cv.Signer.Secondaries) != 0 {
+		t.Errorf(`secondaries %v after "-", want none`, cv.Signer.Secondaries)
 	}
 }
 
@@ -228,8 +296,66 @@ func TestPort53ClashIsLabelled(t *testing.T) {
 func TestRenderRefusesAPortUsedTwice(t *testing.T) {
 	root := t.TempDir()
 	cv := testValues(root, "127.0.0.1", "203.0.113.5", false)
-	cv.Ports = PortLayout{SignerDns: 53, SignerPort53: true}
+	cv.Ports = PortLayout{AgentDns: 53, SignerPort53: true}
 	if _, err := renderAllIn(cv, testLayout(root)); err == nil || !strings.Contains(err.Error(), "used twice") {
 		t.Errorf("err %v, want port 53 refused as used twice", err)
+	}
+}
+
+// A re-run reads the port layout, port 53 and the signer's downstream
+// secondaries back from the configs on disk (not from seeded values): the
+// secondaries are the mpzone NOTIFY targets but the agent. A quoted sync
+// API port reads too, and a notify: entry of another shape (a hand edit)
+// is skipped, not an error.
+func TestReadBackFromDisk(t *testing.T) {
+	root := t.TempDir()
+	l := testLayout(root)
+	cv := testValues(root, "127.0.0.1", "203.0.113.5", false)
+	cv.Ports = PortLayout{SignerDns: 8153, SignerPort53: true, AgentDns: 8154, AgentSyncApi: 9154}
+	cv.Signer.Secondaries = []string{"198.51.100.7:53", "[2001:db8::53]:5353"}
+	renderToDisk(t, cv, l)
+
+	got, err := readExistingCoordinated(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := cv.Ports.withDefaults(); got.Ports.withDefaults() != want {
+		t.Errorf("ports %+v, want %+v", got.Ports.withDefaults(), want)
+	}
+	if !slices.Equal(got.Signer.Secondaries, cv.Signer.Secondaries) {
+		t.Errorf("secondaries %v, want %v", got.Signer.Secondaries, cv.Signer.Secondaries)
+	}
+
+	// Hand edits: a quoted port: and no listen address for the agent's
+	// sync API; a bare-string notify entry in the signer's mpzone.
+	edit := func(path, old, new string) {
+		t.Helper()
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(body), old) {
+			t.Fatalf("%s has no %q", path, old)
+		}
+		if err := os.WriteFile(path, []byte(strings.Replace(string(body), old, new, 1)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agent, _ := os.ReadFile(l.mpagent())
+	if !strings.Contains(string(agent), "'127.0.0.1:9154'") {
+		t.Fatalf("the agent config has no sync API listen address 127.0.0.1:9154:\n%s", agent)
+	}
+	edit(l.mpagent(), "'127.0.0.1:9154'", "'127.0.0.1'")
+	edit(l.mpagent(), "port:          9154", `port:          "9154"`)
+	edit(l.mpsigner(), "- { addr: '198.51.100.7:53', key: NOKEY }", "- '192.0.2.99:53'")
+	got, err = readExistingCoordinated(l)
+	if err != nil {
+		t.Fatalf("a hand-edited config: %v", err)
+	}
+	if got.Ports.AgentSyncApi != 9154 {
+		t.Errorf("agent sync API port %d, want 9154 from the quoted port:", got.Ports.AgentSyncApi)
+	}
+	if want := []string{"[2001:db8::53]:5353"}; !slices.Equal(got.Signer.Secondaries, want) {
+		t.Errorf("secondaries %v, want %v", got.Signer.Secondaries, want)
 	}
 }

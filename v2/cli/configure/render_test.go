@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -322,6 +323,23 @@ func zonePeers(t *testing.T, conf *tdns.Config, zone string) (primaries, notify 
 	return nil, nil
 }
 
+// templateDownstreams returns the downstreams: prefixes of a zone template.
+func templateDownstreams(t *testing.T, conf *tdns.Config, name string) []string {
+	t.Helper()
+	for _, tmpl := range conf.Templates {
+		if tmpl.Name != name {
+			continue
+		}
+		var out []string
+		for _, e := range tmpl.Downstreams {
+			out = append(out, e.Prefix)
+		}
+		return out
+	}
+	t.Fatalf("template %s not configured", name)
+	return nil
+}
+
 func checkExampleZone(t *testing.T, cv CoordinatedValues, l fsLayout) {
 	t.Helper()
 	f, err := os.Open(l.exampleZoneFile())
@@ -407,16 +425,20 @@ func TestRenderedConfigsLoad(t *testing.T) {
 		publicIP    string
 		withAuditor bool
 		signer53    bool
+		secondaries []string
 	}{
-		{"ipv4 with auditor", "127.0.0.1", "203.0.113.5", true, false},
-		{"ipv4 without auditor, signer on 53", "192.0.2.5", "203.0.113.5", false, true},
-		{"ipv6 with auditor, signer on 53", "::1", "2001:db8::5", true, true},
+		{"ipv4 with auditor", "127.0.0.1", "203.0.113.5", true, false, nil},
+		{"ipv4 without auditor, signer on 53", "192.0.2.5", "203.0.113.5", false, true, nil},
+		{"ipv6 with auditor, signer on 53", "::1", "2001:db8::5", true, true, nil},
+		{"ipv4, two secondaries, one of them on the internal address", "192.0.2.5", "203.0.113.5", false, false,
+			[]string{"198.51.100.7:53", "192.0.2.5:5353", "[2001:db8::53]:53"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			l := testLayout(root)
 			cv := testValues(root, tc.internalIP, tc.publicIP, tc.withAuditor)
 			cv.Ports.SignerPort53 = tc.signer53
+			cv.Signer.Secondaries = tc.secondaries
 			out := renderToDisk(t, cv, l)
 
 			if _, rendered := out[l.mpauditor()]; rendered != tc.withAuditor {
@@ -466,10 +488,29 @@ func TestRenderedConfigsLoad(t *testing.T) {
 					t.Errorf("agent pulls %s from %s; signer listens on %v", exampleZone, dial, signer.Listeners.Addresses)
 				}
 			}
-			for _, dial := range signerNotify {
-				if !listensOn(t, agent, dial) {
-					t.Errorf("signer notifies %s; agent listens on %v", dial, agent.Listeners.Addresses)
+			// The signer notifies the agent, then each downstream
+			// secondary, and lets the local roles and each secondary
+			// transfer the zone.
+			if len(signerNotify) == 0 || !listensOn(t, agent, signerNotify[0]) {
+				t.Errorf("signer notifies %v; agent listens on %v", signerNotify, agent.Listeners.Addresses)
+			}
+			if len(signerNotify) > 0 && !slices.Equal(signerNotify[1:], tc.secondaries) {
+				t.Errorf("signer notifies the secondaries %v, want %v", signerNotify[1:], tc.secondaries)
+			}
+			hostPrefix := func(host string) string {
+				if isIPv6(host) {
+					return host + "/128"
 				}
+				return host + "/32"
+			}
+			wantDown := []string{hostPrefix(tc.internalIP)}
+			for _, sec := range tc.secondaries {
+				if pfx := hostPrefix(hostOnly(sec)); !slices.Contains(wantDown, pfx) {
+					wantDown = append(wantDown, pfx)
+				}
+			}
+			if got := templateDownstreams(t, signer, signerZoneTemplate); !slices.Equal(got, wantDown) {
+				t.Errorf("signer downstreams %v, want %v", got, wantDown)
 			}
 			if len(combinerNotify) == 0 || !listensOn(t, signer, combinerNotify[0]) {
 				t.Errorf("combiner notifies %v; signer listens on %v", combinerNotify, signer.Listeners.Addresses)

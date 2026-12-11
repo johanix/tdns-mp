@@ -96,6 +96,9 @@ func (pl PortLayout) uses(withAuditor bool) []portUse {
 // twice: every role binds the same host, so two listeners on one port
 // would leave one role without it.
 func (pl PortLayout) check(withAuditor bool) error {
+	if pl.SignerDns == signerDns53Port {
+		return fmt.Errorf("tdns-mpsigner DNS port %d: port 53 is the port-53 question's; give the signer a port of its own", signerDns53Port)
+	}
 	seen := map[int]string{}
 	for _, u := range pl.uses(withAuditor) {
 		if u.port < 1 || u.port > 65535 {
@@ -118,9 +121,26 @@ func portNumber(s string) error {
 	return nil
 }
 
+// signerDnsPort accepts a port number other than 53: whether the signer
+// serves port 53 is the port-53 question's, asked next.
+func signerDnsPort(s string) error {
+	if err := portNumber(s); err != nil {
+		return err
+	}
+	if n, _ := strconv.Atoi(s); n == signerDns53Port {
+		return fmt.Errorf("port 53 is the next question's (should tdns-mpsigner also serve DNS on port 53?); give the signer a port of its own here")
+	}
+	return nil
+}
+
 // askPort asks one port, with cur as the default. Closed input keeps cur.
 func askPort(p *Prompter, label string, cur int) int {
-	ans := p.Ask(label, strconv.Itoa(cur), portNumber)
+	return askPortWith(p, label, cur, portNumber)
+}
+
+// askPortWith is askPort with validator v.
+func askPortWith(p *Prompter, label string, cur int, v func(string) error) int {
+	ans := p.Ask(label, strconv.Itoa(cur), v)
 	n, err := strconv.Atoi(ans)
 	if err != nil {
 		return cur
@@ -143,7 +163,7 @@ func askSignerPort53(p *Prompter, cur bool) bool {
 func askPorts(p *Prompter, cur PortLayout, withAuditor bool) PortLayout {
 	out := cur
 	fmt.Fprintln(p.Out, "\n=== Ports ===")
-	out.SignerDns = askPort(p, "tdns-mpsigner DNS port", cur.SignerDns)
+	out.SignerDns = askPortWith(p, "tdns-mpsigner DNS port", cur.SignerDns, signerDnsPort)
 	out.SignerApi = askPort(p, "tdns-mpsigner management API port", cur.SignerApi)
 	out.CombinerDns = askPort(p, "tdns-mpcombiner DNS port", cur.CombinerDns)
 	out.CombinerApi = askPort(p, "tdns-mpcombiner management API port", cur.CombinerApi)
