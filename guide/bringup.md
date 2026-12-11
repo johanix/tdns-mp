@@ -62,8 +62,27 @@ tdns-mpsigner, tdns-mpagent, tdns-mpcli}.yaml` (plus
 `tdns-mpcli.yaml` only if it is not there yet) and
 the example zone file
 `/etc/tdns/zones/mptest.example.zone`, and generates the
-JOSE keypairs and TLS certificates that are missing. See
-[Quickstart](quickstart.md) for details.
+JOSE keypairs and TLS certificates that are missing,
+the client certificate `/etc/tdns/certs/client.crt`
+among them. See [Quickstart](quickstart.md) for details.
+
+The public IP must be one others can reach (not
+loopback, unspecified, multicast or link-local; a
+private address is fine for a test). It is also each
+CLI entry's `baseurl:`, beside the role and the pin of
+the daemon's API certificate (`pins:`).
+
+Network access to the management APIs is set up but
+off: each daemon's access file
+(`/etc/tdns/tdns-mpsigner-access.yaml` and so on,
+written only when it does not exist) has the client
+commented out. Phase 1 needs none of it; the socket is
+enough. To switch it on for a daemon, uncomment the
+client in its access file, run
+`tdns-mpcli <name> config reload`, and check with
+`tdns-mpcli --tcp <name> ping`. configure prints these
+steps at the end of the run; see
+[Quickstart](quickstart.md), "Network access".
 
 ### 1.2 Start the daemons
 

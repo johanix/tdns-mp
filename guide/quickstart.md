@@ -60,8 +60,16 @@ The interview asks for:
 
 - **Keys directory** (default `/etc/tdns/keys`).
 - **Certs directory** (default `/etc/tdns/certs`).
-- **Public IP** — advertised to peers, in the TLS certs
-  and in the example zone.
+- **Public IP** — advertised to peers, in the TLS certs,
+  in the example zone and in the CLI entries' `baseurl:`
+  (see "Network access" below). It must be an address
+  others can reach: loopback (`127.0.0.0/8`, `::1`),
+  unspecified, multicast and link-local addresses are
+  refused; a private one (RFC 1918, or an IPv6 ULA such
+  as `fd00::5`) is fine for a local test. There is no
+  built-in default: on a re-run it is the configs'
+  public IP, or else their internal IP, when that is
+  acceptable.
 - **Internal IP** — the bind address of the management
   APIs and the address the roles dial each other on.
   Use `127.0.0.1` for single-host; on AWS / multi-host
@@ -120,14 +128,24 @@ Once you accept the layout and confirm the preview, it:
    used to secure the CHUNK transport).
 2. Generates any missing TLS certificates (one per role,
    for the management API's TCP address and the agent's
-   and auditor's sync API).
+   and auditor's sync API), and the client certificate
+   tdns-mpcli presents over TCP,
+   `/etc/tdns/certs/client.crt` and `client.key` (the
+   pair tdns-cli and tdns-mpcli share; made as
+   `tdns-mpcli client init` makes it, and reused when it
+   is there).
 3. Writes YAML configs under `/etc/tdns/`:
    `tdns-mpagent.yaml`, `tdns-mpcombiner.yaml`,
    `tdns-mpsigner.yaml`, `tdns-mpcli.yaml` and, with an
    auditor, `tdns-mpauditor.yaml`. `tdns-mpcli.yaml` is
-   written only when it does not exist yet; after that,
-   `tdns-mpcli config add` and `config update` maintain
-   it.
+   written only when it does not exist yet, mode 0600;
+   after that, `tdns-mpcli config add` and `config
+   update` maintain it, and configure lists what it
+   would have put in it that it lacks.
+   Beside each daemon config it writes the daemon's
+   access file, `tdns-mpsigner-access.yaml` and so on,
+   mode 0600, only when it does not exist (see "Network
+   access" below).
 4. Writes the example zone file
    `/etc/tdns/zones/mptest.example.zone` if it does not
    exist. Its HSYNC3 records name your agent (and
@@ -152,6 +170,81 @@ line shifts the rest, which then shows as changed too.
 Read it with that in mind; answer no there and redo the
 edit afterwards, or keep it out of configure's way.
 
+### Network access
+
+configure sets up everything a tdns-mpcli on another
+host needs to reach the daemons' management APIs over
+TCP, and leaves it switched off.
+
+Each entry in `tdns-mpcli.yaml` names its role, its
+daemon's config and its API over TCP:
+
+```yaml
+apiservers:
+   - name:         signer
+     role:         signer
+     config-file:  /etc/tdns/tdns-mpsigner.yaml
+     command:      /usr/local/libexec/tdns-mpsigner
+     baseurl:      https://203.0.113.5:7053/api/v1
+     pins:         [ '<SPKI SHA-256 pin of /etc/tdns/certs/signer.crt>' ]
+   ...
+client:
+   cert:   /etc/tdns/certs/client.crt
+   key:    /etc/tdns/certs/client.key
+```
+
+`baseurl:` is the public IP (an IPv6 address in
+brackets) on the daemon's management API port. `pins:`
+is the pin of the certificate the daemon serves there;
+tdns-mpcli trusts the daemon by it, and presents the
+`client:` certificate. Run as root on the daemon's host,
+tdns-mpcli still uses the daemon's local admin socket,
+and goes over TCP only where it cannot (another host, or
+not root) or with `--tcp`. The tdns-mp commands are
+served over TCP too, to the role the daemon's access
+file gives the client; admin commands only on the
+socket.
+
+The APIs listen on the internal IP. In a NAT setup the
+public IP must be forwarded to it, API port by API
+port. tdns-mpcli uses the socket only for an entry whose
+`baseurl:` is an address of this host or one its daemon
+listens on: behind a NAT, where the public IP is
+neither, it goes over TCP even as root on the host. And
+where the public IP is this host's but not the internal
+IP, it uses the socket and warns, on every command, that
+the daemon does not listen there.
+
+Each access file has the client commented out, so the
+daemon takes no client over TCP:
+
+```yaml
+clients:
+#   - name: mpoperator
+#     pin: <the pin of /etc/tdns/certs/client.crt>
+#     role: read-write
+```
+
+An existing access file is left as it is; when it does
+not have the client's pin, configure says what to add.
+To switch network access on, for each daemon:
+
+1. uncomment the three lines of the client in its access
+   file;
+2. `tdns-mpcli <name> config reload` (or restart the
+   daemon);
+3. check: `tdns-mpcli --tcp <name> ping`:
+
+```
+# tdns-mpcli --tcp signer ping
+pong (TLS, read-write, certificate mpoperator) from tdns-mpsigner @ <hostname>: pings: 1, pongs: 2, ...
+```
+
+configure prints these steps at the end of every run
+where an access file still has the client commented
+out. With the client still commented out, the same ping
+is refused with 403: the pin is not an enabled client.
+
 ## 3. Start the Daemons
 
 ```sh
@@ -174,7 +267,8 @@ tdns-mpcli reaches each daemon over the local admin
 socket its config names (by default
 `/var/run/tdns/<config path>.sock`), with no API key and
 no certificate. The socket is root's: run tdns-mpcli as
-root on this host, as the `#` prompts below do.
+root on this host, as the `#` prompts below do. Over
+TCP, see "Network access" above.
 
 The management APIs respond:
 
