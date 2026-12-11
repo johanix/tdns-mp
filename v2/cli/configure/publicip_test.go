@@ -94,7 +94,7 @@ func TestPublicIPPrompt(t *testing.T) {
 	if cv.Global.PublicIP != "198.51.100.5" {
 		t.Errorf("public IP %q, want 198.51.100.5", cv.Global.PublicIP)
 	}
-	if !strings.Contains(out, "baseurl:): ") {
+	if !strings.Contains(out, "reaches the APIs): ") {
 		t.Errorf("the prompt offers a default on a first run:\n%s", out)
 	}
 	if !strings.Contains(out, "invalid: IP address is required") || !strings.Contains(out, "invalid: 127.0.0.1 is a loopback address") {
@@ -107,7 +107,7 @@ func TestPublicIPPrompt(t *testing.T) {
 	if cv, out, err = interview(t, rerun, answers); err != nil {
 		t.Fatal(err)
 	}
-	if cv.Global.PublicIP != "192.0.2.5" || !strings.Contains(out, "baseurl:) [192.0.2.5]: ") {
+	if cv.Global.PublicIP != "192.0.2.5" || !strings.Contains(out, "reaches the APIs) [192.0.2.5]: ") {
 		t.Errorf("public IP %q, want the internal IP offered and taken:\n%s", cv.Global.PublicIP, out)
 	}
 

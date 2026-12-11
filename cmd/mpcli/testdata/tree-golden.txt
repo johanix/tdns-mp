@@ -8371,12 +8371,15 @@ long: |
   
   The generated CLI config has one entry per daemon (signer,
   combiner, agent, auditor), with its role, its config and its
-  management API over TCP: the public IP and API port, and the pin
-  of the daemon's API certificate. tdns-mpcli run as root on this
-  host reaches the daemon over the local admin socket its config
-  names; elsewhere, or with --tcp, over TCP, presenting the client
+  management API over TCP: the address the API listens on (the
+  internal IP and API port), and the pin of the daemon's API
+  certificate. tdns-mpcli run as root on this host reaches the
+  daemon over the local admin socket its config names; not as
+  root, or with --tcp, over TCP, presenting the client
   certificate <certs dir>/client.crt (made when it is not there,
-  as "tdns-mpcli client init" makes one).
+  as "tdns-mpcli client init" makes one). A comment beside each
+  baseurl: gives the public IP's URL, for a copy of the file on
+  another host once the public IP reaches the API.
   
   Safe to re-run: existing values become the prompt defaults,
   and existing keys, certificates and the example zone file

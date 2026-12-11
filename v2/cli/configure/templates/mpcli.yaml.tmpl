@@ -15,31 +15,39 @@
 # command: path to the daemon binary, used by `... daemon start`.
 #
 # baseurl: and pins: are the daemon's management API over TCP, which
-# tdns-mpcli uses where the socket cannot be used (not root, or on
-# another host with a copy of this file) and with --tcp. It trusts the
-# daemon by pins:, the SPKI SHA-256 pin of the daemon's API certificate,
-# and presents the client certificate named under client: below. The
-# tdns-mp commands are served over TCP too, each to the clients whose
-# role in the daemon's access file allows it (read-only, read-write);
-# admin commands only on the socket.
+# tdns-mpcli uses where the socket cannot be used (not root) and with
+# --tcp. baseurl: is the address the API listens on (apiserver.addresses
+# in the daemon's config), the internal IP ({{.Global.InternalIP}}): tdns-mpcli
+# uses the socket only for an entry whose baseurl: is an address its
+# daemon listens on, so this one keeps root on this host on the socket.
+# It trusts the daemon by pins:, the SPKI SHA-256 pin of the daemon's API
+# certificate, and presents the client certificate named under client:
+# below. The tdns-mp commands are served over TCP too, each to the
+# clients whose role in the daemon's access file allows it (read-only,
+# read-write); admin commands only on the socket.
 #
 # Network access is set up but switched off: each daemon's access file
 # (<its config>-access.yaml, beside it) has this client commented out.
 # Uncomment it, run `tdns-mpcli <name> config reload`, and check with
 # `tdns-mpcli --tcp <name> ping`.
+{{- if .SignerPublicURL}}
 #
-# baseurl: names the public IP ({{.Global.PublicIP}}), while the APIs
-# listen on the internal IP ({{.Global.InternalIP}}). In a NAT setup the
-# public IP must be forwarded to the API's listen address, port by port.
-# tdns-mpcli uses the socket only for an entry whose baseurl: is an
-# address of this host or one its daemon listens on: for any other, it
-# cannot tell this host's daemon from another host's, and goes over TCP.
+# From another host, a copy of this file reaches the daemons at the
+# public IP ({{.Global.PublicIP}}): the "from another host" URL beside each
+# baseurl:. The APIs listen on the internal IP only, so the public IP
+# must reach it first: in a NAT setup, forward each API port of the
+# public IP to the API's listen address; on a host that has the public
+# IP, add it to the daemon's apiserver.addresses.
+{{- end}}
 apiservers:
    - name:         signer
      role:         signer
      config-file:  {{.Layout.ConfigDir}}/tdns-mpsigner.yaml
      command:      {{.Layout.LibexecDir}}/tdns-mpsigner
      baseurl:      {{.SignerBaseURL}}
+{{- if .SignerPublicURL}}
+     # from another host: baseurl: {{.SignerPublicURL}}
+{{- end}}
      pins:         [ '{{.SignerPin}}' ]
 
    - name:         combiner
@@ -47,6 +55,9 @@ apiservers:
      config-file:  {{.Layout.ConfigDir}}/tdns-mpcombiner.yaml
      command:      {{.Layout.LibexecDir}}/tdns-mpcombiner
      baseurl:      {{.CombinerBaseURL}}
+{{- if .CombinerPublicURL}}
+     # from another host: baseurl: {{.CombinerPublicURL}}
+{{- end}}
      pins:         [ '{{.CombinerPin}}' ]
 
    - name:         agent
@@ -54,6 +65,9 @@ apiservers:
      config-file:  {{.Layout.ConfigDir}}/tdns-mpagent.yaml
      command:      {{.Layout.LibexecDir}}/tdns-mpagent
      baseurl:      {{.AgentBaseURL}}
+{{- if .AgentPublicURL}}
+     # from another host: baseurl: {{.AgentPublicURL}}
+{{- end}}
      pins:         [ '{{.AgentPin}}' ]
 {{if .Auditor.Identity}}
    - name:         auditor
@@ -61,6 +75,9 @@ apiservers:
      config-file:  {{.Layout.ConfigDir}}/tdns-mpauditor.yaml
      command:      {{.Layout.LibexecDir}}/tdns-mpauditor
      baseurl:      {{.AuditorBaseURL}}
+{{- if .AuditorPublicURL}}
+     # from another host: baseurl: {{.AuditorPublicURL}}
+{{- end}}
      pins:         [ '{{.AuditorPin}}' ]
 {{end}}
 # The client certificate tdns-mpcli presents over TCP: the pair tdns-cli

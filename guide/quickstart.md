@@ -60,27 +60,30 @@ The interview asks for:
 
 - **Keys directory** (default `/etc/tdns/keys`).
 - **Certs directory** (default `/etc/tdns/certs`).
-- **Public IP** — advertised to peers, in the TLS certs,
-  in the example zone and in the CLI entries' `baseurl:`
-  (see "Network access" below). It must be an address
-  others can reach: loopback (`127.0.0.0/8`, `::1`),
-  unspecified, multicast and link-local addresses are
-  refused; a private one (RFC 1918, or an IPv6 ULA such
+- **Public IP** — advertised to peers, in the TLS certs
+  and in the example zone, and the address a tdns-mpcli
+  on another host uses (see "Network access" below). It
+  must be an address others can reach: loopback
+  (`127.0.0.0/8`, `::1`), unspecified, multicast,
+  link-local and reserved addresses are refused; a
+  private one (RFC 1918, or an IPv6 ULA such
   as `fd00::5`) is fine for a local test. There is no
   built-in default: on a re-run it is the configs'
   public IP, or else their internal IP, when that is
   acceptable.
 - **Internal IP** — the bind address of the management
-  APIs and the address the roles dial each other on.
+  APIs (the CLI entries' `baseurl:`) and the address the
+  roles dial each other on.
   Use `127.0.0.1` for single-host; on AWS / multi-host
   use the local interface address.
 - **Agent identity**, **signer identity**, **combiner
   identity** — the FQDNs from the prerequisites.
 - **Auditor?** — yes/no; if yes, auditor identity. A
   no on a re-run leaves an existing
-  `tdns-mpauditor.yaml` on disk as it is: remove it to
-  drop the auditor for good, or the next run offers it
-  again.
+  `tdns-mpauditor.yaml`, its access file and the auditor
+  entry in `tdns-mpcli.yaml` on disk as they are: remove
+  the auditor config to drop the auditor for good, or
+  the next run offers it again.
 - **Agent identity zone NS records** and **NOTIFY
   targets** for the secondaries that will hold it. Both
   optional; Enter keeps the default shown, `-` gives
@@ -187,7 +190,8 @@ apiservers:
      role:         signer
      config-file:  /etc/tdns/tdns-mpsigner.yaml
      command:      /usr/local/libexec/tdns-mpsigner
-     baseurl:      https://203.0.113.5:7053/api/v1
+     baseurl:      https://127.0.0.1:7053/api/v1
+     # from another host: baseurl: https://203.0.113.5:7053/api/v1
      pins:         [ '<SPKI SHA-256 pin of /etc/tdns/certs/signer.crt>' ]
    ...
 client:
@@ -195,27 +199,31 @@ client:
    key:    /etc/tdns/certs/client.key
 ```
 
-`baseurl:` is the public IP (an IPv6 address in
-brackets) on the daemon's management API port. `pins:`
-is the pin of the certificate the daemon serves there;
-tdns-mpcli trusts the daemon by it, and presents the
-`client:` certificate. Run as root on the daemon's host,
-tdns-mpcli still uses the daemon's local admin socket,
-and goes over TCP only where it cannot (another host, or
-not root) or with `--tcp`. The tdns-mp commands are
+`baseurl:` is the address the daemon's management API
+listens on: the internal IP (an IPv6 address in
+brackets) on its API port. `pins:` is the pin of the
+certificate the daemon serves there; tdns-mpcli trusts
+the daemon by it, and presents the `client:`
+certificate. Run as root on the daemon's host,
+tdns-mpcli uses the daemon's local admin socket (it does
+so for an entry whose `baseurl:` is an address the
+daemon listens on), and goes over TCP only when it is
+not root or with `--tcp`. The tdns-mp commands are
 served over TCP too, to the role the daemon's access
 file gives the client; admin commands only on the
 socket.
 
-The APIs listen on the internal IP. In a NAT setup the
-public IP must be forwarded to it, API port by API
-port. tdns-mpcli uses the socket only for an entry whose
-`baseurl:` is an address of this host or one its daemon
-listens on: behind a NAT, where the public IP is
-neither, it goes over TCP even as root on the host. And
-where the public IP is this host's but not the internal
-IP, it uses the socket and warns, on every command, that
-the daemon does not listen there.
+The comment beside each `baseurl:` is the same API at
+the public IP: what a copy of the file on another host
+uses. The APIs listen on the internal IP only, so the
+public IP must reach it first: in a NAT setup, forward
+each API port of the public IP to the internal IP; on a
+host that has the public IP, add it to the daemon's
+`apiserver.addresses`. With the internal IP
+`127.0.0.1`, no other host reaches the APIs at all;
+re-run configure with an internal IP the public IP
+reaches. The comment is left out where the public IP is
+the internal IP.
 
 Each access file has the client commented out, so the
 daemon takes no client over TCP:

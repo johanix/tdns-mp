@@ -60,10 +60,12 @@ type renderCtx struct {
 	// *Dns* bind the wildcard of InternalIP's address family (0.0.0.0
 	// or ::) because the DNS engine serves external clients and the
 	// local interface IP isn't known here.
-	// *Api* bind InternalIP (127.0.0.1 single-host). tdns-mpcli on this
-	// host reaches them over the local admin socket; one elsewhere over
-	// TCP at the public IP (the CLI entries' baseurl:), which must reach
-	// InternalIP (a NAT forward when it is not the same address).
+	// *Api* bind InternalIP (127.0.0.1 single-host), and only it: the
+	// CLI entries' baseurl: names that address. tdns-mpcli as root on this
+	// host reaches them over the local admin socket (tdns uses it for an
+	// entry whose baseurl: is one its daemon listens on), and with --tcp
+	// over TCP at InternalIP. One on another host uses the public IP, once
+	// it reaches InternalIP (a NAT forward, or a listen address added).
 	// *Dial are the intra-component peer addresses each role uses
 	// to talk to the others; InternalIP works for both same-host
 	// (127.0.0.1) and multi-host (private IP) deployments.
@@ -118,19 +120,25 @@ type renderCtx struct {
 	PublicIPRRType string
 
 	// The CLI config's entries: each daemon's management API over TCP at
-	// the public IP (*BaseURL), and the SPKI pin of its API certificate
-	// (*Pin). ClientCert and ClientKey are the client certificate pair
-	// tdns-mpcli presents over TCP.
-	SignerBaseURL   string
-	CombinerBaseURL string
-	AgentBaseURL    string
-	AuditorBaseURL  string
-	SignerPin       string
-	CombinerPin     string
-	AgentPin        string
-	AuditorPin      string
-	ClientCert      string
-	ClientKey       string
+	// the address it listens on (*BaseURL), and the SPKI pin of its API
+	// certificate (*Pin). *PublicURL is the same API at the public IP, what
+	// a tdns-mpcli on another host would use; "" when that is *BaseURL.
+	// ClientCert and ClientKey are the client certificate pair tdns-mpcli
+	// presents over TCP.
+	SignerBaseURL     string
+	CombinerBaseURL   string
+	AgentBaseURL      string
+	AuditorBaseURL    string
+	SignerPublicURL   string
+	CombinerPublicURL string
+	AgentPublicURL    string
+	AuditorPublicURL  string
+	SignerPin         string
+	CombinerPin       string
+	AgentPin          string
+	AuditorPin        string
+	ClientCert        string
+	ClientKey         string
 }
 
 // rolePaths collects the deterministic per-role filenames.
@@ -273,14 +281,28 @@ func makeRenderCtx(cv CoordinatedValues, l fsLayout) renderCtx {
 	paths := makeRolePaths(cv.Global.KeysDir, cv.Global.CertsDir)
 	paths.ExampleZoneFile = l.exampleZoneFile()
 	clientCert, clientKey := clientCertPaths(cv.Global.CertsDir)
+	// baseurl: is where the API listens, so that tdns-mpcli as root on
+	// this host takes the local admin socket for it (tdns uses the socket
+	// for an entry whose baseurl: is an address its daemon lists), and
+	// --tcp reaches it. The public IP is in a comment beside it.
 	baseURL := func(port int) string {
-		return apiBaseURL(cv.Global.PublicIP, port)
+		return apiBaseURL(internal, port)
+	}
+	publicURL := func(port int) string {
+		if u := apiBaseURL(cv.Global.PublicIP, port); u != baseURL(port) {
+			return u
+		}
+		return ""
 	}
 	return renderCtx{
 		SignerBaseURL:           baseURL(ports.SignerApi),
 		CombinerBaseURL:         baseURL(ports.CombinerApi),
 		AgentBaseURL:            baseURL(ports.AgentApi),
 		AuditorBaseURL:          baseURL(ports.AuditorApi),
+		SignerPublicURL:         publicURL(ports.SignerApi),
+		CombinerPublicURL:       publicURL(ports.CombinerApi),
+		AgentPublicURL:          publicURL(ports.AgentApi),
+		AuditorPublicURL:        publicURL(ports.AuditorApi),
 		ClientCert:              clientCert,
 		ClientKey:               clientKey,
 		SignerZoneTemplate:      signerZoneTemplate,
@@ -321,8 +343,16 @@ func makeRenderCtx(cv CoordinatedValues, l fsLayout) renderCtx {
 }
 
 // apiBaseURL is the URL of a management API at ip, port: https, the IP
-// in brackets when it is IPv6, and tdns's /api/v1.
+// in brackets when it is IPv6, and tdns's /api/v1. A wildcard is reached
+// at the loopback address of its family, as tdns names a wildcard
+// listener in an entry.
 func apiBaseURL(ip string, port int) string {
+	if parsed := net.ParseIP(ip); parsed != nil && parsed.IsUnspecified() {
+		ip = "127.0.0.1"
+		if parsed.To4() == nil {
+			ip = "::1"
+		}
+	}
 	return "https://" + net.JoinHostPort(ip, strconv.Itoa(port)) + "/api/v1"
 }
 

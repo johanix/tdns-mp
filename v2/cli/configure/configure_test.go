@@ -215,7 +215,10 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 				}
 			}
 			for _, want := range []string{"1. uncomment the client in its access file",
-				"2. tdns-mpcli <name> config reload", "3. tdns-mpcli --tcp <name> ping"} {
+				"2. tdns-mpcli <name> config reload", "3. tdns-mpcli --tcp <name> ping",
+				// baseurl: is the API's listen address: root on this host
+				// keeps the socket, and --tcp reaches the API there.
+				"The management APIs listen on " + internal + ", which the CLI entries'\nbaseurl: names: as root on this host tdns-mpcli uses the local\nadmin socket, and --tcp reaches the APIs at " + internal + ".\n"} {
 				if !strings.Contains(out, want) {
 					t.Errorf("the report lacks %q:\n%s", want, out)
 				}
@@ -349,8 +352,8 @@ func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
 		t.Errorf("the access file without the client is in the list to uncomment:\n%s", out)
 	}
 	for _, want := range []string{
-		"   signer:\n      role:     signer\n      baseurl:  https://203.0.113.5:7053/api/v1\n      pins:     [ '" + spkiPin(t, p.SignerCert) + "' ]",
-		"      baseurl:  https://203.0.113.5:7055/api/v1   (it has https://198.51.100.9:7055/api/v1)",
+		"   signer:\n      role:     signer\n      baseurl:  https://127.0.0.1:7053/api/v1\n      pins:     [ '" + spkiPin(t, p.SignerCert) + "' ]",
+		"      baseurl:  https://127.0.0.1:7055/api/v1   (it has https://198.51.100.9:7055/api/v1)",
 		"   no entry named auditor; configure would have added it, with\n      role:     auditor",
 		"      pins:     [ '" + spkiPin(t, p.AuditorCert) + "' ]",
 		"   client:   (at the top level)\n      cert:     " + clientCert + "\n      key:      " + clientKey,

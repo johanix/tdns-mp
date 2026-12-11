@@ -475,8 +475,7 @@ func checkMpcli(t *testing.T, l fsLayout, out map[string]string, cv CoordinatedV
 		if strings.Contains(daemon, "apikey") {
 			t.Errorf("mpcli %s: daemon config %s still has an API key", e.Name, e.ConfigFile)
 		}
-		// baseurl: is the public IP on the port the daemon's API
-		// listens on; pins: the pin of the certificate it serves.
+		// pins: is the pin of the certificate the API serves.
 		conf := &tdns.Config{}
 		raw, _, err := tdns.LoadRawConfigMap(e.ConfigFile)
 		if err != nil {
@@ -487,10 +486,22 @@ func checkMpcli(t *testing.T, l fsLayout, out map[string]string, cv CoordinatedV
 			t.Errorf("mpcli %s: daemon config %s has no API address", e.Name, e.ConfigFile)
 			continue
 		}
-		_, port, _ := net.SplitHostPort(conf.ApiServer.Addresses[0])
-		wantURL := "https://" + net.JoinHostPort(cv.Global.PublicIP, port) + "/api/v1"
+		// baseurl: is the address the API listens on, so that tdns-mpcli
+		// as root on the host takes the daemon's socket for the entry
+		// (tdns: an entry whose baseurl: is one its daemon lists), and
+		// --tcp reaches the API.
+		listen := conf.ApiServer.Addresses[0]
+		_, port, _ := net.SplitHostPort(listen)
+		wantURL := "https://" + listen + "/api/v1"
 		if e.BaseURL != wantURL {
-			t.Errorf("mpcli %s: baseurl %q, want %q", e.Name, e.BaseURL, wantURL)
+			t.Errorf("mpcli %s: baseurl %q, want %q (the API's listen address)", e.Name, e.BaseURL, wantURL)
+		}
+		// The public IP's URL is beside it, for a copy on another host,
+		// when it is another address.
+		publicURL := "https://" + net.JoinHostPort(cv.Global.PublicIP, port) + "/api/v1"
+		note := "# from another host: baseurl: " + publicURL
+		if has := strings.Contains(out[l.mpcli()], note); has != (publicURL != wantURL) {
+			t.Errorf("mpcli %s: %q present=%v, want present=%v", e.Name, note, has, publicURL != wantURL)
 		}
 		if want := []string{spkiPin(t, conf.ApiServer.CertFile)}; !slices.Equal(e.Pins, want) {
 			t.Errorf("mpcli %s: pins %v, want %v (the pin of %s)", e.Name, e.Pins, want, conf.ApiServer.CertFile)
@@ -512,6 +523,7 @@ func TestRenderedConfigsLoad(t *testing.T) {
 	}{
 		{"ipv4 with auditor", "127.0.0.1", "203.0.113.5", true, false, nil},
 		{"ipv4 without auditor, signer on 53", "192.0.2.5", "203.0.113.5", false, true, nil},
+		{"ipv4, the public IP is the internal IP", "192.0.2.5", "192.0.2.5", false, false, nil},
 		{"ipv6 with auditor, signer on 53, a secondary", "::1", "2001:db8::5", true, true, []string{"[2001:db8::53]:53"}},
 		{"ipv4, two secondaries, one of them on the internal address", "192.0.2.5", "203.0.113.5", false, false,
 			[]string{"198.51.100.7:53", "192.0.2.5:5353"}},

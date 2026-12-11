@@ -68,9 +68,13 @@ among them. See [Quickstart](quickstart.md) for details.
 
 The public IP must be one others can reach (not
 loopback, unspecified, multicast or link-local; a
-private address is fine for a test). It is also each
-CLI entry's `baseurl:`, beside the role and the pin of
-the daemon's API certificate (`pins:`).
+private address is fine for a test). Each CLI entry
+has the daemon's role, its `baseurl:` (the address its
+management API listens on, the internal IP) and the
+pin of its API certificate (`pins:`); a comment beside
+`baseurl:` gives the public IP's URL, for a tdns-mpcli
+on another host. As root on this host tdns-mpcli uses
+each daemon's local admin socket.
 
 Network access to the management APIs is set up but
 off: each daemon's access file

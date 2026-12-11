@@ -42,7 +42,7 @@ func runInterview(p *Prompter, current CoordinatedValues, l fsLayout) (Coordinat
 	fmt.Fprintln(p.Out, "\n=== Global ===")
 	out.Global.KeysDir = p.Ask("keys directory", OrDefault(current.Global.KeysDir, defaultKeysDir), AbsDir)
 	out.Global.CertsDir = p.Ask("certs directory", OrDefault(current.Global.CertsDir, defaultCertsDir), AbsDir)
-	out.Global.PublicIP = askIP(p, "public IP (advertised to peers, in TLS certs, in the example zone and in tdns-mpcli's baseurl:)",
+	out.Global.PublicIP = askIP(p, "public IP (advertised to peers, in TLS certs and in the example zone; where tdns-mpcli on another host reaches the APIs)",
 		publicIPDefault(current.Global), publicIP)
 	if out.Global.PublicIP == "" {
 		// Only when the input closed: the prompt takes no empty answer.

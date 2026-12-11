@@ -118,11 +118,15 @@ func reportAccessFiles(cv CoordinatedValues, l fsLayout, w io.Writer) {
 		return
 	}
 	internal := canonicalIP(cv.Global.InternalIP)
+	public := canonicalIP(cv.Global.PublicIP)
+	if public == internal {
+		return
+	}
+	fmt.Fprintf(w, "\nThe management APIs listen on %s, which the CLI entries'\nbaseurl: names: as root on this host tdns-mpcli uses the local\nadmin socket, and --tcp reaches the APIs at %s.\n", internal, internal)
 	if ip := net.ParseIP(internal); ip != nil && ip.IsLoopback() {
-		fmt.Fprintf(w, "\nThe management APIs listen on %s only, so tdns-mpcli\non another host cannot reach them at %s. For that,\nre-run configure with an internal IP that %s reaches.\n",
-			internal, cv.Global.PublicIP, cv.Global.PublicIP)
-	} else if canonicalIP(cv.Global.PublicIP) != internal {
-		fmt.Fprintf(w, "\nThe management APIs listen on %s. Behind a NAT, forward\neach API port of %s to it.\n", internal, cv.Global.PublicIP)
+		fmt.Fprintf(w, "tdns-mpcli on another host cannot reach them at %s. For\nthat, re-run configure with an internal IP that %s\nreaches.\n", public, public)
+	} else {
+		fmt.Fprintf(w, "tdns-mpcli on another host uses the public IP %s, on\nthe same ports, once it reaches %s: behind a NAT, forward\neach API port to it; on a host that has %s, add it\nto each daemon's apiserver.addresses.\n", public, internal, public)
 	}
 }
 
