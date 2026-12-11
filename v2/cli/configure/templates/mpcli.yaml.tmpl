@@ -23,6 +23,11 @@
 # role in the daemon's access file allows it (read-only, read-write);
 # admin commands only on the socket.
 #
+# Network access is set up but switched off: each daemon's access file
+# (<its config>-access.yaml, beside it) has this client commented out.
+# Uncomment it, run `tdns-mpcli <name> config reload`, and check with
+# `tdns-mpcli --tcp <name> ping`.
+#
 # baseurl: names the public IP ({{.Global.PublicIP}}), while the APIs
 # listen on the internal IP ({{.Global.InternalIP}}). In a NAT setup the
 # public IP must be forwarded to the API's listen address, port by port.

@@ -39,11 +39,23 @@ func (l fsLayout) exampleZoneFile() string {
 	return filepath.Join(l.ZoneDir, exampleZone+"zone")
 }
 
+// accessFile is the access file of the daemon whose config is daemonCfg.
+func (l fsLayout) accessFile(daemonCfg string) string { return accessFilePath(daemonCfg) }
+
+// accessFiles are the daemons' access files (agent, signer, combiner,
+// auditor), the order of configPaths.
+func (l fsLayout) accessFiles() []string {
+	return []string{l.accessFile(l.mpagent()), l.accessFile(l.mpsigner()),
+		l.accessFile(l.mpcombiner()), l.accessFile(l.mpauditor())}
+}
+
 // configPaths returns the config file paths in a stable order
-// (agent, signer, combiner, auditor, mpcli). Iteration order
-// matters for deterministic diff output. The auditor file is
-// always listed; whether content is rendered for it depends on
-// whether the operator opted in (AuditorValues.Identity != "").
+// (agent, signer, combiner, auditor, mpcli, then the daemons' access
+// files in that order). Iteration order matters for deterministic
+// diff output. The auditor's files are always listed; whether
+// content is rendered for them depends on whether the operator opted
+// in (AuditorValues.Identity != "").
 func (l fsLayout) configPaths() []string {
-	return []string{l.mpagent(), l.mpsigner(), l.mpcombiner(), l.mpauditor(), l.mpcli()}
+	return append([]string{l.mpagent(), l.mpsigner(), l.mpcombiner(), l.mpauditor(), l.mpcli()},
+		l.accessFiles()...)
 }

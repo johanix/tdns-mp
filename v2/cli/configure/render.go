@@ -420,6 +420,22 @@ func renderAll(cv CoordinatedValues, l fsLayout, final bool) (map[string]string,
 		}
 		out[p.path] = body
 	}
+
+	// Each daemon's access file, with the operator's client (the client
+	// certificate's pin) commented out.
+	clientPin, err := pinFor(ctx.ClientCert, final)
+	if err != nil {
+		return nil, err
+	}
+	daemons := []struct{ cfg, name string }{
+		{l.mpagent(), "agent"}, {l.mpsigner(), "signer"}, {l.mpcombiner(), "combiner"},
+	}
+	if cv.Auditor.Identity != "" {
+		daemons = append(daemons, struct{ cfg, name string }{l.mpauditor(), "auditor"})
+	}
+	for _, d := range daemons {
+		out[l.accessFile(d.cfg)] = renderAccessFile(d.cfg, d.name, clientPin)
+	}
 	return out, nil
 }
 

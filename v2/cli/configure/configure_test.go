@@ -5,14 +5,18 @@ package configure
 
 import (
 	"bufio"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	tdns "github.com/johanix/tdns/v2"
 )
 
 // configure as an operator runs it, into a temporary tree: the interview
@@ -137,10 +141,22 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 			internal := OrDefault(tc.wantInternal, "127.0.0.1")
 
 			paths := []string{l.mpagent(), l.mpsigner(), l.mpcombiner(), l.mpcli()}
+			access := map[string]string{ // access file -> tdns-mpcli's name of its daemon
+				l.accessFile(l.mpagent()): "agent", l.accessFile(l.mpsigner()): "signer",
+				l.accessFile(l.mpcombiner()): "combiner",
+			}
 			if tc.auditor {
 				paths = append(paths, l.mpauditor())
-			} else if _, err := os.Lstat(l.mpauditor()); err == nil {
-				t.Errorf("configure without an auditor wrote %s", l.mpauditor())
+				access[l.accessFile(l.mpauditor())] = "auditor"
+			} else {
+				for _, path := range []string{l.mpauditor(), l.accessFile(l.mpauditor())} {
+					if _, err := os.Lstat(path); err == nil {
+						t.Errorf("configure without an auditor wrote %s", path)
+					}
+				}
+			}
+			for path := range access {
+				paths = append(paths, path)
 			}
 			written := map[string]string{}
 			for _, path := range paths {
@@ -155,7 +171,7 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 			}
 			signer, _ := loadDaemonConfig(t, l.mpsigner())
 			for _, path := range paths {
-				if path != l.mpcli() && path != l.mpsigner() {
+				if _, isAccess := access[path]; !isAccess && path != l.mpcli() && path != l.mpsigner() {
 					loadDaemonConfig(t, path)
 				}
 			}
@@ -190,12 +206,25 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 			}
 			checkExampleZone(t, cv, l)
 			checkMpcli(t, l, written, cv)
+			clientCert, clientKey := clientCertPaths(cv.Global.CertsDir)
+			for path, name := range access {
+				checkAccessFile(t, path, spkiPin(t, clientCert))
+				// The report says how to switch it on.
+				if !strings.Contains(out, fmt.Sprintf("     %-9s %s\n", name, path)) {
+					t.Errorf("the report does not name %s's access file %s:\n%s", name, path, out)
+				}
+			}
+			for _, want := range []string{"1. uncomment the client in its access file",
+				"2. tdns-mpcli <name> config reload", "3. tdns-mpcli --tcp <name> ping"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("the report lacks %q:\n%s", want, out)
+				}
+			}
 
 			// Every default, which are the values on disk now: nothing to
 			// apply, and no key, certificate or zone file made again. The
 			// layout, port 53 and the secondaries are kept.
 			p := makeRolePaths(cv.Global.KeysDir, cv.Global.CertsDir)
-			clientCert, clientKey := clientCertPaths(cv.Global.CertsDir)
 			material := []string{p.AgentJosePriv, p.SignerJosePriv, p.CombinerJosePriv,
 				p.AgentCert, p.SignerCert, p.CombinerCert, l.exampleZoneFile(), clientCert, clientKey}
 			if tc.auditor {
@@ -205,6 +234,9 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 			out = runConfigure(t, l, make([]string, 14))
 			if !strings.Contains(out, "No changes to apply.") {
 				t.Errorf("a second run with every default would change the configs:\n%s", out)
+			}
+			if !strings.Contains(out, "3. tdns-mpcli --tcp <name> ping") {
+				t.Errorf("a second run does not say how to switch network access on:\n%s", out)
 			}
 			for _, path := range paths {
 				if body, _ := os.ReadFile(path); string(body) != written[path] {
@@ -271,6 +303,13 @@ func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
 	if err := os.WriteFile(l.mpcli(), []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// An access file of the signer's, with a client of its own.
+	signerAccess := l.accessFile(l.mpsigner())
+	const otherPin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	ownAccess := "clients:\n   - name: someone\n     pin: " + otherPin + "\n     role: read-only\n"
+	if err := os.WriteFile(signerAccess, []byte(ownAccess), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	answers := []string{
 		filepath.Join(root, "keys"), filepath.Join(root, "certs"),
 		"203.0.113.5", "", // public IP, internal IP
@@ -287,6 +326,9 @@ func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
 	if body, _ := os.ReadFile(l.mpcli()); string(body) != old {
 		t.Fatalf("configure changed the existing CLI config:\n%s", body)
 	}
+	if body, _ := os.ReadFile(signerAccess); string(body) != ownAccess {
+		t.Fatalf("configure changed the existing access file:\n%s", body)
+	}
 	cv, err := readExistingCoordinated(l)
 	if err != nil {
 		t.Fatal(err)
@@ -296,6 +338,15 @@ func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
 	_, notice, found := strings.Cut(out, l.mpcli()+" is left as it is. For network access")
 	if !found {
 		t.Fatalf("no notice for the CLI config left as it is:\n%s", out)
+	}
+	wantAccess := signerAccess + " is left as it is, and has\nno client with the pin of " + clientCert +
+		".\nFor network access, add under clients:\n   - name: mpoperator\n     pin: " + spkiPin(t, clientCert) +
+		"\n     role: read-write\nthen run tdns-mpcli signer config reload.\n"
+	if !strings.Contains(out, wantAccess) {
+		t.Errorf("no notice for the access file that lacks the client:\nwant %s\nin\n%s", wantAccess, out)
+	}
+	if strings.Contains(out, "     signer    "+signerAccess) {
+		t.Errorf("the access file without the client is in the list to uncomment:\n%s", out)
 	}
 	for _, want := range []string{
 		"   signer:\n      role:     signer\n      baseurl:  https://203.0.113.5:7053/api/v1\n      pins:     [ '" + spkiPin(t, p.SignerCert) + "' ]",
@@ -320,5 +371,56 @@ func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
 	out = runConfigure(t, l, make([]string, 14))
 	if strings.Contains(out, "is left as it is. For network access") {
 		t.Errorf("a CLI config with everything is reported as lacking something:\n%s", out)
+	}
+}
+
+// checkAccessFile checks an access file configure wrote: mode 0600, and it
+// loads as the daemon loads it (tdns.ParseAccessFile, strict, and
+// tdns.ValidateAccessFile) with no client; with the client's three lines
+// uncommented, as the file says to, it loads with the one client: the
+// client certificate's pin, read-write.
+func checkAccessFile(t *testing.T, path, clientPin string) {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("access file: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("%s: mode %v, want 0600", path, fi.Mode().Perm())
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	af, err := tdns.ParseAccessFile(body)
+	if err == nil {
+		err = tdns.ValidateAccessFile(af)
+	}
+	if err != nil {
+		t.Fatalf("%s as written does not load: %v\n%s", path, err, body)
+	}
+	if len(af.Clients) != 0 {
+		t.Errorf("%s as written has clients %+v; network access must be off", path, af.Clients)
+	}
+	// Uncomment the client: the "#" off each line below clients:.
+	head, tail, ok := strings.Cut(string(body), "\nclients:\n")
+	if !ok {
+		t.Fatalf("%s has no clients: line:\n%s", path, body)
+	}
+	var lines []string
+	for _, line := range strings.Split(tail, "\n") {
+		lines = append(lines, strings.TrimPrefix(line, "#"))
+	}
+	on := head + "\nclients:\n" + strings.Join(lines, "\n")
+	af, err = tdns.ParseAccessFile([]byte(on))
+	if err == nil {
+		err = tdns.ValidateAccessFile(af)
+	}
+	if err != nil {
+		t.Fatalf("%s with the client uncommented does not load: %v\n%s", path, err, on)
+	}
+	want := []tdns.AccessClient{{Name: "mpoperator", Pin: clientPin, Role: "read-write"}}
+	if !reflect.DeepEqual(af.Clients, want) {
+		t.Errorf("%s with the client uncommented has %+v, want %+v", path, af.Clients, want)
 	}
 }

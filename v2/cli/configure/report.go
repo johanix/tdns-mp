@@ -6,13 +6,16 @@
  * configure never replaces tdns-mpcli.yaml once it is there. When the file
  * lacks what configure would have put in it for network access (an entry's
  * role:, baseurl: and pins:, the client: block), the report lists it, so the
- * operator can add it by hand.
+ * operator can add it by hand. Likewise an access file that lacks the client
+ * certificate's pin. Where network access is set up but off, the report
+ * says how to switch it on.
  */
 package configure
 
 import (
 	"fmt"
 	"io"
+	"net"
 	"slices"
 	"strings"
 
@@ -55,10 +58,72 @@ func cliEntries(cv CoordinatedValues, l fsLayout) []cliEntry {
 }
 
 // reportNetworkAccess is the report at the end of a run: what the CLI
-// config lacks for network access.
+// config lacks for network access, how each access file stands, and how
+// to switch network access on.
 func reportNetworkAccess(cv CoordinatedValues, l fsLayout, w io.Writer) error {
 	reportCliConfig(cv, l, w)
+	reportAccessFiles(cv, l, w)
 	return nil
+}
+
+// reportAccessFiles says how each daemon's access file stands with the
+// client certificate, and how to switch network access on where it is off:
+// uncomment the client, reload, ping over TCP. An access file left as it is
+// that lacks the client's pin gets what to add.
+func reportAccessFiles(cv CoordinatedValues, l fsLayout, w io.Writer) {
+	clientCert, _ := clientCertPaths(cv.Global.CertsDir)
+	pin, err := certFilePin(clientCert)
+	if err != nil {
+		fmt.Fprintf(w, "\nNo client certificate (%v),\nso no network access to the management APIs.\n", err)
+		return
+	}
+	daemons := []struct{ name, cfg string }{
+		{"signer", l.mpsigner()}, {"combiner", l.mpcombiner()}, {"agent", l.mpagent()},
+	}
+	if cv.Auditor.Identity != "" {
+		daemons = append(daemons, struct{ name, cfg string }{"auditor", l.mpauditor()})
+	}
+	var off, on []string
+	for _, d := range daemons {
+		path := l.accessFile(d.cfg)
+		state, err := readAccessState(path, pin)
+		switch state {
+		case accessOn:
+			on = append(on, d.name)
+		case accessCommented:
+			off = append(off, fmt.Sprintf("     %-9s %s", d.name, path))
+		case accessDisabled:
+			fmt.Fprintf(w, "\n%s has the client with the pin of\n%s, disabled: to switch it on,\n   tdns-mpcli %s client enable <its name>\n",
+				path, clientCert, d.name)
+		case accessLacking:
+			fmt.Fprintf(w, "\n%s is left as it is, and has\nno client with the pin of %s.\nFor network access, add under clients:\n   - name: %s\n     pin: %s\n     role: %s\nthen run tdns-mpcli %s config reload.\n",
+				path, clientCert, accessClientName, pin, accessClientRole, d.name)
+		case accessUnreadable:
+			fmt.Fprintf(w, "\n%s does not load: %v\n", path, err)
+		case accessAbsent:
+			fmt.Fprintf(w, "\n%s is not there: %s takes no client over TCP.\n", path, d.name)
+		}
+	}
+	if len(on) > 0 {
+		fmt.Fprintf(w, "\nNetwork access is on for: %s.\n", strings.Join(on, ", "))
+	}
+	if len(off) > 0 {
+		fmt.Fprintf(w, "\nNetwork access to the management APIs is set up, and switched\noff. To switch it on, for each daemon:\n"+
+			"  1. uncomment the client in its access file\n"+
+			"  2. tdns-mpcli <name> config reload   (or restart the daemon)\n"+
+			"  3. tdns-mpcli --tcp <name> ping\n"+
+			"     <name>    access file\n%s\n", strings.Join(off, "\n"))
+	}
+	if len(off) == 0 && len(on) == 0 {
+		return
+	}
+	internal := canonicalIP(cv.Global.InternalIP)
+	if ip := net.ParseIP(internal); ip != nil && ip.IsLoopback() {
+		fmt.Fprintf(w, "\nThe management APIs listen on %s only, so tdns-mpcli\non another host cannot reach them at %s. For that,\nre-run configure with an internal IP that %s reaches.\n",
+			internal, cv.Global.PublicIP, cv.Global.PublicIP)
+	} else if canonicalIP(cv.Global.PublicIP) != internal {
+		fmt.Fprintf(w, "\nThe management APIs listen on %s. Behind a NAT, forward\neach API port of %s to it.\n", internal, cv.Global.PublicIP)
+	}
 }
 
 // reportCliConfig says what tdns-mpcli.yaml, which configure leaves as it

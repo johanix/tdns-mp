@@ -10,7 +10,10 @@
  *     <certs dir>/client.{crt,key} that tdns-cli and tdns-mpcli share,
  *     made as `client init` makes it when it is not there;
  *   - each daemon's API certificate pin, from the certificate file, for
- *     the CLI config's pins:.
+ *     the CLI config's pins:;
+ *   - each daemon's access file (accessfile.go), with that client
+ *     commented out: network access stays off until the operator
+ *     uncomments it and reloads.
  */
 package configure
 

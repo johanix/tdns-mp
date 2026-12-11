@@ -48,7 +48,12 @@ their config is replaced.
 tdns-mpcli.yaml is written only when it does not exist yet,
 mode 0600. Once it does, "tdns-mpcli config add" and "config
 update" maintain it, and configure leaves it alone, saying what
-it would have put in it that it lacks.`,
+it would have put in it that it lacks.
+
+Network access is set up but switched off: each daemon gets an
+access file (<its config>-access.yaml, mode 0600, written only
+when it does not exist) with the client certificate's pin in a
+commented-out client. The run ends with how to switch it on.`,
 	RunE: runConfigureCmd,
 }
 
@@ -63,12 +68,16 @@ func configureSpec(l fsLayout) Spec {
 		Paths: l.configPaths(),
 		// config add and config update maintain it once it exists:
 		// replacing it would undo what they wrote.
-		CreateOnly: []string{l.mpcli()},
+		// So do the daemons' access files, which the daemons write
+		// themselves (tdns-mpcli <name> client add) and the operator
+		// edits.
+		CreateOnly: append([]string{l.mpcli()}, l.accessFiles()...),
 		// Rendered only with an auditor: without one, an auditor
-		// config is neither written nor touched.
-		Optional: []string{l.mpauditor()},
-		// It names the client certificate's key, as config add's does.
-		Private: []string{l.mpcli()},
+		// config and access file are neither written nor touched.
+		Optional: []string{l.mpauditor(), l.accessFile(l.mpauditor())},
+		// The CLI config names the client certificate's key, as config
+		// add's does; who may write an access file may grant access.
+		Private: append([]string{l.mpcli()}, l.accessFiles()...),
 
 		ReadExisting: func() (any, error) {
 			return readExistingCoordinated(l)
@@ -83,7 +92,8 @@ func configureSpec(l fsLayout) Spec {
 		},
 
 		// The CLI config's pins are the pins of the API certificates,
-		// which a first run makes on apply.
+		// and the access files' the client certificate's, which a first
+		// run makes on apply.
 		RenderFinal: func(state any) (map[string]string, error) {
 			return renderFinalIn(state.(CoordinatedValues), l)
 		},
