@@ -6,6 +6,7 @@ package tdnsmp
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"slices"
 	"strings"
@@ -98,6 +99,20 @@ func TestParentPublishDelayHasADefaultAndRefusesANegative(t *testing.T) {
 	if err := ValidateTransitions(mp); err == nil || !strings.Contains(err.Error(), "parent-publish-delay") {
 		t.Errorf("a negative: %v", err)
 	}
+	// one that a TTL added to would wrap negative, the wait ending at once
+	// (CodeRabbit 4872521886 on #373); the largest TTL is taken
+	wraps, largest := int64(9223372036), int64(math.MaxUint32)
+	mp.Transitions.ParentPublishDelay = int(wraps)
+	if err := ValidateTransitions(mp); err == nil || !strings.Contains(err.Error(), "parent-publish-delay") {
+		t.Errorf("a delay that overflows with a TTL: %v", err)
+	}
+	mp.Transitions.ParentPublishDelay = int(largest)
+	if err := ValidateTransitions(mp); err != nil {
+		t.Errorf("the largest TTL is refused: %v", err)
+	}
+	if sum := time.Duration(math.MaxUint32)*time.Second + parentPublishDelayFor(mp); sum <= 0 {
+		t.Errorf("the largest TTL and the largest delay wrap: %s", sum)
+	}
 }
 
 // The DNSKEY TTL has no part in it: the key held here says 3600.
@@ -114,7 +129,7 @@ func TestTheDSStepWaitsItsTTLPlusTheDelay(t *testing.T) {
 	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "step 3 (its DS), waiting for the DS TTL until ") {
 		t.Errorf("the status: %q", line)
 	}
-	for _, term := range []string{"a removal's DS step counts its wait", "zone=dswait.remove.example.", "outcome=ds-seen", "parent_ds_ttl=2m0s", "ttl_seen=true", "parent_publish_delay=5m0s"} {
+	for _, term := range []string{"a removal's DS step counts its wait", "zone=dswait.remove.example.", "outcome=ds-seen ", "parent_ds_ttl=2m0s", "ttl_seen=true", "parent_publish_delay=5m0s"} {
 		if !strings.Contains(logs.String(), term) {
 			t.Errorf("no %s in the log", term)
 		}
@@ -198,7 +213,7 @@ func TestADSTTLOfZeroServedIsATTLSeen(t *testing.T) {
 	r.next()
 	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, dsTold: true}) // no DS at all
 	r.next()
-	for _, term := range []string{"outcome=ds-seen", "parent_ds_ttl=0s", "ttl_seen=true"} {
+	for _, term := range []string{"outcome=ds-seen ", "parent_ds_ttl=0s", "ttl_seen=true"} {
 		if !strings.Contains(logs.String(), term) {
 			t.Errorf("no %s in the log", term)
 		}
@@ -275,13 +290,207 @@ func TestAParentDroppingTheDSAtTheWithdrawalDoesNotMakeItNeverSeen(t *testing.T)
 	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
 		t.Errorf("its DNSKEY went with its DS in caches: %v, steps %v", r.withdrawals, r.taken())
 	}
-	if !strings.Contains(logs.String(), "outcome=ds-seen") {
+	if !strings.Contains(logs.String(), "outcome=ds-seen ") {
 		t.Errorf("no ds-seen wait: %s", logs)
 	}
 }
 
+// A look before the first that counts, no server telling the NS RRset, saw the
+// leaver's DS served; the first that counts finds it gone. It was seen, so the
+// step waits its TTL and the delay: it does not end at once (CodeRabbit
+// 4872521826 on #373).
+func TestADSSeenByALookBeforeTheFirstThatCountsIsNotNeverSeen(t *testing.T) {
+	logs := captureLog(t)
+	r := newLeaverRigAt(t, "dsunread.remove.example.", removalAt(t, 41, "agent", "a,b", "a,n"), removalAt(t, 42, "agent", "a,b", "a"),
+		parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1}, dsTTL: 120, dsTold: true})
+	r.newLook()
+	r.parentErr = errors.New("no server gave an NS RRset")
+	r.served(parentSeen{ds: []uint16{1, 2}, dsRRs: []*dns.DS{{KeyTag: 1}, {KeyTag: 2}}, dsTTL: 120, dsServed: true, noNS: true, each: []parentSeen{{noNS: true}}})
+	if _, ok := r.conf.parentNow(r.zone); ok {
+		t.Fatal("a look with no NS RRset told reads as the first that counts")
+	}
+	r.parentErr = nil
+	r.served(parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1}, dsTTL: 120, dsTold: true})
+	for range 4 {
+		r.next()
+	}
+	if !slices.Contains(r.withdrawals, "n.role.example CDS") {
+		t.Fatalf("its CDS did not go: %v, steps %v", r.withdrawals, r.taken())
+	}
+	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") || strings.Contains(logs.String(), "outcome=never-seen") {
+		t.Fatalf("its DNSKEY went at once, its DS seen before: %v, steps %v", r.withdrawals, r.taken())
+	}
+	if !strings.Contains(logs.String(), "outcome=ds-seen-unread ") {
+		t.Errorf("no ds-seen-unread wait: %s", logs)
+	}
+	r.aged(2*time.Minute + parentPublishDelayDefault + time.Minute)
+	r.next()
+	if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Errorf("its DNSKEY did not go after its TTL and the delay: %v, steps %v", r.withdrawals, r.taken())
+	}
+}
+
+// The leaver's DS seen only by a look before the first that counts, a server
+// silent in the looks that count: that DS shortens no wait. The hour stays when
+// it is longer than the TTL that look saw, and that TTL is waited when it is
+// longer (reviewer's point on the fix of CodeRabbit 4872521826 on #373).
+func TestADSSeenOnlyBeforeTheFirstLookThatCountsShortensNoWait(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ttl  uint32        // the DS TTL the look before the first that counts saw
+		wait time.Duration // the DS step's wait, the delay left out
+		said string        // the status's
+	}{
+		{"short", 120, removalTTLUnknown, "for the hour, as a server of the parent has not told of its DS, until "},
+		{"long", 7200, 2 * time.Hour, "for the DS TTL of 2h0m0s, as a server of the parent has not told of its DS, until "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLog(t)
+			r := newLeaverRigAt(t, "dsunread"+tc.name+".remove.example.", removalAt(t, 41, "agent", "a,b", "a,n"), removalAt(t, 42, "agent", "a,b", "a"),
+				parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1}, dsTTL: 120})
+			r.newLook()
+			r.parentErr = errors.New("no server gave an NS RRset")
+			r.served(parentSeen{ds: []uint16{1, 2}, dsRRs: []*dns.DS{{KeyTag: 1}, {KeyTag: 2}}, dsTTL: tc.ttl, dsServed: true, noNS: true, each: []parentSeen{{noNS: true}}})
+			if _, ok := r.conf.parentNow(r.zone); ok {
+				t.Fatal("a look with no NS RRset told reads as the first that counts")
+			}
+			r.parentErr = nil
+			r.served(parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1}, dsTTL: 120}) // a server has not told
+			for range 4 {
+				r.next()
+			}
+			if !slices.Contains(r.withdrawals, "n.role.example CDS") {
+				t.Fatalf("its CDS did not go: %v, steps %v", r.withdrawals, r.taken())
+			}
+			if want := "parent_ds_ttl=" + tc.wait.String(); !strings.Contains(logs.String(), "outcome=server-silent") || !strings.Contains(logs.String(), want) {
+				t.Errorf("no server-silent wait with %s: %s", want, logs)
+			}
+			if line := r.conf.thawLine(r.zone); !strings.Contains(line, tc.said) {
+				t.Errorf("the status: %q", line)
+			}
+			r.aged(tc.wait + parentPublishDelayDefault - time.Minute)
+			r.next()
+			if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+				t.Fatalf("its DNSKEY went before %s and the delay: %v, steps %v", tc.wait, r.withdrawals, r.taken())
+			}
+			r.aged(2 * time.Minute)
+			r.next()
+			if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+				t.Errorf("its DNSKEY did not go after %s and the delay: %v, steps %v", tc.wait, r.withdrawals, r.taken())
+			}
+		})
+	}
+}
+
+// A DS TTL a look before the first that counts saw, lowered at that first look,
+// is held for from it as any lowered TTL, whose DS it was aside; and with the
+// leaver's DS seen only by such a look, no wait is shorter than the DS TTL served
+// since. None ends earlier than when that DS was read into the first look that
+// counts (follow-up of CodeRabbit 4872521826 on #373).
+func TestADSTTLSeenBeforeTheFirstLookThatCountsIsHeldWhenItLowers(t *testing.T) {
+	kept := func(r *leaverRig, ttl uint32, tags ...uint16) {
+		r.t.Helper()
+		var dsrrs []*dns.DS
+		for _, tag := range tags {
+			dsrrs = append(dsrrs, &dns.DS{KeyTag: tag})
+		}
+		r.parentErr = errors.New("no server gave an NS RRset")
+		r.served(parentSeen{ds: tags, dsRRs: dsrrs, dsTTL: ttl, dsServed: true, noNS: true, each: []parentSeen{{noNS: true}}})
+		r.next()
+		if _, ok := r.conf.parentNow(r.zone); ok {
+			r.t.Fatal("a look with no NS RRset told reads as the first that counts")
+		}
+		r.parentErr = nil
+	}
+	// gone has the DNSKEY gone after wait, the delay included, and not before;
+	// the wait counts from now
+	gone := func(r *leaverRig, wait time.Duration) {
+		r.t.Helper()
+		r.aged(wait - 2*time.Minute)
+		r.next()
+		if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+			r.t.Fatalf("its DNSKEY went before %s: %v, steps %v", wait, r.withdrawals, r.taken())
+		}
+		r.aged(4 * time.Minute)
+		r.next()
+		if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+			r.t.Errorf("its DNSKEY did not go after %s: %v, steps %v", wait, r.withdrawals, r.taken())
+		}
+	}
+
+	t.Run("keys unknown", func(t *testing.T) {
+		r := newSweepRig(t, "dsheldkeys.remove.example.")
+		r.toDSStep()
+		r.newLook()
+		r.keysUnknown = true
+		kept(r.leaverRig, 7200, 1, 2)
+		r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1}, dsTTL: 120, dsTold: true})
+		r.next()
+		gone(r.leaverRig, 2*time.Hour+parentPublishDelayDefault)
+	})
+
+	t.Run("word before any read", func(t *testing.T) {
+		logs := captureLog(t)
+		r := newLeaverRigAt(t, "dsheldword.remove.example.", removalAt(t, 41, "agent", "a,b", "a,n"), removalAt(t, 42, "agent", "a,b", "a"),
+			parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1, 2}, dsTTL: 120, dsTold: true})
+		r.newLook()
+		for range 3 {
+			kept(r, 7200, 1, 2)
+		}
+		if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+			t.Fatal(err)
+		}
+		r.parentErr = errors.New("no server gave an NS RRset")
+		r.next()
+		if !slices.Contains(r.withdrawals, "n.role.example CDS") {
+			t.Fatalf("the step was not taken at the word: %v, steps %v", r.withdrawals, r.taken())
+		}
+		r.next()
+		if !strings.Contains(logs.String(), "outcome=server-silent") {
+			t.Fatalf("no wait counting before any read: %s", logs)
+		}
+		r.aged(90 * time.Minute) // error looks only, the leaver's DS kept at 7200
+		r.next()
+		r.parentErr = nil
+		r.served(parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1}, dsTTL: 120, dsTold: true})
+		r.next()
+		if !strings.Contains(logs.String(), "outcome=unread-before") {
+			t.Errorf("no unread-before wait: %s", logs)
+		}
+		gone(r, 2*time.Hour+parentPublishDelayDefault)
+	})
+
+	t.Run("only others' DS kept", func(t *testing.T) {
+		r := newSweepRig(t, "dsheldothers.remove.example.")
+		r.toDSStep()
+		r.newLook()
+		kept(r.leaverRig, 7200, 1)
+		r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1, 2}, dsTTL: 120, dsTold: true})
+		r.next()
+		r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1}, dsTTL: 120, dsTold: true})
+		r.next()
+		gone(r.leaverRig, 2*time.Hour+parentPublishDelayDefault)
+	})
+
+	t.Run("a longer TTL served since", func(t *testing.T) {
+		logs := captureLog(t)
+		r := newSweepRig(t, "dsheldsince.remove.example.")
+		r.toDSStep()
+		r.newLook()
+		kept(r.leaverRig, 120, 1, 2)
+		r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1}, dsTTL: 7200}) // a server has not told
+		r.next()
+		if !strings.Contains(logs.String(), "outcome=server-silent") || !strings.Contains(logs.String(), "parent_ds_ttl=2h0m0s") {
+			t.Errorf("no server-silent wait of the TTL served since: %s", logs)
+		}
+		gone(r.leaverRig, 2*time.Hour+parentPublishDelayDefault)
+	})
+}
+
 // With the parent not read, its CDS stays, and the leader's operator's word goes
-// on past that.
+// on past that. The word says its TTLs are counted from when the withdrawal is
+// confirmed, not from now: the step's wait starts there (CodeRabbit 4872521870
+// on #373). A word at the DS step's own watch counts them from now.
 func TestTheDSStepWaitsForALookBeforeItsWithdrawal(t *testing.T) {
 	r := newLeaverRigAt(t, "dslook.remove.example.", removalAt(t, 41, "agent", "a,b", "a,n"), removalAt(t, 42, "agent", "a,b", "a"),
 		parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1, 2}, dsTTL: 120, dsTold: true})
@@ -294,12 +503,33 @@ func TestTheDSStepWaitsForALookBeforeItsWithdrawal(t *testing.T) {
 	if len(r.withdrawals) != 0 {
 		t.Fatalf("its CDS went with the parent not read: %v, steps %v", r.withdrawals, r.taken())
 	}
-	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+	msg, err := r.conf.goOnPastParent(r.zone)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(msg, "counted from when the CDS withdrawal is confirmed") || strings.Contains(msg, "from now") {
+		t.Errorf("the word at the look: %q", msg)
 	}
 	r.next()
 	if !slices.Contains(r.withdrawals, "n.role.example CDS") {
 		t.Errorf("the word did not go on past it: %v, steps %v", r.withdrawals, r.taken())
+	}
+
+	r = newLeaverRigAt(t, "dslookwatch.remove.example.", removalAt(t, 41, "agent", "a,b", "a,n"), removalAt(t, 42, "agent", "a,b", "a"),
+		parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1, 2}, dsTTL: 120, dsTold: true})
+	r.dsThere = func(seen parentSeen) bool { return !slices.Contains(seen.ds, 2) }
+	for range 4 {
+		r.next()
+	}
+	if !slices.Contains(r.withdrawals, "n.role.example CDS") {
+		t.Fatalf("its CDS did not go: %v, steps %v", r.withdrawals, r.taken())
+	}
+	msg, err = r.conf.goOnPastParent(r.zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg, "its TTLs are counted from now") {
+		t.Errorf("the word at the DS step's watch: %q", msg)
 	}
 }
 
@@ -711,10 +941,10 @@ func TestLeaverDSMatchesAsDSLeftDoes(t *testing.T) {
 	if _, held := leaverDS(r.conf, z, "agent.gone.example."); held {
 		t.Error("the KSKs of a provider that told none are not held")
 	}
-	if keys := r.conf.leaverKSKs(z, leaver); len(keys) != 1 || keys[0].KeyTag() != told.KeyTag() {
+	if keys, _ := r.conf.leaverKSKs(z, leaver); len(keys) != 1 || keys[0].KeyTag() != told.KeyTag() {
 		t.Errorf("its KSKs alone: %v", keys)
 	}
-	if keys := r.conf.leaverKSKs(z, ourID); len(keys) != 1 || keys[0].KeyTag() != own.KeyTag() {
+	if keys, _ := r.conf.leaverKSKs(z, ourID); len(keys) != 1 || keys[0].KeyTag() != own.KeyTag() {
 		t.Errorf("our signer's KSKs alone: %v", keys)
 	}
 }
@@ -771,6 +1001,38 @@ func TestALeaversKeyNamedWithoutItsRecordLeavesItsKSKsNotHeld(t *testing.T) {
 	}
 }
 
+// The leaver's keys and whether its share names a key without its record are
+// read from one share: the record told between two reads gave a matcher without
+// the key and a share read as whole, and a DS of that key read as not its
+// (CodeRabbit 4872521896 on #373).
+func TestALeaversKeysAndWholenessAreReadFromOneShare(t *testing.T) {
+	yes := true
+	r := newComputedDSRig(t, "oneshare.ds.example.", []string{"us", "p2"})
+	z := r.mpzd.ZoneName
+	const leaver = "agent.p2.example."
+	held := testDnskey(t, z, 257)
+	named := otherKSK(t, z, held)
+	states := []core.KeyState{{KeyTag: held.KeyTag(), State: KeyStateActive, DS: &yes}, {KeyTag: named.KeyTag(), State: KeyStateActive, DS: &yes}}
+	shares := []map[AgentId]foreignShare{
+		{AgentId(leaver): {states: states, dnskeys: []*dns.DNSKEY{held}}},
+		{AgentId(leaver): {states: states, dnskeys: []*dns.DNSKEY{held, named}}},
+	}
+	real := foreignSharesOf
+	t.Cleanup(func() { foreignSharesOf = real })
+	reads := 0
+	foreignSharesOf = func(*MPTransportBridge, ZoneName) map[AgentId]foreignShare {
+		reads++
+		return shares[min(reads, len(shares))-1]
+	}
+	theirs, ok := leaverDS(r.conf, z, leaver)
+	if ok {
+		t.Fatalf("its KSKs held, from a share that names %d without its record: %d reads, the named key's DS its %v", named.KeyTag(), reads, theirs(named.ToDS(dns.SHA256)))
+	}
+	if theirs, ok := leaverDS(r.conf, z, leaver); !ok || !theirs(named.ToDS(dns.SHA256)) || !theirs(held.ToDS(dns.SHA256)) {
+		t.Errorf("from the share with its record: held %v", ok)
+	}
+}
+
 // The same at the DS step: the parent serves only the DS of the key named
 // without its record. The step watches by dsLeft until that DS is gone, and then
 // keeps the hour; it does not end at once.
@@ -822,17 +1084,20 @@ func TestALeaversDSOfAKeyWithoutItsRecordHoldsTheStep(t *testing.T) {
 	}
 }
 
-// Every server told, at a real look: an address that gives no NS RRset, or whose
-// query fails, has not told. Other providers' DS do not take it back.
+// Every server told, at a real look as a look asks (askParent): an address that
+// gives no NS RRset, or whose query fails, has not told, nor has one whose DS
+// reply holds no DS and no SOA (parentDSIn). Other providers' DS do not take it
+// back (CodeRabbit 4872521797 on #373).
 func TestOnlyEveryServerAnsweringTellsOfTheDS(t *testing.T) {
 	const zone = "told.remove.example."
 	const ds = "1 15 2 " + "aa00000000000000000000000000000000000000000000000000000000000000"
-	ask := func(server string, rrtype uint16) ([]dns.RR, error) { return tdns.AuthQuery(zone, server, rrtype) }
+	ask := func(server string, rrtype uint16) ([]dns.RR, error) { return askParent(zone, server, rrtype) }
 	names := []string{"ns1.a.example."}
 	none := parentServer(t, zone, names, 300, nil, 0)
 	other := parentServer(t, zone, names, 300, nil, 0)
 	holds := parentServer(t, zone, names, 300, []string{ds}, 120)
 	empty := parentServer(t, zone, nil, 0, nil, 0)
+	noSOA := parentServerSOA(t, zone, names, 300, nil, 0, false)
 	gone := goneServer(t)
 	for _, tc := range []struct {
 		name    string
@@ -843,6 +1108,7 @@ func TestOnlyEveryServerAnsweringTellsOfTheDS(t *testing.T) {
 		{"every server answers, one holds a DS", []string{none, holds}, true},
 		{"one does not answer", []string{none, gone}, false},
 		{"one has no NS RRset", []string{none, empty}, false},
+		{"one's DS reply has no DS and no SOA", []string{none, noSOA}, false},
 	} {
 		seen, err := parentAtEveryServer(tc.servers, ask)
 		if err != nil {
@@ -1019,8 +1285,15 @@ func TestTheDSWatchWaitsForEveryServerAndNamesTheOneBehind(t *testing.T) {
 }
 
 // parentServer answers as a parent's server does: the delegation in the
-// authority section, the DS in the answer, and its address is what it returns.
+// authority section, the DS in the answer, with no DS a NODATA with the
+// parent's SOA, and its address is what it returns.
 func parentServer(t *testing.T, zone string, ns []string, nsTTL uint32, ds []string, dsTTL uint32) string {
+	t.Helper()
+	return parentServerSOA(t, zone, ns, nsTTL, ds, dsTTL, true)
+}
+
+// parentServerSOA is parentServer, its NODATA with no SOA unless soa.
+func parentServerSOA(t *testing.T, zone string, ns []string, nsTTL uint32, ds []string, dsTTL uint32, soa bool) string {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -1046,6 +1319,9 @@ func parentServer(t *testing.T, zone string, ns []string, nsTTL uint32, ds []str
 			for _, one := range ds {
 				m.Answer = append(m.Answer, rr(fmt.Sprintf("%s %d IN DS %s", zone, dsTTL, one)))
 			}
+			if len(ds) == 0 && soa {
+				m.Ns = []dns.RR{rr("remove.example. 300 IN SOA ns. hostmaster. 1 1 1 1 1")}
+			}
 		}
 		if err := w.WriteMsg(m); err != nil {
 			t.Error(err)
@@ -1067,14 +1343,14 @@ func goneServer(t *testing.T) string {
 	return pc.LocalAddr().String()
 }
 
-// A real look at the wire, as parentLook asks it.
+// A real look at the wire, as parentLook asks it (askParent).
 func TestALookReadsEveryServerThatAnswers(t *testing.T) {
 	const zone = "wire.remove.example."
 	const (
 		dsKept = "1 15 2 " + "aa00000000000000000000000000000000000000000000000000000000000000"
 		dsGone = "2 15 2 " + "bb00000000000000000000000000000000000000000000000000000000000000"
 	)
-	ask := func(server string, rrtype uint16) ([]dns.RR, error) { return tdns.AuthQuery(zone, server, rrtype) }
+	ask := func(server string, rrtype uint16) ([]dns.RR, error) { return askParent(zone, server, rrtype) }
 
 	dropped := parentServer(t, zone, []string{"ns1.a.example."}, 300, []string{dsKept}, 120)
 	stale := parentServer(t, zone, []string{"ns1.a.example.", "NS1.N.example."}, 600, []string{dsKept, dsGone}, 900)
@@ -1210,6 +1486,92 @@ func TestATruncatedDSReplyIsNotReadAsNoDS(t *testing.T) {
 	}
 	if len(seen.ds) != 0 || !seen.dsTold {
 		t.Errorf("a whole reply with no DS: %v, told %v; want none, told", seen.ds, seen.dsTold)
+	}
+}
+
+// nsTruncatingParent serves zone's NS RRset, ns, over UDP truncated with none of
+// it, and over TCP whole, or truncated again when tcpTruncated. Its DS RRset, ds,
+// is whole over either, a NODATA with the parent's SOA when ds is empty.
+func nsTruncatingParent(t *testing.T, zone string, ns, ds []string, tcpTruncated bool) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	pc, err := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", port))
+	if err != nil {
+		ln.Close()
+		t.Fatalf("listen udp on the tcp port: %v", err)
+	}
+	rr := func(s string) dns.RR {
+		got, err := dns.NewRR(s)
+		if err != nil {
+			t.Error(err)
+		}
+		return got
+	}
+	serve := func(overTCP bool) dns.HandlerFunc {
+		return func(w dns.ResponseWriter, q *dns.Msg) {
+			m := new(dns.Msg)
+			m.SetReply(q)
+			switch {
+			case q.Question[0].Qtype == dns.TypeDS:
+				m.Authoritative = true
+				for _, one := range ds {
+					m.Answer = append(m.Answer, rr(zone+" 600 IN DS "+one))
+				}
+				if len(ds) == 0 {
+					m.Ns = []dns.RR{rr("remove.example. 300 IN SOA ns. hostmaster. 1 1 1 1 1")}
+				}
+			case !overTCP || tcpTruncated:
+				m.Truncated = true
+			default:
+				for _, name := range ns {
+					m.Ns = append(m.Ns, rr(zone+" 300 IN NS "+name))
+				}
+			}
+			_ = w.WriteMsg(m)
+		}
+	}
+	var started sync.WaitGroup
+	started.Add(2)
+	tcpSrv := &dns.Server{Listener: ln, Handler: serve(true), NotifyStartedFunc: started.Done}
+	udpSrv := &dns.Server{PacketConn: pc, Handler: serve(false), NotifyStartedFunc: started.Done}
+	go func() { _ = tcpSrv.ActivateAndServe() }()
+	go func() { _ = udpSrv.ActivateAndServe() }()
+	started.Wait()
+	t.Cleanup(func() { _ = tcpSrv.Shutdown(); _ = udpSrv.Shutdown() })
+	return ln.Addr().String()
+}
+
+// An NS reply truncated over UDP is asked again over TCP: read as whole, the
+// truncated reply held none of the NS RRset, and the server was passed over
+// while another told the leaver's name gone. Truncated over TCP as well, the
+// server has not told its NS RRset, and a DS it serves is still read
+// (CodeRabbit 4872521818 on #373).
+func TestATruncatedNSReplyIsNotReadAsNoNS(t *testing.T) {
+	const zone = "nstc.remove.example."
+	const leaver = "2 15 2 " + "bb00000000000000000000000000000000000000000000000000000000000000"
+	ask := func(server string, rrtype uint16) ([]dns.RR, error) { return askParent(zone, server, rrtype) }
+
+	dropped := nsTruncatingParent(t, zone, []string{"ns1.a.example."}, nil, false)
+	names := nsTruncatingParent(t, zone, []string{"ns1.a.example.", "ns1.n.example."}, nil, false)
+	seen, err := parentAtEveryServer([]string{dropped, names}, ask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(seen.ns, "ns1.n.example.") || len(seen.each) != 2 || !seen.dsTold {
+		t.Errorf("the NS over TCP: %v, %d servers, told %v; want the leaver's name, both servers, told", seen.ns, len(seen.each), seen.dsTold)
+	}
+
+	silent := nsTruncatingParent(t, zone, []string{"ns1.a.example.", "ns1.n.example."}, []string{leaver}, true)
+	seen, err = parentAtEveryServer([]string{dropped, silent}, ask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seen.each) != 2 || !seen.each[1].noNS || seen.each[1].noDS || !slices.Contains(seen.ds, 2) {
+		t.Errorf("truncated over TCP as well: each %+v, DS %v; want that server's NS not told and its DS read", seen.each, seen.ds)
 	}
 }
 

@@ -72,7 +72,7 @@ var mpRouteRoles = map[string]map[string]tdns.ApiRole{
 		"instructions-forget":   tdns.RoleReadWrite, // refused unless the zone is steady
 		"parentsync-election":   tdns.RoleReadWrite,
 		"parentsync-bootstrap":  tdns.RoleReadWrite,
-		"parentsync-go-on":      tdns.RoleReadWrite, // lets a removal go on past a parent that does not move (#363)
+		"parentsync-go-on":      tdns.RoleReadWrite, // the leader's operator's word past a parent that does not move
 	},
 	"/api/v1/agent/debug": {
 		"dump-agentregistry": tdns.RoleReadOnly, // without the API certificate and its key, as config

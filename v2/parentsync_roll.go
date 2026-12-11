@@ -558,7 +558,19 @@ func (conf *Config) rollDebtTurn(zone string) {
 	}
 	if tm := conf.InternalMp.MPTransport; tm != nil && tm.stamps != nil {
 		voters := s.activeVoters(zone)
-		for _, st := range tm.stamps.firstHand(canonicalName(zone)) {
+		told := tm.stamps.firstHand(canonicalName(zone))
+		// the newest roll done told first: a roll owed after it stands
+		// whichever member tells which, and in whatever order they are read
+		var newest time.Time
+		for _, st := range told {
+			if st.RollDone.After(newest) && isAmong(voters, AgentId(st.identity)) {
+				newest = st.RollDone
+			}
+		}
+		if err := s.noteRollDebt(zone, time.Time{}, newest); err != nil {
+			lgAgent.Error("a member's roll done could not be kept", "zone", zone, "err", err)
+		}
+		for _, st := range told {
 			if st.RollOwed.IsZero() && st.RollDone.IsZero() || !isAmong(voters, AgentId(st.identity)) {
 				continue
 			}

@@ -849,7 +849,7 @@ func TestTheWarningNamesACopyAboveItsUpstream(t *testing.T) {
 
 	lower := soaServer(t, zone, 427)
 	zd.Upstreams = []tdns.PeerConf{{Addr: lower}}
-	warnCopyStuck("STUCK.soa.example.", 425, stampAlpha)
+	warnCopyStuck(nil, "STUCK.soa.example.", 425, stampAlpha)
 	got := logs.String()
 	for _, term := range []string{"refreshing the zone has not brought them", "a higher SOA than its upstream", "takes the zone out", "zone=STUCK.soa.example.", "told=425", "copy_soa=430", "upstream_soa=", lower + "=427"} {
 		if !strings.Contains(got, term) {
@@ -859,7 +859,7 @@ func TestTheWarningNamesACopyAboveItsUpstream(t *testing.T) {
 
 	logs.Reset()
 	zd.Upstreams = []tdns.PeerConf{{Addr: soaServer(t, zone, 431)}}
-	warnCopyStuck(zone, 425, stampAlpha)
+	warnCopyStuck(nil, zone, 425, stampAlpha)
 	got = logs.String()
 	if !strings.Contains(got, "refreshing the zone has not brought them") || strings.Contains(got, "a higher SOA") {
 		t.Errorf("a copy below its upstream: %s", got)
@@ -885,7 +885,7 @@ func TestTheWarningNamesACopyAboveItsUpstream(t *testing.T) {
 		for _, addr := range c.upstreams {
 			zd.Upstreams = append(zd.Upstreams, tdns.PeerConf{Addr: addr})
 		}
-		warnCopyStuck(zone, 425, stampAlpha)
+		warnCopyStuck(nil, zone, 425, stampAlpha)
 		if got := strings.Contains(logs.String(), "a higher SOA"); got != c.want {
 			t.Errorf("%s: names a higher SOA: %v, want %v: %s", name, got, c.want, logs.String())
 		}
@@ -895,5 +895,20 @@ func TestTheWarningNamesACopyAboveItsUpstream(t *testing.T) {
 		if got := strings.Contains(logs.String(), "takes the zone out"); got != c.want {
 			t.Errorf("%s: says to take the zone out: %v, want %v: %s", name, got, c.want, logs.String())
 		}
+	}
+
+	// the refresh asked with the warning brought the serial told: nothing is
+	// said; a serial still not brought is (CodeRabbit review 6280074628 on #373)
+	store := newStore(t)
+	noteKnown(t, store, zone, stampAt(t, 425, "a"))
+	zd.Upstreams = []tdns.PeerConf{{Addr: lower}}
+	logs.Reset()
+	warnCopyStuck(store, zone, 425, stampAlpha)
+	if got := logs.String(); strings.Contains(got, "has not brought them") {
+		t.Errorf("warned of a serial the store holds: %s", got)
+	}
+	warnCopyStuck(store, zone, 426, stampAlpha)
+	if got := logs.String(); !strings.Contains(got, "has not brought them") || !strings.Contains(got, "told=426") {
+		t.Errorf("no warning of a serial the store lacks: %s", got)
 	}
 }

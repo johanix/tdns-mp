@@ -520,16 +520,19 @@ type zoneReconcile struct {
 
 	// What a removal's steps read, at the leader (S17b).
 	parent    parentSeen
+	unread    parentSeen // the DS looks saw before the first that told both RRsets (parentNow)
 	lookedAt  time.Time
 	looking   bool
+	zoneNSTTL uint32               // the largest TTL of the zone's own NS RRset an NS wait has read
 	since     map[string]time.Time // by wait: when it was first asked of
 	withdrawn map[string]bool      // by provider and type: the data engine says it is done
 	stepSync  bool                 // the step held asks the leader's sync (syncCauseFor)
 	syncAt    time.Time
 	watching  string       // the step held, while it watches the parent: its key (goOnPastParent)
 	watchedIn SerialDigest // the transition that step is of
+	worded    map[string]bool // by wait (waitOf): the word was given here for its watch (unwatch)
 	warnedAt  time.Time
-	lookWord  map[string]bool // by step: its look last passed by the word, the parent not read (removalDSLook)
+	lookWord  map[string]bool // by wait (waitOf): its step's look last passed by the word, the parent not read (removalDSLook)
 }
 
 func (b *reconcileBook) zone(zone string) *zoneReconcile {
@@ -1021,14 +1024,21 @@ func (conf *Config) takeStep(in reconcileInputs, st plannedStep, of int) {
 // takeFrom keeps the step a member's stamp tells, with its removals, as
 // this agent's, and hands its parts the step's sets.
 func (conf *Config) takeFrom(in reconcileInputs, st *toldStamp, why string) {
+	leavers := conf.InternalMp.Instructions.removalIdentities(in.name)
 	if err := conf.InternalMp.Instructions.setStep(in.name, in.active.SerialDigest, *st.Step, removalsOf(st.Removals)); err != nil {
 		lg.Warn("a step a member tells is not taken", "zone", in.name, "step", st.Step.Number, "member", st.identity, "err", err)
 		return
 	}
+	// the sync the step held here asked is not the step taken's own
+	conf.InternalMp.reconciles.stepTaken(canonicalName(in.name))
+	// a watch on the parent was the step before's: the step held notes its own
+	// when its wait is read, and until then a go-on is refused (goOnPastParent)
+	conf.InternalMp.reconciles.watches(canonicalName(in.name), "", SerialDigest{})
 	lg.Info("taking the zone's step from a member", "zone", in.name, "step", st.Step.Number, "member", st.identity, "why", why)
 	if mpzd, ok := Zones.Get(in.name); ok && mpzd != nil {
 		conf.onSetsChanged(mpzd, true)
 	}
+	conf.lookAgainAtDnskeyWaitsOf(ZoneName(in.name), leavers)
 }
 
 // followStep is the turn of an agent that does not lead the zone's
@@ -1087,6 +1097,7 @@ func (conf *Config) followStep(in reconcileInputs, told map[string]toldStamp) {
 // and a newer serial that waited is judged and agreed at the next turn.
 func (conf *Config) transitionDone(zone string, serial uint32) {
 	reading := conf.InternalMp.Instructions.activeReading(zone)
+	leavers := conf.InternalMp.Instructions.removalIdentities(zone)
 	if err := conf.InternalMp.Instructions.Done(zone); err != nil {
 		lg.Error("the transition could not be marked done", "zone", zone, "serial", serial, "err", err)
 		return
@@ -1101,6 +1112,7 @@ func (conf *Config) transitionDone(zone string, serial uint32) {
 	if mpzd, ok := Zones.Get(zone); ok && mpzd != nil {
 		conf.onSetsChanged(mpzd, true)
 	}
+	conf.lookAgainAtDnskeyWaitsOf(ZoneName(zone), leavers)
 	// by V, also when Done just followed a serial not built (sweep), and before
 	// a newer serial that waited is agreed on, at the next turn
 	askSweep(conf, zone, reading)

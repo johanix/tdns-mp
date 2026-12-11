@@ -504,8 +504,10 @@ func (conf *Config) askThaw(zone string) {
 
 // thawWanted: the zone's turn has something to do; for a zone whose active
 // serial this agent does not know, always: the restart rule (S9). A roll
-// owed here, or told by a voting member as owed since the last one done
-// here, is taken up at the turn (rollDebtTurn), in a steady zone too.
+// owed here, or told by a voting member as owed or done since the last one
+// done here, is taken up at the turn (rollDebtTurn), in a steady zone too: a
+// roll done kept here answers an older telling of it owed, from a member that
+// did not hear of it.
 func (conf *Config) thawWanted(zone string) bool {
 	if conf.InternalMp.Instructions.activeUnknown(zone) {
 		return true
@@ -530,7 +532,7 @@ func (conf *Config) thawWanted(zone string) bool {
 			st.AgreeingDigest != "" && CompareSerial(st.Agreeing, in.active.Serial) > 0 {
 			return true
 		}
-		if st.RollOwed.After(done) && isAmong(conf.InternalMp.Instructions.activeVoters(zone), AgentId(st.identity)) {
+		if (st.RollOwed.After(done) || st.RollDone.After(done)) && isAmong(conf.InternalMp.Instructions.activeVoters(zone), AgentId(st.identity)) {
 			return true
 		}
 	}
