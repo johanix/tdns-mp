@@ -7,16 +7,14 @@
  *   global:      keys dir, certs dir, public IP, internal IP
  *   identities:  agent, signer, combiner, and optionally auditor
  *   agent zone:  NS names and NOTIFY targets of the agent's identity zone
- *
- * Port assignment is deterministic (see constants below) and
- * shown as a table. The user accepts or proceeds and edits
- * afterwards — there is no per-port prompt loop.
+ *   signer:      whether tdns-mpsigner also serves DNS on port 53
+ *   ports:       the port layout, shown as a table; an operator who
+ *                does not accept it is asked each port (ports.go)
  */
 package configure
 
 import (
 	"fmt"
-	"io"
 	"net"
 	"strings"
 
@@ -31,27 +29,10 @@ const (
 	defaultInternalIP = "127.0.0.1"
 )
 
-// Built-in port layout (same box, all four roles).
-const (
-	signerDnsPort   = 8053
-	signerDns53Port = 53
-	signerApiPort   = 7053
-
-	combinerDnsPort = 8055
-	combinerApiPort = 7055
-
-	agentDnsPort     = 8054
-	agentApiPort     = 7054
-	agentSyncApiPort = 9054
-
-	auditorDnsPort     = 8056
-	auditorApiPort     = 7056
-	auditorSyncApiPort = 9056
-)
-
 // runInterview walks the minimum prompt set. `current` seeds
-// defaults; on first run pass a zero CoordinatedValues.
-func runInterview(p *Prompter, current CoordinatedValues) CoordinatedValues {
+// defaults; on first run pass a zero CoordinatedValues. It fails only
+// when the input closes while the port layout is invalid.
+func runInterview(p *Prompter, current CoordinatedValues) (CoordinatedValues, error) {
 	out := current
 
 	fmt.Fprintln(p.Out, "\n=== Global ===")
@@ -95,24 +76,42 @@ func runInterview(p *Prompter, current CoordinatedValues) CoordinatedValues {
 	notifyAns := p.Ask("notify addresses for agent zone (host:port of downstream secondaries; whitespace-separated, blank ok)", notifySeed, hostPortList)
 	out.Agent.LocalNotify = parseHostPortList(notifyAns)
 
-	showPortTable(p.Out, out.Auditor.Identity != "")
+	withAuditor := out.Auditor.Identity != ""
+	out.Ports = current.Ports.withDefaults()
+	out.Ports.SignerPort53 = askSignerPort53(p, out.Ports.SignerPort53)
+
 	fmt.Fprintf(p.Out, "\nExample zone: %s, this provider's label %q\n  (zone file %s, written only if absent)\n",
 		exampleZone, providerLabel(out.Agent.Identity), defaultLayout.exampleZoneFile())
-	if !p.AskYesNo("\nAccept these defaults?", true) {
-		fmt.Fprintln(p.Out, "OK — these defaults will be used now; edit the generated configs afterwards to change them.")
+	for {
+		showPortTable(p.Out, out.Ports, withAuditor)
+		if err := out.Ports.check(withAuditor); err != nil {
+			if p.closed {
+				return out, fmt.Errorf("input closed with the port layout invalid: %w", err)
+			}
+			fmt.Fprintf(p.Out, "  invalid: %v\n", err)
+		} else if p.AskYesNo("\nAccept this port layout?", true) {
+			break
+		}
+		out.Ports = askPorts(p, out.Ports, withAuditor)
 	}
-	return out
+	return out, nil
 }
 
 // fqdnList accepts whitespace-separated FQDN-like tokens. Empty is
-// allowed. Each token must look like a domain name; a trailing dot
-// is added automatically by parseFqdnList.
+// allowed. Each token must look like a domain name and not be an IP
+// address literal; a trailing dot is added automatically by
+// parseFqdnList.
 func fqdnList(s string) error {
 	for _, tok := range strings.Fields(s) {
 		// dns.IsDomainName accepts both fqdn and partial; we
 		// only need a coarse check that it is not garbage.
 		if _, ok := dns.IsDomainName(tok); !ok {
 			return fmt.Errorf("%q is not a valid domain name", tok)
+		}
+		// An NS record names a host, never an address: "1.2.3.4"
+		// would become the name "1.2.3.4.".
+		if net.ParseIP(strings.TrimSuffix(tok, ".")) != nil {
+			return fmt.Errorf("%q is an IP address; NS records name hosts (e.g. ns1.example.net.)", tok)
 		}
 	}
 	return nil
@@ -159,18 +158,4 @@ func ipLiteral(s string) error {
 		return fmt.Errorf("%q is not an IP literal (hostnames not accepted here)", s)
 	}
 	return nil
-}
-
-// showPortTable prints the fixed port layout so the user knows
-// what is about to be baked in. The auditor row is included only
-// when the auditor role was opted into in the interview.
-func showPortTable(w io.Writer, withAuditor bool) {
-	fmt.Fprintln(w, "\nPort layout (same-box defaults):")
-	fmt.Fprintf(w, "   %-17s %-12s %-10s %s\n", "role", "DNS", "mgmt API", "sync API")
-	fmt.Fprintf(w, "   %-17s %-12s %-10d %s\n", "tdns-mpsigner", fmt.Sprintf("%d, %d", signerDnsPort, signerDns53Port), signerApiPort, "-")
-	fmt.Fprintf(w, "   %-17s %-12d %-10d %s\n", "tdns-mpcombiner", combinerDnsPort, combinerApiPort, "-")
-	fmt.Fprintf(w, "   %-17s %-12d %-10d %d\n", "tdns-mpagent", agentDnsPort, agentApiPort, agentSyncApiPort)
-	if withAuditor {
-		fmt.Fprintf(w, "   %-17s %-12d %-10d %d\n", "tdns-mpauditor", auditorDnsPort, auditorApiPort, auditorSyncApiPort)
-	}
 }

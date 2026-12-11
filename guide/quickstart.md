@@ -11,8 +11,7 @@ generated values (short signature lifetimes, a 5-minute
 key propagation delay) suit a testbed.
 
 If you need to write the configuration files by hand (for
-example to fit existing configuration management, or to
-use a non-standard port layout), see
+example to fit existing configuration management), see
 [Initial Provider Configuration](initial-provider-configuration.md)
 instead.
 
@@ -72,18 +71,31 @@ The interview asks for:
 - **Auditor?** — yes/no; if yes, auditor identity.
 - **Agent identity zone NS records** and **NOTIFY
   targets** for the secondaries that will hold it. Both
-  optional; leave blank if not needed.
+  optional; leave blank if not needed. The NS records
+  name hosts: an IP address is refused.
+- **Signer on port 53?** — yes/no, default no. Only a
+  signer that itself serves the zones to the public needs
+  port 53; one that ships the signed zones to downstream
+  secondaries does not. On a re-run the default is
+  whether the signer's config listens on 53.
 
-It then shows the port layout:
+It then shows the port layout (the defaults below, with
+53 for the signer only if you said yes):
 
 | Role            | DNS      | Mgmt API | Sync API |
 |-----------------|----------|----------|----------|
-| tdns-mpsigner   | 8053, 53 | 7053     | —        |
+| tdns-mpsigner   | 8053     | 7053     | —        |
 | tdns-mpcombiner | 8055     | 7055     | —        |
 | tdns-mpagent    | 8054     | 7054     | 9054     |
 | tdns-mpauditor  | 8056     | 7056     | 9056     |
 
-and, once you confirm:
+If you do not accept it, configure asks each port, with
+the current one as the default, and the port-53 question
+again, then shows the table once more. A port must be
+1-65535 and used once. On a re-run the ports in the
+existing configs are the defaults.
+
+Once you accept the layout and confirm the preview, it:
 
 1. Generates any missing JOSE keypairs (one per role,
    used to secure the CHUNK transport).
@@ -108,8 +120,9 @@ and, once you confirm:
    admin sockets before overwriting their config, so you
    do not get blindsided by a restart-on-edit.
 
-Re-runs are safe: existing values become the prompt
-defaults, existing key material and the example zone
+Re-runs are safe: existing values (the port layout
+among them) become the prompt defaults, existing key
+material and the example zone
 file are left alone, and you are asked before any live
 server's config is replaced.
 
@@ -122,8 +135,10 @@ sudo /usr/local/libexec/tdns-mpagent    --config /etc/tdns/tdns-mpagent.yaml &
 sudo /usr/local/libexec/tdns-mpauditor  --config /etc/tdns/tdns-mpauditor.yaml &   # if configured
 ```
 
-The signer binds port 53, which needs root. In
-production these would be unit files or rc.d scripts.
+They run as root: the local admin sockets tdns-mpcli
+uses are root's, and a signer configured for port 53
+binds it. In production these would be unit files or
+rc.d scripts.
 Order does not matter: each service retries until its
 peers are reachable.
 

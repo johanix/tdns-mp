@@ -7,7 +7,7 @@
  * time. The render context exposes the coordinated role values
  * plus a derived block of per-role file paths and listen
  * addresses computed from Global.KeysDir / CertsDir / PublicIP
- * + built-in ports, so templates never have to do string
+ * + the port layout, so templates never have to do string
  * manipulation.
  */
 package configure
@@ -53,10 +53,12 @@ type renderCtx struct {
 	// *Dial are the intra-component peer addresses each role uses
 	// to talk to the others; InternalIP works for both same-host
 	// (127.0.0.1) and multi-host (private IP) deployments.
-	AgentDnsListen    string
-	AgentApiListen    string
-	AgentDnsDial      string
-	SignerDnsListen   string
+	AgentDnsListen  string
+	AgentApiListen  string
+	AgentDnsDial    string
+	SignerDnsListen string
+	// SignerDnsListen53 is the signer's port 53 listener, "" unless
+	// the operator said the signer serves DNS on port 53.
 	SignerDnsListen53 string
 	SignerApiListen   string
 	SignerDnsDial     string
@@ -211,6 +213,11 @@ func makeRenderCtx(cv CoordinatedValues, l fsLayout) renderCtx {
 		rrtype = "AAAA"
 	}
 	provider := providerLabel(cv.Agent.Identity)
+	ports := cv.Ports.withDefaults()
+	signer53 := ""
+	if ports.SignerPort53 {
+		signer53 = hpAny(signerDns53Port)
+	}
 	paths := makeRolePaths(cv.Global.KeysDir, cv.Global.CertsDir)
 	paths.ExampleZoneFile = l.exampleZoneFile()
 	return renderCtx{
@@ -221,25 +228,25 @@ func makeRenderCtx(cv CoordinatedValues, l fsLayout) renderCtx {
 		Auditor:              cv.Auditor,
 		Layout:               l,
 		Paths:                paths,
-		AgentDnsListen:       hpAny(agentDnsPort),
-		AgentApiListen:       hpInternal(agentApiPort),
-		AgentDnsDial:         hpInternal(agentDnsPort),
-		SignerDnsListen:      hpAny(signerDnsPort),
-		SignerDnsListen53:    hpAny(signerDns53Port),
-		SignerApiListen:      hpInternal(signerApiPort),
-		SignerDnsDial:        hpInternal(signerDnsPort),
-		CombinerDnsListen:    hpAny(combinerDnsPort),
-		CombinerApiListen:    hpInternal(combinerApiPort),
-		CombinerDnsDial:      hpInternal(combinerDnsPort),
-		AuditorDnsListen:     hpAny(auditorDnsPort),
-		AuditorApiListen:     hpInternal(auditorApiPort),
-		AuditorDnsDial:       hpInternal(auditorDnsPort),
-		AgentSyncApiListen:   hpInternal(agentSyncApiPort),
-		AuditorSyncApiListen: hpInternal(auditorSyncApiPort),
-		AgentDnsPort:         agentDnsPort,
-		AuditorDnsPort:       auditorDnsPort,
-		AgentSyncApiPort:     agentSyncApiPort,
-		AuditorSyncApiPort:   auditorSyncApiPort,
+		AgentDnsListen:       hpAny(ports.AgentDns),
+		AgentApiListen:       hpInternal(ports.AgentApi),
+		AgentDnsDial:         hpInternal(ports.AgentDns),
+		SignerDnsListen:      hpAny(ports.SignerDns),
+		SignerDnsListen53:    signer53,
+		SignerApiListen:      hpInternal(ports.SignerApi),
+		SignerDnsDial:        hpInternal(ports.SignerDns),
+		CombinerDnsListen:    hpAny(ports.CombinerDns),
+		CombinerApiListen:    hpInternal(ports.CombinerApi),
+		CombinerDnsDial:      hpInternal(ports.CombinerDns),
+		AuditorDnsListen:     hpAny(ports.AuditorDns),
+		AuditorApiListen:     hpInternal(ports.AuditorApi),
+		AuditorDnsDial:       hpInternal(ports.AuditorDns),
+		AgentSyncApiListen:   hpInternal(ports.AgentSyncApi),
+		AuditorSyncApiListen: hpInternal(ports.AuditorSyncApi),
+		AgentDnsPort:         ports.AgentDns,
+		AuditorDnsPort:       ports.AuditorDns,
+		AgentSyncApiPort:     ports.AgentSyncApi,
+		AuditorSyncApiPort:   ports.AuditorSyncApi,
 		InternalPrefix:       prefix,
 		ExampleZone:          exampleZone,
 		ProviderLabel:        provider,
@@ -262,6 +269,11 @@ func renderAllIn(cv CoordinatedValues, l fsLayout) (map[string]string, error) {
 		if err := checkProviderLabel(cv.Agent.Identity); err != nil {
 			return nil, err
 		}
+	}
+	// The interview refuses a layout with a port used twice; so does
+	// this, for a caller that did not interview.
+	if err := cv.Ports.withDefaults().check(cv.Auditor.Identity != ""); err != nil {
+		return nil, err
 	}
 	ctx := makeRenderCtx(cv, l)
 

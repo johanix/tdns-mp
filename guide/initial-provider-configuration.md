@@ -28,7 +28,7 @@ keys.
 |------------|-------------------|----------|----------|---------------|
 | Agent      | tdns-mpagent      | agent    | 8054     | 7054          |
 | Combiner   | tdns-mpcombiner   | combiner | 8055     | 7055          |
-| Signer     | tdns-mpsigner     | signer   | 8053, 53 | 7053          |
+| Signer     | tdns-mpsigner     | signer   | 8053     | 7053          |
 | Auditor    | tdns-mpauditor    | auditor  | 8056     | 7056          |
 | CLI        | tdns-mpcli        | tool     | --       | --            |
 
@@ -37,8 +37,10 @@ The agent also starts its agent-to-agent sync API on port
 [The Auditor](auditor.md). `dog`, the query tool used
 below, comes with tdns.
 
-The signer should also listen on port 53 so it can interact
-with other authoritative nameservers for zone transfers etc.
+The signer needs port 53 only if it serves its zones to the
+public itself. A signer that ships the signed zones to
+downstream secondaries, which transfer them from its high
+port, provides no DNS service and needs no port 53.
 
 ```
   External            NOTIFY + XFR
@@ -46,7 +48,7 @@ with other authoritative nameservers for zone transfers etc.
   (ZONESERVER,                              |
    customer zone)                           | NOTIFY + XFR
                                             v
-                                          Signer (:8053, :53)
+                                          Signer (:8053)
                                             |
                                             | NOTIFY + XFR, KEYSTATE
                                             v
@@ -365,7 +367,9 @@ service:
    name:       TDNS-MPSIGNER
 
 listeners:
-   addresses:  [ 'PUBADDRESS:53', 'PUBADDRESS:8053', '127.0.0.1:8053' ]
+   # Add 'PUBADDRESS:53' only if this signer serves the zones to
+   # the public itself.
+   addresses:  [ 'PUBADDRESS:8053', '127.0.0.1:8053' ]
    transports: [ do53 ]
 
 authengine:
@@ -607,7 +611,7 @@ initiates discovery of remote agents.
 # Terminal 1: Combiner
 /usr/local/libexec/tdns-mpcombiner --config /etc/tdns/tdns-mpcombiner.yaml
 
-# Terminal 2: Signer (binds port 53, so as root)
+# Terminal 2: Signer (as root if it listens on port 53)
 /usr/local/libexec/tdns-mpsigner --config /etc/tdns/tdns-mpsigner.yaml
 
 # Terminal 3: Agent

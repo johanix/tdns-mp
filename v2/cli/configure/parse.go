@@ -11,6 +11,9 @@
  *
  * Directories for keys/certs and the public and internal IPs are
  * back-derived from the agent's existing paths/addresses if present.
+ * The port layout is read from each role's listeners, apiserver and
+ * sync API addresses; a port not found stays zero and takes its
+ * built-in default in the interview.
  */
 package configure
 
@@ -18,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"strconv"
 
 	"gopkg.in/yaml.v3"
 )
@@ -28,10 +32,7 @@ type mpagentYAML struct {
 	MultiProvider struct {
 		Identity            string `yaml:"identity"`
 		LongTermJosePrivKey string `yaml:"long_term_jose_priv_key"`
-		API                 struct {
-			CertFile string `yaml:"certfile"`
-		} `yaml:"api"`
-		Dns struct {
+		Dns                 struct {
 			Addresses struct {
 				Publish []string `yaml:"publish"`
 			} `yaml:"addresses"`
@@ -40,11 +41,29 @@ type mpagentYAML struct {
 			Nameservers []string `yaml:"nameservers"`
 			Notify      []string `yaml:"notify"`
 		} `yaml:"local"`
+		SyncAPI syncAPIYAML `yaml:"api"`
 	} `yaml:"multi-provider"`
+	Listeners listenersYAML `yaml:"listeners"`
 	APIServer struct {
 		Addresses []string `yaml:"addresses"`
 		CertFile  string   `yaml:"certfile"`
 	} `yaml:"apiserver"`
+}
+
+// listenersYAML is a daemon's listeners: block, where its DNS service
+// listens.
+type listenersYAML struct {
+	Addresses []string `yaml:"addresses"`
+}
+
+// syncAPIYAML is the agent's and the auditor's multi-provider.api block,
+// where their sync API listens.
+type syncAPIYAML struct {
+	Addresses struct {
+		Listen []string `yaml:"listen"`
+	} `yaml:"addresses"`
+	Port     int    `yaml:"port"`
+	CertFile string `yaml:"certfile"`
 }
 
 type mpsignerYAML struct {
@@ -52,6 +71,7 @@ type mpsignerYAML struct {
 		Identity            string `yaml:"identity"`
 		LongTermJosePrivKey string `yaml:"long_term_jose_priv_key"`
 	} `yaml:"multi-provider"`
+	Listeners listenersYAML `yaml:"listeners"`
 	APIServer struct {
 		Addresses []string `yaml:"addresses"`
 	} `yaml:"apiserver"`
@@ -62,6 +82,7 @@ type mpcombinerYAML struct {
 		Identity            string `yaml:"identity"`
 		LongTermJosePrivKey string `yaml:"long_term_jose_priv_key"`
 	} `yaml:"multi-provider"`
+	Listeners listenersYAML `yaml:"listeners"`
 	APIServer struct {
 		Addresses []string `yaml:"addresses"`
 	} `yaml:"apiserver"`
@@ -69,9 +90,11 @@ type mpcombinerYAML struct {
 
 type mpauditorYAML struct {
 	MultiProvider struct {
-		Identity            string `yaml:"identity"`
-		LongTermJosePrivKey string `yaml:"long_term_jose_priv_key"`
+		Identity            string      `yaml:"identity"`
+		LongTermJosePrivKey string      `yaml:"long_term_jose_priv_key"`
+		SyncAPI             syncAPIYAML `yaml:"api"`
 	} `yaml:"multi-provider"`
+	Listeners listenersYAML `yaml:"listeners"`
 	APIServer struct {
 		Addresses []string `yaml:"addresses"`
 	} `yaml:"apiserver"`
@@ -93,16 +116,16 @@ func readExistingCoordinated(l fsLayout) (CoordinatedValues, error) {
 	var cv CoordinatedValues
 
 	var seeds agentSeeds
-	if err := parseAgentFile(l.mpagent(), &cv.Agent, &seeds); err != nil {
+	if err := parseAgentFile(l.mpagent(), &cv.Agent, &cv.Ports, &seeds); err != nil {
 		return cv, err
 	}
-	if err := parseSignerFile(l.mpsigner(), &cv.Signer); err != nil {
+	if err := parseSignerFile(l.mpsigner(), &cv.Signer, &cv.Ports); err != nil {
 		return cv, err
 	}
-	if err := parseCombinerFile(l.mpcombiner(), &cv.Combiner); err != nil {
+	if err := parseCombinerFile(l.mpcombiner(), &cv.Combiner, &cv.Ports); err != nil {
 		return cv, err
 	}
-	if err := parseAuditorFile(l.mpauditor(), &cv.Auditor); err != nil {
+	if err := parseAuditorFile(l.mpauditor(), &cv.Auditor, &cv.Ports); err != nil {
 		return cv, err
 	}
 
@@ -134,7 +157,7 @@ func hostOnly(hostPort string) string {
 	return hostPort
 }
 
-func parseAgentFile(path string, out *AgentValues, seeds *agentSeeds) error {
+func parseAgentFile(path string, out *AgentValues, ports *PortLayout, seeds *agentSeeds) error {
 	content, err := ReadFileIfExists(path)
 	if err != nil {
 		return err
@@ -152,7 +175,7 @@ func parseAgentFile(path string, out *AgentValues, seeds *agentSeeds) error {
 	seeds.josePriv = y.MultiProvider.LongTermJosePrivKey
 	seeds.certFile = y.APIServer.CertFile
 	if seeds.certFile == "" {
-		seeds.certFile = y.MultiProvider.API.CertFile
+		seeds.certFile = y.MultiProvider.SyncAPI.CertFile
 	}
 	if len(y.APIServer.Addresses) > 0 {
 		seeds.apiAddr = y.APIServer.Addresses[0]
@@ -160,10 +183,13 @@ func parseAgentFile(path string, out *AgentValues, seeds *agentSeeds) error {
 	if len(y.MultiProvider.Dns.Addresses.Publish) > 0 {
 		seeds.publicIP = y.MultiProvider.Dns.Addresses.Publish[0]
 	}
+	ports.AgentDns = firstPort(y.Listeners.Addresses)
+	ports.AgentApi = firstPort(y.APIServer.Addresses)
+	ports.AgentSyncApi = y.MultiProvider.SyncAPI.port()
 	return nil
 }
 
-func parseSignerFile(path string, out *SignerValues) error {
+func parseSignerFile(path string, out *SignerValues, ports *PortLayout) error {
 	content, err := ReadFileIfExists(path)
 	if err != nil {
 		return err
@@ -176,10 +202,12 @@ func parseSignerFile(path string, out *SignerValues) error {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
 	out.Identity = y.MultiProvider.Identity
+	ports.SignerDns, ports.SignerPort53 = signerDnsPorts(y.Listeners.Addresses)
+	ports.SignerApi = firstPort(y.APIServer.Addresses)
 	return nil
 }
 
-func parseCombinerFile(path string, out *CombinerValues) error {
+func parseCombinerFile(path string, out *CombinerValues, ports *PortLayout) error {
 	content, err := ReadFileIfExists(path)
 	if err != nil {
 		return err
@@ -192,10 +220,12 @@ func parseCombinerFile(path string, out *CombinerValues) error {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
 	out.Identity = y.MultiProvider.Identity
+	ports.CombinerDns = firstPort(y.Listeners.Addresses)
+	ports.CombinerApi = firstPort(y.APIServer.Addresses)
 	return nil
 }
 
-func parseAuditorFile(path string, out *AuditorValues) error {
+func parseAuditorFile(path string, out *AuditorValues, ports *PortLayout) error {
 	content, err := ReadFileIfExists(path)
 	if err != nil {
 		return err
@@ -208,5 +238,65 @@ func parseAuditorFile(path string, out *AuditorValues) error {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
 	out.Identity = y.MultiProvider.Identity
+	ports.AuditorDns = firstPort(y.Listeners.Addresses)
+	ports.AuditorApi = firstPort(y.APIServer.Addresses)
+	ports.AuditorSyncApi = y.MultiProvider.SyncAPI.port()
 	return nil
+}
+
+// portOf returns the port of a host:port address, 0 when it has none
+// that is a port number.
+func portOf(addr string) int {
+	_, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.Atoi(p)
+	if err != nil || n < 1 || n > 65535 {
+		return 0
+	}
+	return n
+}
+
+// firstPort returns the port of the first address that has one, 0 when
+// none does.
+func firstPort(addrs []string) int {
+	for _, a := range addrs {
+		if n := portOf(a); n != 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+// port returns where the sync API listens: the port of its listen
+// address, else its port: key.
+func (a syncAPIYAML) port() int {
+	if n := firstPort(a.Addresses.Listen); n != 0 {
+		return n
+	}
+	if a.Port >= 1 && a.Port <= 65535 {
+		return a.Port
+	}
+	return 0
+}
+
+// signerDnsPorts reads the signer's listeners: its DNS port, and whether
+// it also serves port 53. A signer with a listener on 53 and one on
+// another port serves 53 besides its DNS port; one that listens on 53
+// only has 53 as its DNS port.
+func signerDnsPorts(addrs []string) (dnsPort int, port53 bool) {
+	for _, a := range addrs {
+		switch n := portOf(a); {
+		case n == 0:
+		case n == signerDns53Port:
+			port53 = true
+		case dnsPort == 0:
+			dnsPort = n
+		}
+	}
+	if dnsPort == 0 && port53 {
+		return signerDns53Port, false
+	}
+	return dnsPort, port53
 }

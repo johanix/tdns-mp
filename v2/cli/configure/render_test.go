@@ -406,15 +406,17 @@ func TestRenderedConfigsLoad(t *testing.T) {
 		internalIP  string
 		publicIP    string
 		withAuditor bool
+		signer53    bool
 	}{
-		{"ipv4 with auditor", "127.0.0.1", "203.0.113.5", true},
-		{"ipv4 without auditor", "192.0.2.5", "203.0.113.5", false},
-		{"ipv6 with auditor", "::1", "2001:db8::5", true},
+		{"ipv4 with auditor", "127.0.0.1", "203.0.113.5", true, false},
+		{"ipv4 without auditor, signer on 53", "192.0.2.5", "203.0.113.5", false, true},
+		{"ipv6 with auditor, signer on 53", "::1", "2001:db8::5", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			l := testLayout(root)
 			cv := testValues(root, tc.internalIP, tc.publicIP, tc.withAuditor)
+			cv.Ports.SignerPort53 = tc.signer53
 			out := renderToDisk(t, cv, l)
 
 			if _, rendered := out[l.mpauditor()]; rendered != tc.withAuditor {
@@ -424,6 +426,11 @@ func TestRenderedConfigsLoad(t *testing.T) {
 			agent, agentMP := loadDaemonConfig(t, l.mpagent())
 			signer, _ := loadDaemonConfig(t, l.mpsigner())
 			combiner, combinerMP := loadDaemonConfig(t, l.mpcombiner())
+
+			// The signer serves port 53 only when the operator said so.
+			if on53 := listensOn(t, signer, net.JoinHostPort(tc.internalIP, "53")); on53 != tc.signer53 {
+				t.Errorf("signer listens on %v: port 53 %v, want %v", signer.Listeners.Addresses, on53, tc.signer53)
+			}
 
 			// Where one role dials another, the other listens.
 			if !listensOn(t, combiner, agentMP.Combiner.Address) {

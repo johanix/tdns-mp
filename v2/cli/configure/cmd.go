@@ -64,7 +64,7 @@ func configureSpec(l fsLayout) Spec {
 		},
 
 		RunInterview: func(p *Prompter, seed any) (any, error) {
-			return runInterview(p, seed.(CoordinatedValues)), nil
+			return runInterview(p, seed.(CoordinatedValues))
 		},
 
 		RenderAll: func(state any) (map[string]string, error) {

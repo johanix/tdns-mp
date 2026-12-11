@@ -55,8 +55,10 @@ service:
    # maxrefresh:     1800     # seconds, ceiling for SOA Refresh
 
 listeners:
-   # The high port for the local roles, 53 for everyone else.
-   addresses:      [ '0.0.0.0:8053', '0.0.0.0:53' ]
+   # The high port for the local roles. Add '0.0.0.0:53' only if
+   # this signer itself serves its zones to the public; one that
+   # ships them to downstream secondaries needs no port 53.
+   addresses:      [ '0.0.0.0:8053' ]
    transports:     [ do53 ]
 
 authengine:
