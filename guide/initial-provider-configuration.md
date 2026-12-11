@@ -28,7 +28,7 @@ keys.
 |------------|-------------------|----------|----------|---------------|
 | Agent      | tdns-mpagent      | agent    | 8054     | 7054          |
 | Combiner   | tdns-mpcombiner   | combiner | 8055     | 7055          |
-| Signer     | tdns-mpsigner     | signer   | 8053, 53 | 7053          |
+| Signer     | tdns-mpsigner     | signer   | 8053     | 7053          |
 | Auditor    | tdns-mpauditor    | auditor  | 8056     | 7056          |
 | CLI        | tdns-mpcli        | tool     | --       | --            |
 
@@ -37,8 +37,12 @@ The agent also starts its agent-to-agent sync API on port
 [The Auditor](auditor.md). `dog`, the query tool used
 below, comes with tdns.
 
-The signer should also listen on port 53 so it can interact
-with other authoritative nameservers for zone transfers etc.
+The signer needs port 53 only if it serves its zones to the
+public itself. A signer that ships the signed zones to
+downstream secondaries (ZONESECONDARY below), which
+transfer them from its high port, provides no DNS service
+and needs no port 53. Its `downstreams` must then allow
+each secondary, and its `notify` name each one (§4.3).
 
 ```
   External            NOTIFY + XFR
@@ -46,7 +50,7 @@ with other authoritative nameservers for zone transfers etc.
   (ZONESERVER,                              |
    customer zone)                           | NOTIFY + XFR
                                             v
-                                          Signer (:8053, :53)
+                                          Signer (:8053)
                                             |
                                             | NOTIFY + XFR, KEYSTATE
                                             v
@@ -166,8 +170,10 @@ customer.zone.   SOA  ns1.customer.zone. hostmaster.customer.zone. (
 customer.zone.        NS   ns1.customer.zone.
 customer.zone.        NS   ns2.bravo.example.
 
-; Glue for our own NS
-ns1.customer.zone.    A    PUBADDRESS
+; Glue for our own NS: the downstream secondary that serves the
+; zone for alpha (PUBADDRESS instead, if alpha's signer listens
+; on PUBADDRESS:53 and serves the zone itself)
+ns1.customer.zone.    A    ZONESECONDARY
 
 ; Multi-provider coordination records
 ; HSYNC3: one record per provider
@@ -197,6 +203,9 @@ The configuration files below use these placeholders:
   agent zone
 - `ZONESERVER` -- IP address of the external auth server
   hosting the customer zone
+- `ZONESECONDARY` -- IP address of the downstream secondary
+  that transfers the signed customer zone from the signer
+  and serves it to the public
 
 Replace them after installing the configs:
 
@@ -204,6 +213,7 @@ Replace them after installing the configs:
 sed -i 's/PUBADDRESS/198.51.100.1/g' /etc/tdns/*.yaml
 sed -i 's/PUBSECONDARY/192.0.2.10/g' /etc/tdns/*.yaml
 sed -i 's/ZONESERVER/203.0.113.10/g' /etc/tdns/*.yaml
+sed -i 's/ZONESECONDARY/192.0.2.53/g' /etc/tdns/*.yaml
 ```
 
 ## 3. Building and Installation
@@ -365,7 +375,10 @@ service:
    name:       TDNS-MPSIGNER
 
 listeners:
-   addresses:  [ 'PUBADDRESS:53', 'PUBADDRESS:8053', '127.0.0.1:8053' ]
+   # Add 'PUBADDRESS:53' only if this signer serves the zones to
+   # the public itself. The downstream secondaries transfer them
+   # from PUBADDRESS:8053.
+   addresses:  [ 'PUBADDRESS:8053', '127.0.0.1:8053' ]
    transports: [ do53 ]
 
 authengine:
@@ -410,8 +423,14 @@ templates:
      primaries:    [ { addr: '127.0.0.1:8055', key: NOKEY } ]
      options:      [ multi-provider ]
      dnssecpolicy: default
-     notify:       [ { addr: '127.0.0.1:8054', key: NOKEY } ]
-     downstreams:  [ { prefix: '127.0.0.1/32', key: NOKEY } ]
+     # The agent, and the downstream secondary that serves the
+     # zone to the public.
+     notify:
+        - { addr: '127.0.0.1:8054', key: NOKEY }
+        - { addr: 'ZONESECONDARY:53', key: NOKEY }
+     downstreams:
+        - { prefix: '127.0.0.1/32', key: NOKEY }
+        - { prefix: 'ZONESECONDARY/32', key: NOKEY }   # /128 for IPv6
 
 zones:
    - name:      customer.zone.
@@ -607,7 +626,7 @@ initiates discovery of remote agents.
 # Terminal 1: Combiner
 /usr/local/libexec/tdns-mpcombiner --config /etc/tdns/tdns-mpcombiner.yaml
 
-# Terminal 2: Signer (binds port 53, so as root)
+# Terminal 2: Signer (as root if it listens on port 53)
 /usr/local/libexec/tdns-mpsigner --config /etc/tdns/tdns-mpsigner.yaml
 
 # Terminal 3: Agent

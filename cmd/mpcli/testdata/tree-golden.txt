@@ -8369,20 +8369,38 @@ long: |
   zone mptest.example. that the generated stack loads, signs
   and serves.
   
-  tdns-mpcli reaches each daemon, as root on this host, over the
-  local admin socket its config names: the generated CLI config
-  has one entry per daemon (signer, combiner, agent, auditor),
-  naming the daemon's config. No API keys, no certificate pins.
+  The generated CLI config has one entry per daemon (signer,
+  combiner, agent, auditor), with its role, its config and its
+  management API over TCP: the address the API listens on (the
+  internal IP and API port), and the pin of the daemon's API
+  certificate. tdns-mpcli run as root on this host reaches the
+  daemon over the local admin socket its config names; with
+  --tcp (or where the socket cannot be used), over TCP,
+  presenting the client certificate <certs dir>/client.crt
+  (made when it is not there, as "tdns-mpcli client init" makes
+  one). With an internal IP other than loopback, a comment
+  beside each baseurl: gives the public IP's URL, for a copy of
+  the file on another host once the public IP reaches the API;
+  with the default 127.0.0.1, no other host reaches the APIs.
+  The internal IP is one address of this host: 0.0.0.0 and ::
+  are refused.
   
   Safe to re-run: existing values become the prompt defaults,
   and existing keys, certificates and the example zone file
-  are left alone. Live servers (those that answer a ping on
+  are left alone; missing ones are made, also on a run that
+  changes no config. Live servers (those that answer a ping on
   their local admin socket) must be explicitly confirmed before
   their config is replaced.
   
-  tdns-mpcli.yaml is written only when it does not exist yet.
-  Once it does, "tdns-mpcli config add" and "config update"
-  maintain it, and configure leaves it alone.
+  tdns-mpcli.yaml is written only when it does not exist yet,
+  mode 0600. Once it does, "tdns-mpcli config add" and "config
+  update" maintain it, and configure leaves it alone, saying what
+  it would have put in it that it lacks.
+  
+  Network access is set up but switched off: each daemon gets an
+  access file (<its config>-access.yaml, mode 0600, written only
+  when it does not exist) with the client certificate's pin in a
+  commented-out client. The run ends with how to switch it on.
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output

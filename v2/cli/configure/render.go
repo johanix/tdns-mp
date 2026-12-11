@@ -7,7 +7,7 @@
  * time. The render context exposes the coordinated role values
  * plus a derived block of per-role file paths and listen
  * addresses computed from Global.KeysDir / CertsDir / PublicIP
- * + built-in ports, so templates never have to do string
+ * + the port layout, so templates never have to do string
  * manipulation.
  */
 package configure
@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"text/template"
 
@@ -34,6 +35,18 @@ var templateFS embed.FS
 // agent (and the auditor) pull it.
 const exampleZone = "mptest.example."
 
+// signerZoneTemplate is the signer's zone template, which the example zone
+// and customer zones use; its notify: and downstreams: name the downstream
+// secondaries.
+const signerZoneTemplate = "mpzone"
+
+// signerSecondary is a downstream secondary of the signer: the address
+// it is NOTIFYed on, and the prefix that lets it transfer the zones.
+type signerSecondary struct {
+	Addr   string
+	Prefix string
+}
+
 type renderCtx struct {
 	Global   GlobalValues
 	Agent    AgentValues
@@ -47,16 +60,22 @@ type renderCtx struct {
 	// *Dns* bind the wildcard of InternalIP's address family (0.0.0.0
 	// or ::) because the DNS engine serves external clients and the
 	// local interface IP isn't known here.
-	// *Api* bind InternalIP (127.0.0.1 single-host) — management
-	// API stays loopback-only for now; mpcli reaches it via SSH
-	// tunnel or local invocation.
+	// *Api* bind InternalIP (127.0.0.1 single-host), and only it: the
+	// CLI entries' baseurl: names that address. tdns-mpcli as root on this
+	// host reaches them over the local admin socket (tdns does not use it
+	// for an entry whose baseurl: is an address of another host), and with
+	// --tcp over TCP at InternalIP. One on another host uses the public
+	// IP, once it reaches InternalIP (a NAT forward); none does when
+	// InternalIP is loopback.
 	// *Dial are the intra-component peer addresses each role uses
 	// to talk to the others; InternalIP works for both same-host
 	// (127.0.0.1) and multi-host (private IP) deployments.
-	AgentDnsListen    string
-	AgentApiListen    string
-	AgentDnsDial      string
-	SignerDnsListen   string
+	AgentDnsListen  string
+	AgentApiListen  string
+	AgentDnsDial    string
+	SignerDnsListen string
+	// SignerDnsListen53 is the signer's port 53 listener, "" unless
+	// the operator said the signer serves DNS on port 53.
 	SignerDnsListen53 string
 	SignerApiListen   string
 	SignerDnsDial     string
@@ -87,12 +106,46 @@ type renderCtx struct {
 	// each other.
 	InternalPrefix string
 
+	// SignerSecondaries are the signer's downstream secondaries.
+	// SignerSecondaryPrefixes are their prefixes for the downstreams:
+	// ACL, each once and without InternalPrefix, which it has already.
+	SignerZoneTemplate      string
+	SignerSecondaries       []signerSecondary
+	SignerSecondaryPrefixes []string
+
 	// ExampleZone and the HSYNC3 labels of its parties. PublicIPRRType
 	// is A or AAAA, for the address records the example zone publishes.
 	ExampleZone    string
 	ProviderLabel  string
 	AuditorLabel   string
 	PublicIPRRType string
+
+	// InternalLoopback is set when InternalIP is a loopback address: the
+	// APIs listen there only, so no other host reaches them, not even
+	// through a forward of the public IP.
+	InternalLoopback bool
+
+	// The CLI config's entries: each daemon's management API over TCP at
+	// the address it listens on (*BaseURL), and the SPKI pin of its API
+	// certificate (*Pin). *PublicURL is the same API at the public IP, what
+	// a tdns-mpcli on another host would use; "" when that is *BaseURL, and
+	// when InternalLoopback, as no other host reaches the API.
+	// ClientCert and ClientKey are the client certificate pair tdns-mpcli
+	// presents over TCP.
+	SignerBaseURL     string
+	CombinerBaseURL   string
+	AgentBaseURL      string
+	AuditorBaseURL    string
+	SignerPublicURL   string
+	CombinerPublicURL string
+	AgentPublicURL    string
+	AuditorPublicURL  string
+	SignerPin         string
+	CombinerPin       string
+	AgentPin          string
+	AuditorPin        string
+	ClientCert        string
+	ClientKey         string
 }
 
 // rolePaths collects the deterministic per-role filenames.
@@ -190,6 +243,10 @@ func isIPv6(ip string) bool {
 }
 
 func makeRenderCtx(cv CoordinatedValues, l fsLayout) renderCtx {
+	// One form for each address, as the interview and a re-run give it,
+	// also for a caller that did not interview.
+	cv.Global.InternalIP = canonicalIP(cv.Global.InternalIP)
+	cv.Global.PublicIP = canonicalIP(cv.Global.PublicIP)
 	internal := cv.Global.InternalIP
 	hpInternal := func(port int) string {
 		return net.JoinHostPort(internal, strconv.Itoa(port))
@@ -211,51 +268,158 @@ func makeRenderCtx(cv CoordinatedValues, l fsLayout) renderCtx {
 		rrtype = "AAAA"
 	}
 	provider := providerLabel(cv.Agent.Identity)
+	ports := cv.Ports.withDefaults()
+	signer53 := ""
+	if ports.SignerPort53 {
+		signer53 = hpAny(signerDns53Port)
+	}
+	var secondaries []signerSecondary
+	var secondaryPrefixes []string
+	for _, a := range cv.Signer.Secondaries {
+		pfx := hostOnly(a) + "/32"
+		if isIPv6(hostOnly(a)) {
+			pfx = hostOnly(a) + "/128"
+		}
+		secondaries = append(secondaries, signerSecondary{Addr: a, Prefix: pfx})
+		if pfx != prefix && !slices.Contains(secondaryPrefixes, pfx) {
+			secondaryPrefixes = append(secondaryPrefixes, pfx)
+		}
+	}
 	paths := makeRolePaths(cv.Global.KeysDir, cv.Global.CertsDir)
 	paths.ExampleZoneFile = l.exampleZoneFile()
+	clientCert, clientKey := clientCertPaths(cv.Global.CertsDir)
+	// baseurl: is where the API listens, so that tdns-mpcli as root on
+	// this host takes the local admin socket for it (tdns does not for an
+	// entry whose baseurl: is an address of another host, as a NAT'd
+	// public IP is), and --tcp reaches it. The public IP is in a comment
+	// beside it.
+	baseURL := func(port int) string {
+		return apiBaseURL(internal, port)
+	}
+	loopback := false
+	if ip := net.ParseIP(internal); ip != nil && ip.IsLoopback() {
+		loopback = true
+	}
+	publicURL := func(port int) string {
+		if loopback {
+			return ""
+		}
+		if u := apiBaseURL(cv.Global.PublicIP, port); u != baseURL(port) {
+			return u
+		}
+		return ""
+	}
 	return renderCtx{
-		Global:               cv.Global,
-		Agent:                cv.Agent,
-		Signer:               cv.Signer,
-		Combiner:             cv.Combiner,
-		Auditor:              cv.Auditor,
-		Layout:               l,
-		Paths:                paths,
-		AgentDnsListen:       hpAny(agentDnsPort),
-		AgentApiListen:       hpInternal(agentApiPort),
-		AgentDnsDial:         hpInternal(agentDnsPort),
-		SignerDnsListen:      hpAny(signerDnsPort),
-		SignerDnsListen53:    hpAny(signerDns53Port),
-		SignerApiListen:      hpInternal(signerApiPort),
-		SignerDnsDial:        hpInternal(signerDnsPort),
-		CombinerDnsListen:    hpAny(combinerDnsPort),
-		CombinerApiListen:    hpInternal(combinerApiPort),
-		CombinerDnsDial:      hpInternal(combinerDnsPort),
-		AuditorDnsListen:     hpAny(auditorDnsPort),
-		AuditorApiListen:     hpInternal(auditorApiPort),
-		AuditorDnsDial:       hpInternal(auditorDnsPort),
-		AgentSyncApiListen:   hpInternal(agentSyncApiPort),
-		AuditorSyncApiListen: hpInternal(auditorSyncApiPort),
-		AgentDnsPort:         agentDnsPort,
-		AuditorDnsPort:       auditorDnsPort,
-		AgentSyncApiPort:     agentSyncApiPort,
-		AuditorSyncApiPort:   auditorSyncApiPort,
-		InternalPrefix:       prefix,
-		ExampleZone:          exampleZone,
-		ProviderLabel:        provider,
-		AuditorLabel:         auditorLabel(provider),
-		PublicIPRRType:       rrtype,
+		InternalLoopback:        loopback,
+		SignerBaseURL:           baseURL(ports.SignerApi),
+		CombinerBaseURL:         baseURL(ports.CombinerApi),
+		AgentBaseURL:            baseURL(ports.AgentApi),
+		AuditorBaseURL:          baseURL(ports.AuditorApi),
+		SignerPublicURL:         publicURL(ports.SignerApi),
+		CombinerPublicURL:       publicURL(ports.CombinerApi),
+		AgentPublicURL:          publicURL(ports.AgentApi),
+		AuditorPublicURL:        publicURL(ports.AuditorApi),
+		ClientCert:              clientCert,
+		ClientKey:               clientKey,
+		SignerZoneTemplate:      signerZoneTemplate,
+		SignerSecondaries:       secondaries,
+		SignerSecondaryPrefixes: secondaryPrefixes,
+		Global:                  cv.Global,
+		Agent:                   cv.Agent,
+		Signer:                  cv.Signer,
+		Combiner:                cv.Combiner,
+		Auditor:                 cv.Auditor,
+		Layout:                  l,
+		Paths:                   paths,
+		AgentDnsListen:          hpAny(ports.AgentDns),
+		AgentApiListen:          hpInternal(ports.AgentApi),
+		AgentDnsDial:            hpInternal(ports.AgentDns),
+		SignerDnsListen:         hpAny(ports.SignerDns),
+		SignerDnsListen53:       signer53,
+		SignerApiListen:         hpInternal(ports.SignerApi),
+		SignerDnsDial:           hpInternal(ports.SignerDns),
+		CombinerDnsListen:       hpAny(ports.CombinerDns),
+		CombinerApiListen:       hpInternal(ports.CombinerApi),
+		CombinerDnsDial:         hpInternal(ports.CombinerDns),
+		AuditorDnsListen:        hpAny(ports.AuditorDns),
+		AuditorApiListen:        hpInternal(ports.AuditorApi),
+		AuditorDnsDial:          hpInternal(ports.AuditorDns),
+		AgentSyncApiListen:      hpInternal(ports.AgentSyncApi),
+		AuditorSyncApiListen:    hpInternal(ports.AuditorSyncApi),
+		AgentDnsPort:            ports.AgentDns,
+		AuditorDnsPort:          ports.AuditorDns,
+		AgentSyncApiPort:        ports.AgentSyncApi,
+		AuditorSyncApiPort:      ports.AuditorSyncApi,
+		InternalPrefix:          prefix,
+		ExampleZone:             exampleZone,
+		ProviderLabel:           provider,
+		AuditorLabel:            auditorLabel(provider),
+		PublicIPRRType:          rrtype,
 	}
 }
 
-// renderAll produces the rendered YAML for each config file,
-// keyed by its filesystem path.
-func renderAll(cv CoordinatedValues) (map[string]string, error) {
-	return renderAllIn(cv, defaultLayout)
+// apiBaseURL is the URL of a management API at ip, port: https, the IP
+// in brackets when it is IPv6, and tdns's /api/v1. A wildcard is reached
+// at the loopback address of its family, as tdns names a wildcard
+// listener in an entry.
+func apiBaseURL(ip string, port int) string {
+	return "https://" + net.JoinHostPort(apiHost(ip), strconv.Itoa(port)) + "/api/v1"
 }
 
-// renderAllIn is renderAll for an explicit layout.
+// apiHost is the host a CLI entry names for an API that listens on ip: ip,
+// or for a wildcard the loopback address of its family.
+func apiHost(ip string) string {
+	if parsed := net.ParseIP(ip); parsed != nil && parsed.IsUnspecified() {
+		if parsed.To4() == nil {
+			return "::1"
+		}
+		return "127.0.0.1"
+	}
+	return ip
+}
+
+// withPins fills in ctx's pins of the daemons' API certificates: for the
+// final rendering each must be there; for the preview, one configure makes
+// on apply shows as a stand-in (pinFor). The auditor's only with an auditor.
+func (ctx *renderCtx) withPins(final bool) error {
+	pins := []struct {
+		dst  *string
+		cert string
+	}{
+		{&ctx.SignerPin, ctx.Paths.SignerCert},
+		{&ctx.CombinerPin, ctx.Paths.CombinerCert},
+		{&ctx.AgentPin, ctx.Paths.AgentCert},
+	}
+	if ctx.Auditor.Identity != "" {
+		pins = append(pins, struct {
+			dst  *string
+			cert string
+		}{&ctx.AuditorPin, ctx.Paths.AuditorCert})
+	}
+	for _, p := range pins {
+		pin, err := pinFor(p.cert, final)
+		if err != nil {
+			return err
+		}
+		*p.dst = pin
+	}
+	return nil
+}
+
+// renderAllIn produces the rendered YAML for each config file of
+// layout l, keyed by its filesystem path, for the preview: the pin of a
+// certificate configure has not made yet is a stand-in.
 func renderAllIn(cv CoordinatedValues, l fsLayout) (map[string]string, error) {
+	return renderAll(cv, l, false)
+}
+
+// renderFinalIn is renderAllIn with every pin from its certificate, which
+// must be there: what configure writes.
+func renderFinalIn(cv CoordinatedValues, l fsLayout) (map[string]string, error) {
+	return renderAll(cv, l, true)
+}
+
+func renderAll(cv CoordinatedValues, l fsLayout, final bool) (map[string]string, error) {
 	// The example zone is written only when absent, with the label the agent
 	// identity gives. Refuse a label tdns would refuse here, before the
 	// preview and before any key or certificate is made.
@@ -268,7 +432,18 @@ func renderAllIn(cv CoordinatedValues, l fsLayout) (map[string]string, error) {
 			return nil, err
 		}
 	}
+	// The interview refuses a layout with a port used twice; so does
+	// this, for a caller that did not interview.
+	if err := cv.Ports.withDefaults().check(cv.Auditor.Identity != ""); err != nil {
+		return nil, err
+	}
+	if err := secondariesError(cv); err != nil {
+		return nil, err
+	}
 	ctx := makeRenderCtx(cv, l)
+	if err := ctx.withPins(final); err != nil {
+		return nil, err
+	}
 
 	pairs := []struct {
 		path string
@@ -296,6 +471,26 @@ func renderAllIn(cv CoordinatedValues, l fsLayout) (map[string]string, error) {
 			return nil, err
 		}
 		out[p.path] = body
+	}
+
+	// Each daemon's access file, with the operator's client (the client
+	// certificate's pin) commented out. A client pair configure can neither
+	// use nor make is refused here, before the preview.
+	if _, err := clientPairState(ctx.ClientCert, ctx.ClientKey); err != nil {
+		return nil, fmt.Errorf("client certificate: %w", err)
+	}
+	clientPin, err := pinFor(ctx.ClientCert, final)
+	if err != nil {
+		return nil, err
+	}
+	daemons := []struct{ cfg, name string }{
+		{l.mpagent(), "agent"}, {l.mpsigner(), "signer"}, {l.mpcombiner(), "combiner"},
+	}
+	if cv.Auditor.Identity != "" {
+		daemons = append(daemons, struct{ cfg, name string }{l.mpauditor(), "auditor"})
+	}
+	for _, d := range daemons {
+		out[l.accessFile(d.cfg)] = renderAccessFile(d.cfg, d.name, clientPin)
 	}
 	return out, nil
 }

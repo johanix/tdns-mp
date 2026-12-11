@@ -17,6 +17,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 )
 
@@ -31,6 +32,16 @@ type FileChange struct {
 	// is written, and never replaced (Spec.CreateOnly). One that
 	// appeared after the flow looked is left as it is.
 	CreateOnly bool
+	// Private: Path is written mode 0600, not 0644 (Spec.Private).
+	Private bool
+}
+
+// perm is the mode a new file of c gets.
+func (c FileChange) perm() os.FileMode {
+	if c.Private {
+		return 0o600
+	}
+	return 0o644
 }
 
 // Changed reports whether content is going to move.
@@ -97,7 +108,6 @@ func confirmApply(w io.Writer, in *bufio.Reader, changes []FileChange) bool {
 		}
 	}
 	if len(pending) == 0 {
-		fmt.Fprintln(w, "\nNo changes to apply.")
 		return false
 	}
 	for _, c := range pending {
@@ -139,7 +149,7 @@ func applyChanges(w io.Writer, changes []FileChange) ([]string, error) {
 			continue
 		}
 		if c.CreateOnly {
-			created, err := createFile(c.Path, c.NewTxt)
+			created, err := createFile(c.Path, c.NewTxt, c.perm())
 			if err != nil {
 				return backups, err
 			}
@@ -150,7 +160,7 @@ func applyChanges(w io.Writer, changes []FileChange) ([]string, error) {
 			}
 			continue
 		}
-		bak, err := atomicWrite(c.Path, c.NewTxt)
+		bak, err := atomicWrite(c.Path, c.NewTxt, c.perm())
 		if err != nil {
 			return backups, err
 		}
