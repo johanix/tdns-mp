@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -466,6 +467,326 @@ func TestANotYetOnTheRollsKEYSendsTheKEYAgain(t *testing.T) {
 	r.pass(t, syncOther)
 	if got := r.active(t); !slices.Equal(got, []uint16{k2}) {
 		t.Errorf("active keys once the member took the KEY: %v, want %d alone", got, k2)
+	}
+}
+
+// A roll that cannot be read when a member's "not yet" on its new KEY is due
+// sends nothing and keeps the "not yet" booked, and names why: a later pass
+// sends the KEY. Before, the "not yet" was dropped before the key was known
+// and the roll's error ignored, and the KEY never went again (the Should in
+// the 12-09 re-review of #368).
+func TestANotYetOnTheRollsKEYStaysBookedWhileTheRollCannotBeRead(t *testing.T) {
+	r := newRollRig(t, "roll.notyet.unreadable.example.")
+	toPeer := make(chan *transport.OutgoingMessage, 8)
+	self := r.notifyRig.us
+	if _, known := self.Registry.S.Get(r.them); !known {
+		self.Registry.S.Set(r.them, NewAgent(r.them))
+	}
+	self.Bridge.PeerRegistry.GetOrCreate(string(r.them)).SetMechanismState("DNS", transport.PeerStateOperational, "test")
+	self.Bridge.TransportManager.StartReliableQueue(r.ctx, func(_ context.Context, m *transport.OutgoingMessage) error {
+		if m.RecipientID == string(r.them) {
+			toPeer <- m
+		}
+		return nil
+	})
+	k2 := r.start(t)
+	tm := r.conf.InternalMp.MPTransport
+	st, ok := tm.rollKEYs.state(r.zone)
+	if !ok || !slices.Contains(st.expected, canonicalName(string(r.them))) {
+		t.Fatalf("the new KEY's recipients: %+v", st)
+	}
+	if _, ok := recvWithin(toPeer, 5*time.Second); !ok {
+		t.Fatal("the roll's KEY did not go to the member")
+	}
+	refusal := confirmIn(st.distID, string(r.them), transport.ConfirmRejected, string(r.zone), nil, nil, nil, nil, false, "")
+	refusal.Message = staleInstructions + ": made under older instructions"
+	tm.ChunkHandler.OnConfirmationReceived(refusal)
+	booked := func() bool {
+		for _, n := range tm.notYets.forZone(r.zone) {
+			if n.distID == st.distID && canonicalName(string(n.peer)) == canonicalName(string(r.them)) {
+				return true
+			}
+		}
+		return false
+	}
+	if !booked() {
+		t.Fatal("the member's \"not yet\" is not booked")
+	}
+	keepServed(t, r.conf, r.mpzd)
+	zdr, _ := NewZoneDataRepo()
+	zdr.markOwnState(r.zone, true, "")
+	r.mpzd.Lock()
+	if r.mpzd.MP.MPdata == nil {
+		r.mpzd.MP.MPdata = &MPdata{}
+	}
+	r.mpzd.MP.MPdata.WeAreProvider = true
+	r.mpzd.Unlock()
+	setNextTry := func(v any) {
+		t.Helper()
+		if _, err := r.mpzd.KeyDB.DB.Exec(`UPDATE MPSig0Rolls SET nexttry = ?`, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setNextTry("not a time")
+	r.conf.resendInStep(zdr, r.zone)
+	if m, ok := recvWithin(toPeer, 2*time.Second); ok {
+		t.Fatalf("sent while the roll cannot be read: distrib %s, payload %+v", m.DistributionID, m.Payload)
+	}
+	if !booked() {
+		t.Fatalf("the \"not yet\" was dropped while the roll cannot be read\n%s", r.log)
+	}
+	if !strings.Contains(r.log.String(), "nexttry") {
+		t.Errorf("the roll's error is not logged\n%s", r.log)
+	}
+	setNextTry(0) // readable again: the engine's next pass
+	r.conf.resendInStep(zdr, r.zone)
+	again, ok := recvWithin(toPeer, 5*time.Second)
+	if !ok {
+		t.Fatalf("the KEY did not go again once the roll could be read\n%s", r.log)
+	}
+	u, _ := again.Payload.(*ZoneUpdate)
+	want := []string{asKEY(r.row(t, tdns.Sig0StatePublished, k2).key).String()}
+	if again.DistributionID != st.distID || u == nil || u.Publish == nil || !slices.Equal(u.Publish.KEYRRs, want) {
+		t.Fatalf("sent again: distrib %s (the roll's %s), payload %+v, want KEY %v", again.DistributionID, st.distID, again.Payload, want)
+	}
+	if booked() {
+		t.Error("the \"not yet\" is still booked after the KEY went again")
+	}
+}
+
+// A roll whose new key cannot be read when a member's "not yet" on its KEY is
+// due sends nothing and keeps the "not yet" booked: a key that cannot be read
+// is not a key that is gone. Before, the read's error was taken for no key,
+// the "not yet" was dropped, and the KEY never went again (CodeRabbit
+// 4860586752).
+func TestANotYetOnTheRollsKEYStaysBookedWhileItsKeyCannotBeRead(t *testing.T) {
+	r := newRollRig(t, "roll.notyet.keyunreadable.example.")
+	toPeer := make(chan *transport.OutgoingMessage, 8)
+	self := r.notifyRig.us
+	if _, known := self.Registry.S.Get(r.them); !known {
+		self.Registry.S.Set(r.them, NewAgent(r.them))
+	}
+	self.Bridge.PeerRegistry.GetOrCreate(string(r.them)).SetMechanismState("DNS", transport.PeerStateOperational, "test")
+	self.Bridge.TransportManager.StartReliableQueue(r.ctx, func(_ context.Context, m *transport.OutgoingMessage) error {
+		if m.RecipientID == string(r.them) {
+			toPeer <- m
+		}
+		return nil
+	})
+	k2 := r.start(t)
+	tm := r.conf.InternalMp.MPTransport
+	st, ok := tm.rollKEYs.state(r.zone)
+	if !ok || !slices.Contains(st.expected, canonicalName(string(r.them))) {
+		t.Fatalf("the new KEY's recipients: %+v", st)
+	}
+	if _, ok := recvWithin(toPeer, 5*time.Second); !ok {
+		t.Fatal("the roll's KEY did not go to the member")
+	}
+	refusal := confirmIn(st.distID, string(r.them), transport.ConfirmRejected, string(r.zone), nil, nil, nil, nil, false, "")
+	refusal.Message = staleInstructions + ": made under older instructions"
+	tm.ChunkHandler.OnConfirmationReceived(refusal)
+	booked := func() bool {
+		for _, n := range tm.notYets.forZone(r.zone) {
+			if n.distID == st.distID && canonicalName(string(n.peer)) == canonicalName(string(r.them)) {
+				return true
+			}
+		}
+		return false
+	}
+	if !booked() {
+		t.Fatal("the member's \"not yet\" is not booked")
+	}
+	keepServed(t, r.conf, r.mpzd)
+	zdr, _ := NewZoneDataRepo()
+	zdr.markOwnState(r.zone, true, "")
+	r.mpzd.Lock()
+	if r.mpzd.MP.MPdata == nil {
+		r.mpzd.MP.MPdata = &MPdata{}
+	}
+	r.mpzd.MP.MPdata.WeAreProvider = true
+	r.mpzd.Unlock()
+	setParentState := func(v any) {
+		t.Helper()
+		if _, err := r.mpzd.KeyDB.DB.Exec(`UPDATE Sig0KeyStore SET parent_state = ? WHERE keyid = ?`, v, k2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setParentState("not a state") // the new key's row cannot be read
+	r.conf.resendInStep(zdr, r.zone)
+	if m, ok := recvWithin(toPeer, 2*time.Second); ok {
+		t.Fatalf("sent while the key cannot be read: distrib %s, payload %+v", m.DistributionID, m.Payload)
+	}
+	if !booked() {
+		t.Fatalf("the \"not yet\" was dropped while the key cannot be read\n%s", r.log)
+	}
+	if !strings.Contains(r.log.String(), "parent_state") {
+		t.Errorf("the key's error is not logged\n%s", r.log)
+	}
+	setParentState(0) // readable again: the engine's next pass
+	r.conf.resendInStep(zdr, r.zone)
+	again, ok := recvWithin(toPeer, 5*time.Second)
+	if !ok {
+		t.Fatalf("the KEY did not go again once the key could be read\n%s", r.log)
+	}
+	u, _ := again.Payload.(*ZoneUpdate)
+	want := []string{asKEY(r.row(t, tdns.Sig0StatePublished, k2).key).String()}
+	if again.DistributionID != st.distID || u == nil || u.Publish == nil || !slices.Equal(u.Publish.KEYRRs, want) {
+		t.Fatalf("sent again: distrib %s (the roll's %s), payload %+v, want KEY %v", again.DistributionID, st.distID, again.Payload, want)
+	}
+	if booked() {
+		t.Error("the \"not yet\" is still booked after the KEY went again")
+	}
+}
+
+// The take-up books its KEY as a roll books its new one, and a take-up's key
+// kept under no roll record, one made for the lead (the zone had none) or
+// one a former leader made in this take-up (pickTakeUpKey), is sent again as
+// itself to a member that answered "not yet", under the take-up's
+// distribution ID, also while the leader's own copy serves no KEY: the step
+// waits for that member's word on it, with no time-out for a voting member.
+// Before, the roll's resend found no roll record and sent nothing (#341's
+// rollKEYAgain vs S20's take-up).
+func TestANotYetOnATakeUpsKEYWithNoRollRecordSendsTheKEYAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name, zone string
+		take       func(t *testing.T, r *rollRig) uint16 // the take-up's key
+	}{
+		{"a key made for the lead", "made.notyet.takeup.example.", func(t *testing.T, r *rollRig) uint16 {
+			r.dropKey(t, r.old.keyid)
+			r.decide(map[AgentId]keyReply{r.them: {outcome: keyNone}})
+			active := r.active(t)
+			if len(active) != 1 {
+				t.Fatalf("the key made: active %v, want one", active)
+			}
+			return active[0]
+		}},
+		{"a key a former leader made in this take-up", "kept.notyet.takeup.example.", func(t *testing.T, r *rollRig) uint16 {
+			k := r.madeElsewhere(t)
+			r.publish(t, k)
+			r.decide(map[AgentId]keyReply{r.them: takeUpAnswer(k, strconv.FormatUint(uint64(r.takeUpSerial(t)), 10))})
+			return k.keyid
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := takeUpRig(t, tc.zone)
+			zone := string(r.zone)
+			toPeer := make(chan *transport.OutgoingMessage, 8)
+			self := r.notifyRig.us
+			if _, known := self.Registry.S.Get(r.them); !known {
+				self.Registry.S.Set(r.them, NewAgent(r.them))
+			}
+			self.Bridge.PeerRegistry.GetOrCreate(string(r.them)).SetMechanismState("DNS", transport.PeerStateOperational, "test")
+			self.Bridge.TransportManager.StartReliableQueue(r.ctx, func(_ context.Context, m *transport.OutgoingMessage) error {
+				if m.RecipientID == string(r.them) {
+					toPeer <- m
+				}
+				return nil
+			})
+			keyid := tc.take(t, r)
+			if ro := r.roll(t); ro != nil {
+				t.Fatalf("the take-up's key has a roll record: %+v", ro)
+			}
+			tm := r.conf.InternalMp.MPTransport
+			st, ok := tm.rollKEYs.state(r.zone)
+			if !ok || !slices.Contains(st.expected, canonicalName(string(r.them))) {
+				t.Fatalf("the take-up's KEY's recipients: %+v (booked %v)", st, ok)
+			}
+			want := []string{r.row(t, tdns.Sig0StateActive, keyid).key.String()}
+			keyOps := func(m *transport.OutgoingMessage) []string {
+				u, _ := m.Payload.(*ZoneUpdate)
+				if u == nil {
+					return nil
+				}
+				for _, op := range u.Operations {
+					if op.RRtype == "KEY" && op.Operation == "replace" {
+						return op.Records
+					}
+				}
+				return nil
+			}
+			first, ok := recvWithin(toPeer, 5*time.Second)
+			if !ok || first.DistributionID != st.distID || !slices.Equal(keyOps(first), want) {
+				t.Fatalf("the take-up's KEY to the member: %+v, want %v under %s", first, want, st.distID)
+			}
+			// the member is at newer instructions: its refusal is no final word
+			refusal := confirmIn(st.distID, string(r.them), transport.ConfirmRejected, zone, nil, nil, nil, nil, false, "")
+			refusal.Message = staleInstructions + ": made under older instructions"
+			tm.ChunkHandler.OnConfirmationReceived(refusal)
+			if heard, _ := tm.rollKEYs.state(r.zone); len(heard.heard) != 0 {
+				t.Fatalf("a word not final was heard: %+v", heard.heard)
+			}
+			r.publish(t) // the leader's copy serves no KEY: a complete replace would name none
+			zdr, _ := NewZoneDataRepo()
+			zdr.markOwnState(r.zone, true, "") // a complete answer can be made
+			r.mpzd.Lock()
+			if r.mpzd.MP.MPdata == nil {
+				r.mpzd.MP.MPdata = &MPdata{}
+			}
+			r.mpzd.MP.MPdata.WeAreProvider = true
+			r.mpzd.Unlock()
+			if why := r.conf.catchUpIncomplete(zdr, r.zone, r.conf.localAgentID()); why != "" {
+				t.Fatalf("the rig's complete answer: %s", why)
+			}
+			r.conf.resendInStep(zdr, r.zone)
+			again, ok := recvWithin(toPeer, 5*time.Second)
+			if !ok {
+				t.Fatalf("nothing went to the member again\n%s", r.log)
+			}
+			u, _ := again.Payload.(*ZoneUpdate)
+			if again.DistributionID != st.distID || !slices.Equal(keyOps(again), want) || u == nil || u.Publish == nil ||
+				!slices.Equal(u.Publish.KEYRRs, want) {
+				t.Fatalf("sent to the member again: distrib %s (the take-up's %s), payload %+v, want KEY %v", again.DistributionID, st.distID, again.Payload, want)
+			}
+			// its word on that is its word on the take-up's KEY
+			tm.ChunkHandler.OnConfirmationReceived(confirmIn(st.distID, string(r.them), transport.ConfirmSuccess, zone, want, nil, nil, nil, false, ""))
+			if w := r.conf.takeUpWait(zone); strings.Contains(w, canonicalName(string(r.them))) {
+				t.Errorf("the member took the KEY sent again, and the step waits for %q", w)
+			}
+		})
+	}
+}
+
+// A take-up's key is kept (MPSig0TakeUp) after the take-up, but a "not yet"
+// on a booked KEY with no rolling key behind it sends that key again only
+// while the step that took the parent sync up is taken: outside it, the
+// take-up's key does not go out under a booking that is not the take-up's.
+func TestANotYetOutsideTheTakeUpDoesNotSendTheTakeUpsKey(t *testing.T) {
+	r := newRollRig(t, "leftover.notyet.takeup.example.")
+	toPeer := make(chan *transport.OutgoingMessage, 8)
+	self := r.notifyRig.us
+	if _, known := self.Registry.S.Get(r.them); !known {
+		self.Registry.S.Set(r.them, NewAgent(r.them))
+	}
+	self.Bridge.PeerRegistry.GetOrCreate(string(r.them)).SetMechanismState("DNS", transport.PeerStateOperational, "test")
+	self.Bridge.TransportManager.StartReliableQueue(r.ctx, func(_ context.Context, m *transport.OutgoingMessage) error {
+		if m.RecipientID == string(r.them) {
+			toPeer <- m
+		}
+		return nil
+	})
+	// the zone's key is the one a take-up kept, and still active
+	if err := saveTakeUpKey(r.mpzd.KeyDB, r.zone, r.old.keyid, 1); err != nil {
+		t.Fatal(err)
+	}
+	if keyid, _, ok := loadTakeUpKey(r.mpzd.KeyDB, r.zone); !ok || keyid != r.old.keyid {
+		t.Fatalf("the take-up's key kept: %d (%v), want %d", keyid, ok, r.old.keyid)
+	}
+	r.row(t, tdns.Sig0StateActive, r.old.keyid)
+	if ro := r.roll(t); ro != nil {
+		t.Fatalf("a roll record: %+v", ro)
+	}
+	if r.conf.parentSyncTakenUp(string(r.zone)) {
+		t.Fatal("the take-up's step is taken")
+	}
+	tm := r.conf.InternalMp.MPTransport
+	distID := transport.GenerateDistributionID()
+	tm.rollKEYs.expect(r.zone, distID, []string{canonicalName(string(r.them))})
+	t.Cleanup(func() { tm.rollKEYs.forget(r.zone) })
+	if !r.conf.rollKEYAgain(r.zone, &notYet{zone: r.zone, peer: r.them, distID: distID, at: time.Now()}) {
+		t.Fatal("a not-yet on the booked KEY was not taken as its")
+	}
+	if m, ok := recvWithin(toPeer, 2*time.Second); ok {
+		t.Errorf("sent to the member outside the take-up: distrib %s, payload %+v", m.DistributionID, m.Payload)
 	}
 }
 
@@ -938,7 +1259,7 @@ func TestAFailedAddLeavesTheOldKeyInUse(t *testing.T) {
 	if ro == nil || ro.phase != rollMade || ro.failures != 1 || ro.newKeyid != k2 {
 		t.Fatalf("the roll after a failed add: %+v", ro)
 	}
-	if line := r.conf.zoneKeyLine(r.ctx, r.zone); !strings.HasPrefix(line, "roll owed, next try at ") {
+	if line := r.conf.zoneKeyLine(r.ctx, r.zone); !strings.HasPrefix(line, "roll owed since ") || !strings.Contains(line, ", next try at ") {
 		t.Errorf("the status after a failed add: %q", line)
 	}
 	if !strings.Contains(r.alog.String(), "the roll of the zone's SIG(0) key failed, trying again") {
@@ -1052,7 +1373,7 @@ func TestARollIsHeldWhileTheZoneIsAgreeing(t *testing.T) {
 	if u := r.parent.updates(); len(u) != 0 {
 		t.Fatalf("the parent got %+v during the freeze", u)
 	}
-	if line := r.conf.zoneKeyLine(r.ctx, r.zone); line != "roll owed, held until the zone's transition is done" {
+	if line := r.conf.zoneKeyLine(r.ctx, r.zone); !strings.HasPrefix(line, "roll owed since ") || !strings.HasSuffix(line, ", held until the zone's transition is done") {
 		t.Errorf("the status during the freeze: %q", line)
 	}
 	r.pass(t, syncStep)
@@ -1211,6 +1532,186 @@ func TestTheLeaderDeletesARetiredKeyTheParentStillTrusts(t *testing.T) {
 	r.conf.sweepRetiredKeys(r.ctx, r.zone)
 	if n := len(r.parent.updates()); n != 1 {
 		t.Errorf("a second sweep sent %d updates, want none more", n-1)
+	}
+}
+
+// The roll a removal owes is on disk from the first step. Its passes make the
+// key on the roll's own schedule and run as a step while the removal is under
+// way (plan S17b).
+func TestARollARemovalOwesIsMadeByItsPasses(t *testing.T) {
+	r := newRollRig(t, "owed.roll.example.")
+	r.conf.oweRoll(r.zone)
+	ro := r.roll(t)
+	if ro == nil || ro.phase != rollOwed || ro.newKeyid != 0 {
+		t.Fatalf("the roll owed: %+v", ro)
+	}
+	if line := r.conf.rollLine(r.mpzd.KeyDB, r.zone); !strings.HasPrefix(line, "roll owed since ") || !strings.HasSuffix(line, ", the new key is not made yet") {
+		t.Errorf("the status: %q", line)
+	}
+	r.conf.oweRoll(r.zone) // a new leader's turn, or a restart's: no second
+	r.pass(t, syncStep)
+	ro = r.roll(t)
+	if ro == nil || ro.phase == rollOwed || ro.oldKeyid != r.old.keyid || ro.newKeyid == 0 {
+		t.Fatalf("the roll after a pass: %+v", ro)
+	}
+}
+
+// A new key that cannot be made now is tried again, on the roll's schedule:
+// the obligation stands. (A key the parent's word on is not recorded for
+// waits instead, with no try counted: TestARollOwedWaitsForTheParentsWordOnTheKey.)
+func TestARollOwedThatCannotBeMadeIsTriedAgain(t *testing.T) {
+	r := newRollRig(t, "owedagain.roll.example.")
+	extra := testSig0Key(t, r.mpzd.KeyDB, string(r.zone)) // a second active key: no new key is made
+	r.conf.oweRoll(r.zone)
+	r.pass(t, syncStep)
+	ro := r.roll(t)
+	if ro == nil || ro.phase != rollOwed || ro.failures != 1 || ro.nextTry.IsZero() {
+		t.Fatalf("the roll after a failed pass: %+v", ro)
+	}
+	if err := sig0KeyChange(r.mpzd.KeyDB, tdns.KeystorePost{Command: "sig0-mgmt", SubCommand: "setstate", Keyname: dns.Fqdn(string(r.zone)), Keyid: extra.keyid, State: tdns.Sig0StateRetired}); err != nil {
+		t.Fatal(err)
+	}
+	r.due(t)
+	r.pass(t, syncStep)
+	if ro = r.roll(t); ro == nil || ro.phase == rollOwed {
+		t.Errorf("the roll once it can be made: %+v", ro)
+	}
+}
+
+// A leader whose key has no recorded word from the parent yet, such as one it
+// imported from the leader before it, waits for that word instead of failing.
+// No roll-retry is counted: its offers in this lead ask the parent, and the
+// ticker's next pass after the word makes the new key (the rig's x2l-update,
+// 2026-11-05).
+func TestARollOwedWaitsForTheParentsWordOnTheKey(t *testing.T) {
+	r := newRollRig(t, "owedwaits.roll.example.")
+	tdns.UpdateParentState(r.mpzd.KeyDB, string(r.zone), r.old.keyid, edns0.KeyStateUnknown)
+	r.conf.oweRoll(r.zone)
+	r.pass(t, syncStep)
+	ro := r.roll(t)
+	if ro == nil || ro.phase != rollOwed || ro.failures != 0 || !ro.nextTry.IsZero() {
+		t.Fatalf("the roll while the parent's word is not recorded: %+v", ro)
+	}
+	trustKey(r.mpzd.KeyDB, string(r.zone), r.old.keyid)
+	r.pass(t, syncStep)
+	if ro = r.roll(t); ro == nil || ro.phase == rollOwed || ro.newKeyid == 0 {
+		t.Errorf("the roll at the pass after the parent's word: %+v", ro)
+	}
+}
+
+// debtStore gives the rig an instruction store of its own, which keeps the
+// roll owed.
+func debtStore(t *testing.T, conf *Config) *InstructionStore {
+	t.Helper()
+	_, hdb := keptDB(t)
+	s := loadStore(t, hdb)
+	conf.InternalMp.Instructions = s
+	return s
+}
+
+// The roll owed is kept with the zone's serials, told in this agent's stamp,
+// and ended when the roll is done (here: a zone with no key to roll), whatever
+// its phase; the roll done is told too (plan S17b; the project owner,
+// 2026-11-05).
+func TestARollOwedIsKeptAndToldUntilItIsDone(t *testing.T) {
+	r := newKeyRoundRig(t, "debt.nokey.roll.example.", "NOTIFY")
+	t.Cleanup(r.conf.InternalMp.sig0Rolls.wait)
+	r.caughtUp()
+	s := debtStore(t, r.conf)
+	r.conf.oweRoll(r.zone)
+	owed, _ := s.rollDebt(string(r.zone))
+	if owed.IsZero() {
+		t.Fatal("the roll owed is not kept with the zone's serials")
+	}
+	if st, ok := s.stampOf(string(r.zone)); !ok || !st.RollOwed.Equal(owed) {
+		t.Errorf("the stamp does not tell the roll owed: %+v", st)
+	}
+	waitUntil(t, "a pass of the roll still runs", func() bool { return r.conf.rollOnce(r.ctx, r.zone, syncStep) })
+	owed, done := s.rollDebt(string(r.zone))
+	if !owed.IsZero() || done.IsZero() {
+		t.Errorf("after the roll is done: owed %v, done %v", owed, done)
+	}
+	if st, _ := s.stampOf(string(r.zone)); !st.RollOwed.IsZero() || st.RollDone.IsZero() {
+		t.Errorf("the stamp after the roll is done: owed %v, done %v", st.RollOwed, st.RollDone)
+	}
+}
+
+// A leader with a roll owed and none on its disk owes it itself: the debt it
+// heard while a member, or kept from an earlier lead, outlives that lead.
+func TestALeaderOwesTheRollOwedThatItHolds(t *testing.T) {
+	r := newRollRig(t, "debt.leader.roll.example.")
+	s := debtStore(t, r.conf)
+	if err := s.noteRollDebt(string(r.zone), time.Now().Add(-time.Minute), time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	r.conf.rollDebtTurn(string(r.zone))
+	if ro := r.roll(t); ro == nil || ro.phase != rollOwed {
+		t.Fatalf("the leader did not owe the roll it held: %+v", ro)
+	}
+	if line := r.conf.rollLine(r.mpzd.KeyDB, r.zone); !strings.Contains(line, "roll owed since "+removalTime(time.Now().Add(-time.Minute))) {
+		t.Errorf("the status does not say since when, by the zone's debt: %q", line)
+	}
+}
+
+// A roll that a pass ends as the leader's turn reads the debt is not owed
+// again: the turn looks under the zone's key setup, where the pass notes the
+// roll done and forgets it.
+func TestARollEndedAsTheTurnLooksIsNotOwedAgain(t *testing.T) {
+	r := newRollRig(t, "debt.race.roll.example.")
+	s := debtStore(t, r.conf)
+	if err := s.noteRollDebt(string(r.zone), time.Now().Add(-time.Minute), time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveRoll(r.mpzd.KeyDB, &sig0Roll{zone: r.zone, phase: rollActivated, started: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	turned := make(chan struct{})
+	_ = r.conf.keySetupLocked(r.zone, func() error {
+		// the pass's end, the roll forgotten before its done is noted, with
+		// the turn under way meanwhile
+		if err := deleteRoll(r.mpzd.KeyDB, r.zone); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			defer close(turned)
+			r.conf.rollDebtTurn(string(r.zone))
+		}()
+		time.Sleep(100 * time.Millisecond)
+		if err := s.noteRollDebt(string(r.zone), time.Time{}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	})
+	<-turned
+	if ro := r.roll(t); ro != nil {
+		t.Errorf("the roll ended was owed again: %+v", ro)
+	}
+}
+
+// A roll owed for more than twice roll-retry is warned of, once an hour.
+func TestARollOwedTooLongIsWarnedOf(t *testing.T) {
+	r := newRollRig(t, "debt.warn.roll.example.")
+	s := debtStore(t, r.conf)
+	if err := s.noteRollDebt(string(r.zone), time.Now().Add(-3*rollRetryFor(r.conf.MpConfig())), time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	r.conf.rollDebtTurn(string(r.zone))
+	r.conf.rollDebtTurn(string(r.zone))
+	if n := strings.Count(r.alog.String(), "has been owed for more than twice roll-retry"); n != 1 {
+		t.Errorf("%d warnings, want 1:\n%s", n, r.alog)
+	}
+}
+
+// A roll that a pass finds owed in a zone that uses no key ends: the zone has
+// nothing to roll.
+func TestARollOwedInAZoneWithNoKeyEnds(t *testing.T) {
+	r := newKeyRoundRig(t, "nokey.roll.example.", "NOTIFY")
+	t.Cleanup(r.conf.InternalMp.sig0Rolls.wait)
+	r.caughtUp()
+	r.conf.oweRoll(r.zone)
+	waitUntil(t, "a pass of the roll still runs", func() bool { return r.conf.rollOnce(r.ctx, r.zone, syncStep) })
+	if ro, err := loadRoll(r.mpzd.KeyDB, r.zone); err != nil || ro != nil {
+		t.Errorf("the roll: %+v, %v", ro, err)
 	}
 }
 

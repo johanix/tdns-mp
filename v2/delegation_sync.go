@@ -153,7 +153,7 @@ func (hdb *HsyncDB) handleDelegationSyncRequest(ctx context.Context, notifyq cha
 		// Nor while the zone is frozen (plan S6), unless the DS set
 		// is what differs: owed, and asked for when the transition
 		// is done
-		if held, why := conf.syncHeld(ds.ZoneName, syncCauseOf(ds.SyncStatus)); held {
+		if held, why := conf.syncHeld(ds.ZoneName, conf.syncCauseFor(ds.ZoneName, ds.SyncStatus)); held {
 			lg.Info("DelegationSyncher: the sync with the parent is held during the transition", "zone", ds.ZoneName, "phase", why)
 			return
 		}
@@ -330,7 +330,7 @@ func (hdb *HsyncDB) handleDelegationSyncRequest(ctx context.Context, notifyq cha
 		// delegation by the sets the parts hold. Any other is owed
 		// until the transition is done. Asked after the analysis,
 		// which only reads, since it tells the two apart.
-		if held, why := conf.syncHeld(ds.ZoneName, syncCauseOf(syncstate)); held {
+		if held, why := conf.syncHeld(ds.ZoneName, conf.syncCauseFor(ds.ZoneName, syncstate)); held {
 			lg.Info("DelegationSyncher: the sync with the parent is held during the transition", "zone", ds.ZoneName, "phase", why)
 			syncstate.Msg = fmt.Sprintf("the sync with the parent is held during the transition (%s); it is sent when the transition is done", why)
 			if ds.Response != nil {
@@ -477,9 +477,10 @@ func (hdb *HsyncDB) syncDelegation(ctx context.Context, conf *Config, notifyq ch
 	}
 	// No CSYNC is made while the zone is frozen (plan S6): the leader's
 	// CSYNC would be owed, and the sync that passes, a rollover's DS sync,
-	// must not wait for its confirmations
+	// must not wait for its confirmations. A step's own sync makes one: a
+	// parent that takes NOTIFY only follows it (S17b, S20)
 	var csyncErr error
-	if len(conf.zoneFrozen(ds.ZoneName)) == 0 {
+	if len(conf.frozenForNotify(ds.ZoneName)) == 0 {
 		csyncErr = conf.delegationCsyncStep(runCtx, ds.ZoneName, syncstate)
 	}
 	// Nothing goes to a parent that offers no scheme this zone can use. The
