@@ -129,7 +129,7 @@ func TestTheDSStepWaitsItsTTLPlusTheDelay(t *testing.T) {
 	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "step 3 (its DS), waiting for the DS TTL until ") {
 		t.Errorf("the status: %q", line)
 	}
-	for _, term := range []string{"a removal's DS step counts its wait", "zone=dswait.remove.example.", "outcome=ds-seen", "parent_ds_ttl=2m0s", "ttl_seen=true", "parent_publish_delay=5m0s"} {
+	for _, term := range []string{"a removal's DS step counts its wait", "zone=dswait.remove.example.", "outcome=ds-seen ", "parent_ds_ttl=2m0s", "ttl_seen=true", "parent_publish_delay=5m0s"} {
 		if !strings.Contains(logs.String(), term) {
 			t.Errorf("no %s in the log", term)
 		}
@@ -213,7 +213,7 @@ func TestADSTTLOfZeroServedIsATTLSeen(t *testing.T) {
 	r.next()
 	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, dsTold: true}) // no DS at all
 	r.next()
-	for _, term := range []string{"outcome=ds-seen", "parent_ds_ttl=0s", "ttl_seen=true"} {
+	for _, term := range []string{"outcome=ds-seen ", "parent_ds_ttl=0s", "ttl_seen=true"} {
 		if !strings.Contains(logs.String(), term) {
 			t.Errorf("no %s in the log", term)
 		}
@@ -290,7 +290,7 @@ func TestAParentDroppingTheDSAtTheWithdrawalDoesNotMakeItNeverSeen(t *testing.T)
 	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
 		t.Errorf("its DNSKEY went with its DS in caches: %v, steps %v", r.withdrawals, r.taken())
 	}
-	if !strings.Contains(logs.String(), "outcome=ds-seen") {
+	if !strings.Contains(logs.String(), "outcome=ds-seen ") {
 		t.Errorf("no ds-seen wait: %s", logs)
 	}
 }
@@ -320,8 +320,8 @@ func TestADSSeenByALookBeforeTheFirstThatCountsIsNotNeverSeen(t *testing.T) {
 	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") || strings.Contains(logs.String(), "outcome=never-seen") {
 		t.Fatalf("its DNSKEY went at once, its DS seen before: %v, steps %v", r.withdrawals, r.taken())
 	}
-	if !strings.Contains(logs.String(), "outcome=ds-seen") {
-		t.Errorf("no ds-seen wait: %s", logs)
+	if !strings.Contains(logs.String(), "outcome=ds-seen-unread ") {
+		t.Errorf("no ds-seen-unread wait: %s", logs)
 	}
 	r.aged(2*time.Minute + parentPublishDelayDefault + time.Minute)
 	r.next()
