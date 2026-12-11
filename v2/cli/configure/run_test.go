@@ -259,3 +259,32 @@ func TestRenderFinalReplacesThePreviewAndReportRuns(t *testing.T) {
 		t.Errorf("reports %d, want 2, after no changes:\n%s", reports, out.String())
 	}
 }
+
+// A Private file that is not CreateOnly is written mode 0600 when it is
+// replaced, as when it is created.
+func TestPrivateFileReplacedKeepsMode0600(t *testing.T) {
+	dir := t.TempDir()
+	priv := filepath.Join(dir, "private.yaml")
+	if err := os.WriteFile(priv, []byte("old: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spec := Spec{
+		Paths:        []string{priv},
+		Private:      []string{priv},
+		ReadExisting: func() (any, error) { return nil, nil },
+		RunInterview: func(*Prompter, any) (any, error) { return nil, nil },
+		RenderAll: func(any) (map[string]string, error) {
+			return map[string]string{priv: "new: 1\n"}, nil
+		},
+	}
+	var out strings.Builder
+	if err := run(spec, &out, bufio.NewReader(strings.NewReader("yes\n"))); err != nil {
+		t.Fatalf("run: %v\n%s", err, out.String())
+	}
+	if got, _ := os.ReadFile(priv); string(got) != "new: 1\n" {
+		t.Errorf("wrote %q, want the new content", got)
+	}
+	if fi, err := os.Stat(priv); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("the replaced private file: stat %v (%v), want mode 0600", fi, err)
+	}
+}

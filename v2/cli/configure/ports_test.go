@@ -280,7 +280,7 @@ func TestSecondaryList(t *testing.T) {
 	}
 	for _, said := range []string{
 		`"ns1.example." is not an IP address`,
-		"[2001:db8::53]:5353 is IPv6, but tdns-mpsigner listens on 0.0.0.0, IPv4 only",
+		"[2001:db8::53]:5353 is IPv6, but tdns-mpsigner listens on 0.0.0.0",
 		"127.0.0.1:8054 is tdns-mpagent's DNS address",
 		"127.0.0.1:8053 is tdns-mpsigner's own DNS address",
 	} {
@@ -378,11 +378,11 @@ func TestReadBackFromDisk(t *testing.T) {
 }
 
 // A downstream secondary is refused when it is the agent's NOTIFY address
-// or the signer's own (also on 53 when the signer serves it), or of the
-// other address family than the internal IP's, which the signer listens
-// on only. The address is compared in one form whichever way it is typed.
+// or the signer's own (also on 53 when the signer serves it), at any
+// address of this host, or of the other address family than the internal
+// IP's, whose wildcard the signer listens on. The address is compared in one form whichever way it is typed.
 func TestSecondaryError(t *testing.T) {
-	v4 := CoordinatedValues{Global: GlobalValues{InternalIP: "192.0.2.5"}}
+	v4 := CoordinatedValues{Global: GlobalValues{InternalIP: "192.0.2.5", PublicIP: "203.0.113.5"}}
 	v4.Ports.SignerPort53 = true
 	v6 := CoordinatedValues{Global: GlobalValues{InternalIP: "2001:DB8::5"}}
 	for _, tc := range []struct {
@@ -393,13 +393,23 @@ func TestSecondaryError(t *testing.T) {
 		{v4, "192.0.2.5:8054", "tdns-mpagent's DNS address"},
 		{v4, "192.0.2.5:8053", "tdns-mpsigner's own DNS address"},
 		{v4, "192.0.2.5", "tdns-mpsigner's own DNS address"}, // port 53, which it serves
-		{v4, "2001:db8::53", "is IPv6, but tdns-mpsigner listens on 0.0.0.0, IPv4 only"},
+		{v4, "2001:db8::53", "is IPv6, but tdns-mpsigner listens on 0.0.0.0, the wildcard of the internal IP 192.0.2.5, which takes no IPv6"},
+		// The agent and the signer bind the wildcard: their DNS port at
+		// loopback, the unspecified address or the public IP is theirs.
+		{v4, "127.0.0.1:8054", "tdns-mpagent's DNS address"},
+		{v4, "127.0.0.2:8053", "tdns-mpsigner's own DNS address"},
+		{v4, "0.0.0.0:8053", "tdns-mpsigner's own DNS address"},
+		{v4, "203.0.113.5:8054", "tdns-mpagent's DNS address"},
+		{v4, "203.0.113.5:53", "tdns-mpsigner's own DNS address"},
+		{v4, "127.0.0.1:5353", ""},
+		{v4, "198.51.100.7:8054", ""}, // another host, on the agent's port
 		{v4, "192.0.2.5:5353", ""},
 		{v4, "198.51.100.7", ""},
 		{v6, "[2001:db8::5]:8054", "tdns-mpagent's DNS address"},
 		{v6, "[2001:DB8:0::5]:08053", "tdns-mpsigner's own DNS address"},
 		{v6, "2001:db8::5", ""}, // the signer serves no 53
-		{v6, "192.0.2.7", "is IPv4, but tdns-mpsigner listens on ::, IPv6 only"},
+		{v6, "192.0.2.7", "is IPv4, but tdns-mpsigner listens on ::, the wildcard of the internal IP 2001:db8::5, which takes IPv4 on some platforms only"},
+		{v6, "[::1]:8054", "tdns-mpagent's DNS address"},
 	} {
 		addr, err := secondaryAddr(tc.tok)
 		if err != nil {
@@ -454,14 +464,16 @@ func TestDroppingTheAuditorSaysItsConfigStays(t *testing.T) {
 	if cv.Auditor.Identity != "" {
 		t.Errorf("auditor %q, want none after no", cv.Auditor.Identity)
 	}
-	if !strings.Contains(out, defaultLayout.mpauditor()+" stays on disk") || !strings.Contains(out, "next run offers it again") {
-		t.Errorf("no word that the auditor config stays:\n%s", out)
+	l := defaultLayout
+	want := l.mpauditor() + ", " + l.accessFile(l.mpauditor()) + " and the auditor entry in " + l.mpcli() + " stay on disk"
+	if !strings.Contains(out, want) || !strings.Contains(out, "next run offers it again") {
+		t.Errorf("no word that the auditor config, access file and CLI entry stay:\n%s", out)
 	}
 	_, out, err = interview(t, CoordinatedValues{}, append(append([]string{}, firstRunAnswers...), layoutDefaults...))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(out, "stays on disk") {
+	if strings.Contains(out, "stay on disk") {
 		t.Errorf("a run that never had an auditor speaks of its config:\n%s", out)
 	}
 }

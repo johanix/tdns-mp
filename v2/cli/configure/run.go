@@ -75,8 +75,9 @@ type Spec struct {
 	// run. Any other path RenderAll leaves out is an error.
 	Optional []string
 
-	// Private are paths of Paths that are created mode 0600, not 0644:
-	// files only their owner may write, or read.
+	// Private are paths of Paths that are written mode 0600, not 0644,
+	// whether created or replaced: files only their owner may write, or
+	// read.
 	Private []string
 
 	// RenderFinal, when set, renders again after GenerateMaterial, and

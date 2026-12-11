@@ -32,7 +32,7 @@ type FileChange struct {
 	// is written, and never replaced (Spec.CreateOnly). One that
 	// appeared after the flow looked is left as it is.
 	CreateOnly bool
-	// Private: Path is created mode 0600, not 0644 (Spec.Private).
+	// Private: Path is written mode 0600, not 0644 (Spec.Private).
 	Private bool
 }
 
@@ -160,7 +160,7 @@ func applyChanges(w io.Writer, changes []FileChange) ([]string, error) {
 			}
 			continue
 		}
-		bak, err := atomicWrite(c.Path, c.NewTxt)
+		bak, err := atomicWrite(c.Path, c.NewTxt, c.perm())
 		if err != nil {
 			return backups, err
 		}

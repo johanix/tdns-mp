@@ -89,12 +89,12 @@ func writeTempFile(path, content string, perm os.FileMode) (string, error) {
 }
 
 // atomicWrite validates `content` as YAML, writes it to a
-// tempfile in the same directory, then renames into place.
+// tempfile in the same directory, mode perm, then renames into place.
 //
 // If `path` already exists it is renamed to a timestamped backup
 // first. Returns the backup path (empty if no prior file).
-func atomicWrite(path, content string) (backup string, err error) {
-	tmpName, err := writeTempFile(path, content, 0o644)
+func atomicWrite(path, content string, perm os.FileMode) (backup string, err error) {
+	tmpName, err := writeTempFile(path, content, perm)
 	if err != nil {
 		return "", err
 	}

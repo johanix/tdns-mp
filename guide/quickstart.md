@@ -101,10 +101,12 @@ The interview asks for:
   besides the agent and the internal address. Optional;
   `-` gives none. A signer without port 53 reaches the
   public only through them. Refused: the agent's or the
-  signer's own address (the internal IP on the agent's
+  signer's own address (an address of this host, the
+  internal or the public IP or loopback, on the agent's
   or the signer's DNS port), and an address of the other
-  family than the internal IP's, as the signer listens
-  on that family only.
+  family than the internal IP's: the signer listens on
+  that family's wildcard, and `::` takes IPv4 on some
+  platforms only.
 
 It then shows the port layout (the defaults below, with
 53 for the signer only if you said yes):

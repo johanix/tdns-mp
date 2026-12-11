@@ -74,7 +74,8 @@ func runInterview(p *Prompter, current CoordinatedValues, l fsLayout) (Coordinat
 		if current.Auditor.Identity != "" {
 			// configure neither writes nor removes it, and reads it
 			// back: the next run offers the auditor again.
-			fmt.Fprintf(p.Out, "  note: %s stays on disk, unchanged and no longer checked against the port layout; remove it to drop the auditor for good, or the next run offers it again\n", l.mpauditor())
+			fmt.Fprintf(p.Out, "  note: %s, %s and the auditor entry in %s stay on disk, unchanged; the auditor config is no longer checked against the port layout. Remove the auditor config to drop the auditor for good, or the next run offers it again\n",
+				l.mpauditor(), l.accessFile(l.mpauditor()), l.mpcli())
 		}
 	}
 
@@ -287,28 +288,55 @@ func hostPortAddr(host string, port int) string {
 // secondaryError says why addr, a downstream secondary as secondaryAddr
 // gives it, cannot be one of the signer that cv configures, or returns nil.
 // The signer's DNS service listens on the wildcard of the internal IP's
-// address family only (makeRenderCtx), so a secondary of the other family
-// could not transfer the zones from it. The agent's NOTIFY address and the
-// signer's own are no downstream secondaries: configure notifies the agent
-// itself, and a signer that notified itself would serve no one.
+// address family (makeRenderCtx). An IPv4 wildcard never takes IPv6; an
+// IPv6 one takes IPv4 on some platforms only (not on OpenBSD), so a
+// secondary of the other family may not be able to transfer the zones.
+// The agent's NOTIFY address and the signer's own are no downstream
+// secondaries: configure notifies the agent itself, and a signer that
+// notified itself would serve no one. Both bind the wildcard, so their
+// DNS port at any address of this host (the internal IP, the public IP,
+// loopback) is either of them.
 func secondaryError(addr string, cv CoordinatedValues) error {
 	internal := canonicalIP(OrDefault(cv.Global.InternalIP, defaultInternalIP))
 	ports := cv.Ports.withDefaults()
-	if isIPv6(hostOnly(addr)) != isIPv6(internal) {
-		family, wildcard, other := "IPv4", "0.0.0.0", "IPv6"
+	host := hostOnly(addr)
+	if isIPv6(host) != isIPv6(internal) {
 		if isIPv6(internal) {
-			family, wildcard, other = "IPv6", "::", "IPv4"
+			return fmt.Errorf("downstream secondary %s is IPv4, but tdns-mpsigner listens on ::, the wildcard of the internal IP %s, which takes IPv4 on some platforms only: give the secondary's IPv6 address, or an IPv4 internal IP", addr, internal)
 		}
-		return fmt.Errorf("downstream secondary %s is %s, but tdns-mpsigner listens on %s, %s only (the family of the internal IP %s): the secondary could not transfer the zones from it", addr, other, wildcard, family, internal)
+		return fmt.Errorf("downstream secondary %s is IPv6, but tdns-mpsigner listens on 0.0.0.0, the wildcard of the internal IP %s, which takes no IPv6: give the secondary's IPv4 address, or an IPv6 internal IP", addr, internal)
 	}
+	if !thisHostAddr(host, cv) {
+		return nil
+	}
+	_, portStr, _ := net.SplitHostPort(addr)
+	port, _ := strconv.Atoi(portStr)
 	switch {
-	case addr == hostPortAddr(internal, ports.AgentDns):
-		return fmt.Errorf("downstream secondary %s is tdns-mpagent's DNS address (internal IP, agent DNS port), which the signer notifies already; a secondary is another nameserver", addr)
-	case addr == hostPortAddr(internal, ports.SignerDns),
-		ports.SignerPort53 && addr == hostPortAddr(internal, signerDns53Port):
-		return fmt.Errorf("downstream secondary %s is tdns-mpsigner's own DNS address (internal IP, signer DNS port); a secondary is another nameserver", addr)
+	case port == ports.AgentDns:
+		return fmt.Errorf("downstream secondary %s is tdns-mpagent's DNS address (this host, agent DNS port %d), which the signer notifies already; a secondary is another nameserver", addr, port)
+	case port == ports.SignerDns, ports.SignerPort53 && port == signerDns53Port:
+		return fmt.Errorf("downstream secondary %s is tdns-mpsigner's own DNS address (this host, signer DNS port %d); a secondary is another nameserver", addr, port)
 	}
 	return nil
+}
+
+// thisHostAddr says whether host, an IP address, is one the roles of cv
+// listen on through their wildcard: the internal IP, the public IP, a
+// loopback or the unspecified address.
+func thisHostAddr(host string, cv CoordinatedValues) bool {
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() {
+		return true
+	}
+	for _, own := range []string{OrDefault(cv.Global.InternalIP, defaultInternalIP), cv.Global.PublicIP} {
+		if o := net.ParseIP(own); o != nil && o.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // secondariesError is secondaryError for the first of cv's secondaries
@@ -407,7 +435,9 @@ func ipLiteral(s string) error {
 // publicIP accepts an IP address that peers and a tdns-mpcli on another
 // host can reach this provider at: not loopback (all of 127.0.0.0/8, ::1),
 // not unspecified (0.0.0.0, ::), not multicast, not link-local, not the
-// limited broadcast address. Private addresses (RFC 1918, IPv6 ULA) are
+// limited broadcast address, nor in 0.0.0.0/8 ("this network") or
+// 240.0.0.0/4 (reserved), nor IPv4-compatible IPv6 (::a.b.c.d, deprecated).
+// Private addresses (RFC 1918, IPv6 ULA) are
 // accepted, so a stack can be tried out on a local network.
 func publicIP(s string) error {
 	if err := ipLiteral(s); err != nil {
@@ -426,6 +456,12 @@ func publicIP(s string) error {
 		why = "a link-local address"
 	case ip.Equal(net.IPv4bcast):
 		why = "the broadcast address"
+	case ip.To4() != nil && ip.To4()[0] == 0:
+		why = `in 0.0.0.0/8, "this network"`
+	case ip.To4() != nil && ip.To4()[0] >= 240:
+		why = "in 240.0.0.0/4, which is reserved"
+	case ip.To4() == nil && ip[:12].Equal(net.IPv6unspecified[:12]):
+		why = "an IPv4-compatible IPv6 address, which is deprecated (RFC 4291)"
 	default:
 		return nil
 	}
