@@ -504,7 +504,8 @@ func TestALowerZoneNSTTLLaterShortensNoNSWait(t *testing.T) {
 	}
 }
 
-// So too the DS wait: its DNSKEY goes only after a look past the TTLs.
+// So too the DS wait: its DNSKEY goes only after a look past the DS TTL, and the
+// status says so, the DNSKEY TTL having no part in it (plan item 22).
 func TestAnOldLookDoesNotEndTheDSWaitWhileTheLooksFail(t *testing.T) {
 	r := newLeaverRig(t, "oldlookds.remove.example.", "agent")
 	r.toDSStep()
@@ -523,6 +524,9 @@ func TestAnOldLookDoesNotEndTheDSWaitWhileTheLooksFail(t *testing.T) {
 	r.next()
 	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
 		t.Fatalf("its DNSKEY went by a look from before the wait's end: %v", r.withdrawals)
+	}
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until a look at the parent after the DS TTL") || strings.Contains(line, "DNSKEY") {
+		t.Errorf("the status: %q", line)
 	}
 	r.parentErr = nil
 	r.served(gone)

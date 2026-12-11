@@ -1105,7 +1105,7 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 		return removalWaitSaid(conf, zone, id, "3 (its DS)", said+" until "+removalTime(until))
 	}
 	if seen.at.Before(until) {
-		return removalWaitSaid(conf, zone, id, "3 (its DS)", "until a look at the parent after the DS and DNSKEY TTLs")
+		return removalWaitSaid(conf, zone, id, "3 (its DS)", "until a look at the parent after the DS TTL")
 	}
 	return ""
 }
