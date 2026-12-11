@@ -8378,9 +8378,12 @@ long: |
   --tcp (or where the socket cannot be used), over TCP,
   presenting the client certificate <certs dir>/client.crt
   (made when it is not there, as "tdns-mpcli client init" makes
-  one). A comment beside each baseurl: gives the public IP's
-  URL, for a copy of the file on another host once the public
-  IP reaches the API.
+  one). With an internal IP other than loopback, a comment
+  beside each baseurl: gives the public IP's URL, for a copy of
+  the file on another host once the public IP reaches the API;
+  with the default 127.0.0.1, no other host reaches the APIs.
+  The internal IP is one address of this host: 0.0.0.0 and ::
+  are refused.
   
   Safe to re-run: existing values become the prompt defaults,
   and existing keys, certificates and the example zone file
