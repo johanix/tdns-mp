@@ -61,8 +61,9 @@ The interview asks for:
 - **Keys directory** (default `/etc/tdns/keys`).
 - **Certs directory** (default `/etc/tdns/certs`).
 - **Public IP** — advertised to peers, in the TLS certs
-  and in the example zone, and the address a tdns-mpcli
-  on another host uses (see "Network access" below). It
+  and in the example zone, and, with an internal IP other
+  than loopback, the address a tdns-mpcli on another host
+  uses (see "Network access" below). It
   must be an address others can reach: loopback
   (`127.0.0.0/8`, `::1`), unspecified, multicast,
   link-local and reserved addresses are refused; a
@@ -75,15 +76,18 @@ The interview asks for:
   APIs (the CLI entries' `baseurl:`) and the address the
   roles dial each other on.
   Use `127.0.0.1` for single-host; on AWS / multi-host
-  use the local interface address.
+  use the local interface address. It is one address of
+  this host: `0.0.0.0` and `::` are refused, and either
+  one in the configs is not offered as the default.
 - **Agent identity**, **signer identity**, **combiner
   identity** — the FQDNs from the prerequisites.
 - **Auditor?** — yes/no; if yes, auditor identity. A
   no on a re-run leaves an existing
-  `tdns-mpauditor.yaml`, its access file and the auditor
-  entry in `tdns-mpcli.yaml` on disk as they are: remove
-  the auditor config to drop the auditor for good, or
-  the next run offers it again.
+  `tdns-mpauditor.yaml` on disk as it is, and so its
+  access file and the auditor entry in `tdns-mpcli.yaml`
+  if they are there; the note says which. Remove the
+  auditor config to drop the auditor for good, or the
+  next run offers it again.
 - **Agent identity zone NS records** and **NOTIFY
   targets** for the secondaries that will hold it. Both
   optional; Enter keeps the default shown, `-` gives
@@ -103,10 +107,10 @@ The interview asks for:
   of the `mpzone` template in `tdns-mpsigner.yaml`,
   besides the agent and the internal address. Optional;
   `-` gives none. A signer without port 53 reaches the
-  public only through them. Refused: the agent's or the
-  signer's own address (an address of this host, the
-  internal or the public IP or loopback, on the agent's
-  or the signer's DNS port), and an address of the other
+  public only through them. Refused: an address of this
+  host (the internal or the public IP, or loopback) on
+  the DNS port of the agent, the signer, the combiner or,
+  with an auditor, the auditor, and an address of the other
   family than the internal IP's: the signer listens on
   that family's wildcard, and `::` takes IPv4 on some
   platforms only.
@@ -181,9 +185,11 @@ edit afterwards, or keep it out of configure's way.
 
 ### Network access
 
-configure sets up everything a tdns-mpcli on another
-host needs to reach the daemons' management APIs over
-TCP, and leaves it switched off.
+configure sets up what tdns-mpcli needs to reach the
+daemons' management APIs over TCP, and leaves it
+switched off. On another host, that takes an internal IP
+other than loopback: with the default `127.0.0.1`, only
+tdns-mpcli on this host reaches the APIs.
 
 Each entry in `tdns-mpcli.yaml` names its role, its
 daemon's config and its API over TCP:

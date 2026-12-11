@@ -74,8 +74,9 @@ management API listens on, the internal IP) and the
 pin of its API certificate (`pins:`). With an internal
 IP other than loopback, a comment beside `baseurl:`
 gives the public IP's URL, for a tdns-mpcli on another
-host; with the default `127.0.0.1`, no other host
-reaches the APIs. As root on this host tdns-mpcli uses
+host (left out when the public IP is the internal IP);
+with the default `127.0.0.1`, no other host reaches the
+APIs. As root on this host tdns-mpcli uses
 each daemon's local admin socket.
 
 Network access to the management APIs is set up but
