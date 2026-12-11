@@ -39,19 +39,11 @@ func (l fsLayout) exampleZoneFile() string {
 	return filepath.Join(l.ZoneDir, exampleZone+"zone")
 }
 
-var (
-	pathMpagent    = defaultLayout.mpagent()
-	pathMpsigner   = defaultLayout.mpsigner()
-	pathMpcombiner = defaultLayout.mpcombiner()
-	pathMpauditor  = defaultLayout.mpauditor()
-	pathMpcli      = defaultLayout.mpcli()
-)
-
-// allConfigPaths returns the config file paths in a stable order
+// configPaths returns the config file paths in a stable order
 // (agent, signer, combiner, auditor, mpcli). Iteration order
 // matters for deterministic diff output. The auditor file is
 // always listed; whether content is rendered for it depends on
 // whether the operator opted in (AuditorValues.Identity != "").
-func allConfigPaths() []string {
-	return []string{pathMpagent, pathMpsigner, pathMpcombiner, pathMpauditor, pathMpcli}
+func (l fsLayout) configPaths() []string {
+	return []string{l.mpagent(), l.mpsigner(), l.mpcombiner(), l.mpauditor(), l.mpcli()}
 }

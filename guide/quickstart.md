@@ -87,26 +87,26 @@ and, once you confirm:
 
 1. Generates any missing JOSE keypairs (one per role,
    used to secure the CHUNK transport).
-2. Generates any missing TLS certs and keys (one per
-   role, used by the management API).
-3. Generates API keys.
-4. Writes YAML configs under `/etc/tdns/`:
+2. Generates any missing TLS certificates (one per role,
+   for the management API's TCP address and the agent's
+   and auditor's sync API).
+3. Writes YAML configs under `/etc/tdns/`:
    `tdns-mpagent.yaml`, `tdns-mpcombiner.yaml`,
    `tdns-mpsigner.yaml`, `tdns-mpcli.yaml` and, with an
    auditor, `tdns-mpauditor.yaml`. `tdns-mpcli.yaml` is
    written only when it does not exist yet; after that,
    `tdns-mpcli config add` and `config update` maintain
    it.
-5. Writes the example zone file
+4. Writes the example zone file
    `/etc/tdns/zones/mptest.example.zone` if it does not
    exist. Its HSYNC3 records name your agent (and
    auditor); its HSYNCPARAM makes this provider the only
    server and signer. The provider label is derived from
    the agent identity: `alpha` for
    `agent.alpha.example.`.
-6. Pings any already-running daemons before overwriting
-   their config, so you do not get blindsided by a
-   restart-on-edit.
+5. Pings any already-running daemons on their local
+   admin sockets before overwriting their config, so you
+   do not get blindsided by a restart-on-edit.
 
 Re-runs are safe: existing values become the prompt
 defaults, existing key material and the example zone
@@ -129,11 +129,17 @@ peers are reachable.
 
 ## 4. Verify
 
+tdns-mpcli reaches each daemon over the local admin
+socket its config names (by default
+`/var/run/tdns/<config path>.sock`), with no API key and
+no certificate. The socket is root's: run tdns-mpcli as
+root on this host, as the `#` prompts below do.
+
 The management APIs respond:
 
 ```
-$ tdns-mpcli combiner ping
-TLS pong from tdns-mpcombiner @ <hostname>: pings: 1, pongs: 1, uptime: 0m16s, ...
+# tdns-mpcli combiner ping
+pong (/var/run/tdns/etc_tdns_tdns-mpcombiner.yaml.sock) from tdns-mpcombiner @ <hostname>: pings: 1, pongs: 1, uptime: 0m16s, ...
 ```
 
 and the same for `signer`, `agent` and `auditor`.
@@ -142,15 +148,15 @@ Every role has loaded the example zone and read its
 HSYNCPARAM:
 
 ```
-$ tdns-mpcli agent zone mplist
-Zone             Servers  Signers  Auditors  NSmgmt  ParentSync  Suffix  Options
-mptest.example.  alpha    alpha    auditor   owner   owner               [multi-provider on-conflict-db-wins]
+# tdns-mpcli agent zone mplist
+Zone             Serial  Digest            Servers  Signers  Auditors  NoRole  This           NSmgmt  ParentSync  Suffix  Options
+mptest.example.  1       01aa51665cd725b5  alpha    alpha    auditor   (none)  signer,server  owner   owner               [multi-provider on-conflict-db-wins]
 ```
 
 `tdns-mpcli signer zone mplist` additionally shows
 `inline-signing`. The agent serves the zone as the signer
-signed it (the combiner holds serial 1, the signer
-publishes serial 2):
+signed it (the combiner holds serial 1; the signer
+publishes a higher serial of its own, 2 or more):
 
 ```
 $ dig @127.0.0.1 -p 8054 +dnssec +norec mptest.example. SOA
@@ -162,7 +168,7 @@ The agent talks to its combiner and signer over the DNS
 transport:
 
 ```
-$ tdns-mpcli agent peer list
+# tdns-mpcli agent peer list
 Found 3 peer(s) with working keys
 Identity                 Type      Transport  Address                Crypto  State
 combiner.alpha.example.  combiner  DNS        dns://127.0.0.1:8055/  JOSE    OPERATIONAL

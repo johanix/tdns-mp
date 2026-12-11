@@ -86,23 +86,23 @@ type agentSeeds struct {
 }
 
 // readExistingCoordinated populates CoordinatedValues from any
-// existing YAML files on disk. Missing files contribute zero
-// values. Returns an error only for I/O problems or malformed
+// existing YAML files of layout l on disk. Missing files contribute
+// zero values. Returns an error only for I/O problems or malformed
 // YAML — not for missing files.
-func readExistingCoordinated() (CoordinatedValues, error) {
+func readExistingCoordinated(l fsLayout) (CoordinatedValues, error) {
 	var cv CoordinatedValues
 
 	var seeds agentSeeds
-	if err := parseAgentFile(pathMpagent, &cv.Agent, &seeds); err != nil {
+	if err := parseAgentFile(l.mpagent(), &cv.Agent, &seeds); err != nil {
 		return cv, err
 	}
-	if err := parseSignerFile(pathMpsigner, &cv.Signer); err != nil {
+	if err := parseSignerFile(l.mpsigner(), &cv.Signer); err != nil {
 		return cv, err
 	}
-	if err := parseCombinerFile(pathMpcombiner, &cv.Combiner); err != nil {
+	if err := parseCombinerFile(l.mpcombiner(), &cv.Combiner); err != nil {
 		return cv, err
 	}
-	if err := parseAuditorFile(pathMpauditor, &cv.Auditor); err != nil {
+	if err := parseAuditorFile(l.mpauditor(), &cv.Auditor); err != nil {
 		return cv, err
 	}
 

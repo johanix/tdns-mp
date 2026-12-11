@@ -47,14 +47,20 @@ maintain it, and configure leaves it alone.`,
 }
 
 func runConfigureCmd(cmd *cobra.Command, args []string) error {
-	return Run(Spec{
-		Paths: allConfigPaths(),
+	return Run(configureSpec(defaultLayout))
+}
+
+// configureSpec is the configure flow over layout l: defaultLayout for
+// the command, a temporary tree for the tests.
+func configureSpec(l fsLayout) Spec {
+	return Spec{
+		Paths: l.configPaths(),
 		// config add and config update maintain it once it exists:
 		// replacing it would undo what they wrote.
-		CreateOnly: []string{pathMpcli},
+		CreateOnly: []string{l.mpcli()},
 
 		ReadExisting: func() (any, error) {
-			return readExistingCoordinated()
+			return readExistingCoordinated(l)
 		},
 
 		RunInterview: func(p *Prompter, seed any) (any, error) {
@@ -62,31 +68,31 @@ func runConfigureCmd(cmd *cobra.Command, args []string) error {
 		},
 
 		RenderAll: func(state any) (map[string]string, error) {
-			return renderAll(state.(CoordinatedValues))
+			return renderAllIn(state.(CoordinatedValues), l)
 		},
 
 		LiveTargets: func(state any) []LiveTarget {
-			return liveTargetsFor(state.(CoordinatedValues))
+			return liveTargetsFor(state.(CoordinatedValues), l)
 		},
 
 		GenerateMaterial: func(state any) error {
-			return generateMissingMaterial(state.(CoordinatedValues), defaultLayout)
+			return generateMissingMaterial(state.(CoordinatedValues), l)
 		},
-	})
+	}
 }
 
 // liveTargetsFor lists the daemons whose configs the flow may
 // replace, for the live-server gate. mpcli itself is not a server.
 // Each is probed on the local admin socket its config on disk names
 // (the running daemon's), so the paths are the configs themselves.
-func liveTargetsFor(cv CoordinatedValues) []LiveTarget {
+func liveTargetsFor(cv CoordinatedValues, l fsLayout) []LiveTarget {
 	targets := []LiveTarget{
-		{Role: "mpagent", Path: pathMpagent},
-		{Role: "mpsigner", Path: pathMpsigner},
-		{Role: "mpcombiner", Path: pathMpcombiner},
+		{Role: "mpagent", Path: l.mpagent()},
+		{Role: "mpsigner", Path: l.mpsigner()},
+		{Role: "mpcombiner", Path: l.mpcombiner()},
 	}
 	if cv.Auditor.Identity != "" {
-		targets = append(targets, LiveTarget{Role: "mpauditor", Path: pathMpauditor})
+		targets = append(targets, LiveTarget{Role: "mpauditor", Path: l.mpauditor()})
 	}
 	return targets
 }

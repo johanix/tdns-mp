@@ -248,13 +248,8 @@ func makeRenderCtx(cv CoordinatedValues, l fsLayout) renderCtx {
 	}
 }
 
-// renderAll produces the rendered YAML for each config file,
-// keyed by its filesystem path.
-func renderAll(cv CoordinatedValues) (map[string]string, error) {
-	return renderAllIn(cv, defaultLayout)
-}
-
-// renderAllIn is renderAll for an explicit layout.
+// renderAllIn produces the rendered YAML for each config file of
+// layout l, keyed by its filesystem path.
 func renderAllIn(cv CoordinatedValues, l fsLayout) (map[string]string, error) {
 	// The example zone is written only when absent, with the label the agent
 	// identity gives. Refuse a label tdns would refuse here, before the

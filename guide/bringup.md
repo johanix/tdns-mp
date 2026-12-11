@@ -36,7 +36,7 @@ problems compound.
 ## Phase 1 — One Provider Stands Alone
 
 Goal: combiner, signer and agent are running on this
-host, with TLS, JOSE keys and API keys generated, the
+host, with JOSE keys and TLS certificates generated, the
 three roles can talk to each other, and the example zone
 `mptest.example.` flows from the combiner through the
 signer to the agent.
@@ -56,9 +56,9 @@ tdns-mpsigner, tdns-mpagent, tdns-mpcli}.yaml` (plus
 `tdns-mpauditor.yaml` if you asked for an auditor;
 `tdns-mpcli.yaml` only if it is not there yet) and
 the example zone file
-`/etc/tdns/zones/mptest.example.zone`, generates JOSE
-keypairs and TLS certs that are missing, and assigns API
-keys. See [Quickstart](quickstart.md) for details.
+`/etc/tdns/zones/mptest.example.zone`, and generates the
+JOSE keypairs and TLS certificates that are missing. See
+[Quickstart](quickstart.md) for details.
 
 ### 1.2 Start the daemons
 
@@ -73,17 +73,19 @@ peers are reachable.
 
 ### 1.3 Verification gate
 
-Each daemon responds to a management `ping`:
+Each daemon responds to a management `ping` over the
+local admin socket its config names. The socket is
+root's: run tdns-mpcli as root on this host.
 
 ```
-$ tdns-mpcli combiner ping
-TLS pong from tdns-mpcombiner @ <hostname>: pings: 1, pongs: 1, uptime: 0m16s, ...
+# tdns-mpcli combiner ping
+pong (/var/run/tdns/etc_tdns_tdns-mpcombiner.yaml.sock) from tdns-mpcombiner @ <hostname>: pings: 1, pongs: 1, uptime: 0m16s, ...
 
-$ tdns-mpcli signer ping
-TLS pong from tdns-mpsigner @ <hostname>: pings: 1, pongs: 1, uptime: 0m17s, ...
+# tdns-mpcli signer ping
+pong (/var/run/tdns/etc_tdns_tdns-mpsigner.yaml.sock) from tdns-mpsigner @ <hostname>: pings: 1, pongs: 1, uptime: 0m17s, ...
 
-$ tdns-mpcli agent ping
-TLS pong from tdns-mpagent @ <hostname>: pings: 1, pongs: 1, uptime: 0m17s, ...
+# tdns-mpcli agent ping
+pong (/var/run/tdns/etc_tdns_tdns-mpagent.yaml.sock) from tdns-mpagent @ <hostname>: pings: 1, pongs: 1, uptime: 0m17s, ...
 ```
 
 Every role has loaded the example zone, and the signer
@@ -97,7 +99,7 @@ $ tdns-mpcli signer zone list
 mptest.example.  secondary  ready  false  false  [inline-signing multi-provider on-conflict-db-wins]
 
 $ tdns-mpcli agent zone list
-agent.alpha.example.  primary    ready  false  false  [allow-updates automatic-zone online-signing]
+agent.alpha.example.  primary    ready  false  false  [allow-updates automatic-zone online-signing parentsync]
 mptest.example.       secondary  ready  false  false  [multi-provider on-conflict-db-wins]
 ```
 
@@ -151,8 +153,8 @@ If a peer is stuck in NEEDED or UNKNOWN:
 
 - Check the JOSE pubkey file paths in each config —
   they must reference the *other* role's pubkey.
-- Check the API key in each config — mpcli needs to
-  know the right one to call each daemon.
+- Check the peer addresses in each config — each must
+  be an address the other role's `listeners:` bind.
 - See [Operation and Debugging §2.3](operation-and-debugging.md#23-reset-a-stuck-peer)
   for `peer reset`.
 
@@ -229,7 +231,7 @@ $ tdns-mpcli signer zone list
 example.com.  secondary  ready  false  false  [inline-signing multi-provider on-conflict-db-wins]
 
 $ tdns-mpcli agent zone list
-agent.alpha.example.  primary    ready  false  false  [allow-updates automatic-zone online-signing]
+agent.alpha.example.  primary    ready  false  false  [allow-updates automatic-zone online-signing parentsync]
 example.com.          secondary  ready  false  false  [multi-provider on-conflict-db-wins]
 ```
 
