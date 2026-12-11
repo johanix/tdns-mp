@@ -103,10 +103,17 @@ func reportAccessFiles(cv CoordinatedValues, l fsLayout, w io.Writer) {
 				path, clientCert, d.name)
 		case accessLacking:
 			// A file without a clients: line (an empty one) gets the
-			// block, one with it the entry to add under it.
-			add := "add under clients:"
-			if !hasClientsKey(path) {
+			// block, one with a block list (or none yet) the entry to add
+			// under it, and one with clients: ~ or [ ] what to write
+			// instead: an entry added under that line does not load.
+			var add string
+			switch clientsKeyForm(path) {
+			case clientsAbsent:
 				add = "add the clients: block:\nclients:"
+			case clientsBlock:
+				add = "add under clients:, at the indentation of any\nentries there:"
+			default:
+				add = "write its clients: as a block list (keeping any\nentries it has), with:\nclients:"
 			}
 			fmt.Fprintf(w, "\n%s is left as it is, and has\nno client with the pin of %s.\nFor network access, %s\n   - name: %s\n     pin: %s\n     role: %s\nthen run tdns-mpcli %s config reload, and check with\n   tdns-mpcli --tcp %s ping\n",
 				path, clientCert, add, accessClientName, pin, accessClientRole, d.name, d.name)
@@ -134,38 +141,83 @@ func reportAccessFiles(cv CoordinatedValues, l fsLayout, w io.Writer) {
 	if public == internal {
 		return
 	}
-	// baseurl: names the API's listen address, a wildcard as the loopback
-	// address of its family (apiHost).
-	host := apiHost(internal)
-	listen := internal
-	ip := net.ParseIP(internal)
-	if ip != nil && ip.IsUnspecified() {
-		listen = internal + " (every address of this host)"
-	}
-	fmt.Fprintf(w, "\nThe management APIs listen on %s, which the CLI entries'\nbaseurl: names: as root on this host tdns-mpcli uses the local\nadmin socket, and --tcp reaches the APIs at %s.\n", listen, host)
-	switch {
+	// baseurl: names the API's listen address. The interview takes no
+	// unspecified internal IP (internalIP).
+	fmt.Fprintf(w, "\nThe management APIs listen on %s, which the CLI entries'\nbaseurl: names: as root on this host tdns-mpcli uses the local\nadmin socket, and --tcp reaches the APIs at %s.\n", internal, internal)
+	switch ip := net.ParseIP(internal); {
 	case ip != nil && ip.IsLoopback():
 		fmt.Fprintf(w, "tdns-mpcli on another host cannot reach them at %s. For\nthat, re-run configure with an internal IP that %s\nreaches.\n", public, public)
-	case ip != nil && ip.IsUnspecified():
-		fmt.Fprintf(w, "tdns-mpcli on another host uses the public IP %s, on\nthe same ports: behind a NAT, forward each API port to this host.\n", public)
 	default:
 		fmt.Fprintf(w, "tdns-mpcli on another host uses the public IP %s, on\nthe same ports, once it reaches %s: behind a NAT, forward\neach API port to it. On a host that has %s itself,\nre-run configure with it as the internal IP: configure renders\nthe daemons' configs anew on every run, so an address added to\napiserver.addresses by hand is gone after the next run.\n", public, internal, public)
 	}
 }
 
-// hasClientsKey says whether the access file at path, which loads, has a
-// top-level clients: key (with or without entries under it).
-func hasClientsKey(path string) bool {
+// clientsForm is the form of an access file's top-level clients: key.
+type clientsForm int
+
+const (
+	clientsAbsent clientsForm = iota // no clients: key
+	clientsBlock                     // a block list, or no value yet ("clients:")
+	clientsOther                     // a flow list or an explicit null: [ ], ~, null
+)
+
+// clientsKeyForm is the form of the clients: key of the access file at
+// path, which loads. Under "clients:" with a block list or with no value,
+// an entry can be added; under "clients: [ ]" or "clients: ~" it cannot.
+func clientsKeyForm(path string) clientsForm {
 	data, err := os.ReadFile(path)
+	if err != nil {
+		return clientsAbsent
+	}
+	var doc yaml.Node
+	if yaml.Unmarshal(data, &doc) != nil || len(doc.Content) == 0 {
+		return clientsAbsent
+	}
+	m := doc.Content[0]
+	if m.Kind != yaml.MappingNode {
+		return clientsAbsent
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value != "clients" {
+			continue
+		}
+		v := m.Content[i+1]
+		switch {
+		case v.Kind == yaml.SequenceNode && v.Style&yaml.FlowStyle == 0:
+			return clientsBlock
+		case v.Kind == yaml.ScalarNode && v.Tag == "!!null" && v.Value == "":
+			return clientsBlock
+		}
+		return clientsOther
+	}
+	return clientsAbsent
+}
+
+// readCliConf reads body, a tdns-mpcli.yaml, as tdns-mpcli reads it: with
+// viper, whose keys are case-insensitive.
+func readCliConf(body string) (tdnscli.CliConf, error) {
+	var have tdnscli.CliConf
+	v := viper.New()
+	v.SetConfigType("yaml")
+	err := v.ReadConfig(strings.NewReader(body))
+	if err == nil {
+		err = v.Unmarshal(&have)
+	}
+	return have, err
+}
+
+// cliHasEntry says whether the CLI config at path is there, reads, and
+// has an entry named name.
+func cliHasEntry(path, name string) bool {
+	body, err := ReadFileIfExists(path)
+	if err != nil || body == "" {
+		return false
+	}
+	have, err := readCliConf(body)
 	if err != nil {
 		return false
 	}
-	var m map[string]any
-	if yaml.Unmarshal(data, &m) != nil {
-		return false
-	}
-	_, ok := m["clients"]
-	return ok
+	return slices.ContainsFunc(have.ApiServers, func(e tdnscli.ApiDetails) bool { return e.Name == name })
 }
 
 // reportCliConfig says what tdns-mpcli.yaml, which configure leaves as it
@@ -177,15 +229,8 @@ func reportCliConfig(cv CoordinatedValues, l fsLayout, w io.Writer) {
 	if err != nil || body == "" {
 		return
 	}
-	// Read as tdns-mpcli reads it: viper, whose keys are case-insensitive.
-	var have tdnscli.CliConf
 	var lines []string
-	v := viper.New()
-	v.SetConfigType("yaml")
-	err = v.ReadConfig(strings.NewReader(body))
-	if err == nil {
-		err = v.Unmarshal(&have)
-	}
+	have, err := readCliConf(body)
 	if err != nil {
 		lines = append(lines, fmt.Sprintf("   (it does not read as YAML: %v)", err))
 	}

@@ -332,6 +332,12 @@ func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
 	if err := os.WriteFile(agentAccess, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// And one of the auditor's with clients: [ ]: no entry can be added
+	// under that line.
+	auditorAccess := l.accessFile(l.mpauditor())
+	if err := os.WriteFile(auditorAccess, []byte("clients: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	answers := []string{
 		filepath.Join(root, "keys"), filepath.Join(root, "certs"),
 		"203.0.113.5", "", // public IP, internal IP
@@ -362,7 +368,7 @@ func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
 		t.Fatalf("no notice for the CLI config left as it is:\n%s", out)
 	}
 	wantAccess := signerAccess + " is left as it is, and has\nno client with the pin of " + clientCert +
-		".\nFor network access, add under clients:\n   - name: operator\n     pin: " + spkiPin(t, clientCert) +
+		".\nFor network access, add under clients:, at the indentation of any\nentries there:\n   - name: operator\n     pin: " + spkiPin(t, clientCert) +
 		"\n     role: read-write\nthen run tdns-mpcli signer config reload, and check with\n   tdns-mpcli --tcp signer ping\n"
 	if !strings.Contains(out, wantAccess) {
 		t.Errorf("no notice for the access file that lacks the client:\nwant %s\nin\n%s", wantAccess, out)
@@ -372,6 +378,12 @@ func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
 		"\n     role: read-write\nthen run tdns-mpcli agent config reload"
 	if !strings.Contains(out, wantEmpty) {
 		t.Errorf("no notice for the empty access file:\nwant %s\nin\n%s", wantEmpty, out)
+	}
+	wantFlow := auditorAccess + " is left as it is, and has\nno client with the pin of " + clientCert +
+		".\nFor network access, write its clients: as a block list (keeping any\nentries it has), with:\nclients:\n   - name: operator\n     pin: " + spkiPin(t, clientCert) +
+		"\n     role: read-write\nthen run tdns-mpcli auditor config reload"
+	if !strings.Contains(out, wantFlow) {
+		t.Errorf("no notice for the access file with clients: []:\nwant %s\nin\n%s", wantFlow, out)
 	}
 	if strings.Contains(out, "     signer    "+signerAccess) {
 		t.Errorf("the access file without the client is in the list to uncomment:\n%s", out)
@@ -538,7 +550,7 @@ func TestMissingClientPairIsMadeOnARerunWithNoChanges(t *testing.T) {
 	}
 	for _, cfg := range []string{l.mpsigner(), l.mpcombiner(), l.mpagent(), l.mpauditor()} {
 		want := l.accessFile(cfg) + " is left as it is, and has\nno client with the pin of " + clientCert +
-			".\nFor network access, add under clients:\n   - name: operator\n     pin: " + newPin + "\n"
+			".\nFor network access, add under clients:, at the indentation of any\nentries there:\n   - name: operator\n     pin: " + newPin + "\n"
 		if !strings.Contains(out, want) {
 			t.Errorf("the report does not say what %s needs:\n%s", l.accessFile(cfg), out)
 		}
@@ -595,48 +607,98 @@ func TestABadClientPairIsRefusedBeforeThePreview(t *testing.T) {
 	}
 }
 
-// With a wildcard internal IP the report names the address baseurl: has,
-// the loopback address of its family, not the wildcard.
-func TestReportNamesTheBaseurlHostForAWildcard(t *testing.T) {
-	certPEM, keyPEM := selfSignedPEM(t)
-	for _, tc := range []struct{ internal, host string }{
-		{"0.0.0.0", "127.0.0.1"},
-		{"::", "::1"},
+// The internal IP is one address of this host: the unspecified address is
+// refused at the prompt, and one in the configs on disk is not offered as
+// the default, which would be refused on every Enter.
+func TestInternalIPRefusesTheUnspecifiedAddress(t *testing.T) {
+	for _, tc := range []struct{ ip, want string }{
+		{"127.0.0.1", ""},
+		{"::1", ""},
+		{"192.0.2.5", ""},
+		{"2001:db8::5", ""},
+		{"0.0.0.0", "unspecified"},
+		{"::", "unspecified"},
+		{"", "required"},
+		{"ns1.example.net", "not an IP literal"},
 	} {
-		t.Run(tc.internal, func(t *testing.T) {
-			root := t.TempDir()
-			l := testLayout(root)
-			cv := testValues(root, tc.internal, "203.0.113.5", false)
-			clientCert, clientKey := clientCertPaths(cv.Global.CertsDir)
-			for _, d := range []string{cv.Global.CertsDir, l.ConfigDir} {
-				if err := os.MkdirAll(d, 0o700); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := os.WriteFile(clientCert, certPEM, 0o644); err != nil {
+		err := internalIP(tc.ip)
+		switch {
+		case tc.want == "" && err != nil:
+			t.Errorf("%q: refused (%v), want it taken", tc.ip, err)
+		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+			t.Errorf("%q: err %v, want a refusal with %q", tc.ip, err, tc.want)
+		}
+	}
+
+	answers := append([]string{"", "", "203.0.113.5",
+		"0.0.0.0", // refused
+		"::",      // refused
+		"",        // the default, 127.0.0.1
+	}, firstRunAnswers[4:]...)
+	answers = append(answers, layoutDefaults...)
+	cv, out, err := interview(t, CoordinatedValues{}, answers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cv.Global.InternalIP != "127.0.0.1" {
+		t.Errorf("internal IP %q, want 127.0.0.1", cv.Global.InternalIP)
+	}
+	if !strings.Contains(out, "invalid: 0.0.0.0 is the unspecified address") || !strings.Contains(out, "invalid: :: is the unspecified address") {
+		t.Errorf("0.0.0.0 and :: are not both refused:\n%s", out)
+	}
+
+	rerun := CoordinatedValues{Global: GlobalValues{PublicIP: "203.0.113.5", InternalIP: "0.0.0.0"}}
+	answers = append([]string{"", "", "", ""}, firstRunAnswers[4:]...)
+	answers = append(answers, layoutDefaults...)
+	if cv, out, err = interview(t, rerun, answers); err != nil {
+		t.Fatal(err)
+	}
+	if cv.Global.InternalIP != "127.0.0.1" || !strings.Contains(out, "not offered as the internal IP: 0.0.0.0 is the unspecified address") {
+		t.Errorf("internal IP %q, want 0.0.0.0 not offered and 127.0.0.1 taken:\n%s", cv.Global.InternalIP, out)
+	}
+}
+
+// An access file that lacks the client is told how to add it by the form
+// of its clients: key, and the advice, followed, gives a file that loads
+// with the client: under a block list (or an empty clients:) the entry at
+// the entries' indentation; clients: [ ] or ~ written as a block list; no
+// clients: at all the block.
+func TestClientsKeyForm(t *testing.T) {
+	const pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	entry := func(indent string) string {
+		return indent + "- name: operator\n" + indent + "  pin: " + pin + "\n" + indent + "  role: read-write\n"
+	}
+	other := "  - name: someone\n    pin: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n    role: read-only\n"
+	for _, tc := range []struct {
+		name, body string
+		want       clientsForm
+		fixed      string // the file with the advice followed
+	}{
+		{"empty file", "", clientsAbsent, "clients:\n" + entry("   ")},
+		{"no clients key", "# nothing yet\n", clientsAbsent, "# nothing yet\nclients:\n" + entry("   ")},
+		{"empty value", "clients:\n#   - name: x\n", clientsBlock, "clients:\n#   - name: x\n" + entry("   ")},
+		{"block list at 2", "clients:\n" + other, clientsBlock, "clients:\n" + other + entry("  ")},
+		{"flow, empty", "clients: []\n", clientsOther, "clients:\n" + entry("   ")},
+		{"tilde", "clients: ~\n", clientsOther, "clients:\n" + entry("   ")},
+		{"null", "clients: null\n", clientsOther, "clients:\n" + entry("   ")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "access.yaml")
+			if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(clientKey, keyPEM, 0o600); err != nil {
-				t.Fatal(err)
+			if got := clientsKeyForm(path); got != tc.want {
+				t.Errorf("form %d, want %d", got, tc.want)
 			}
-			pin := spkiPin(t, clientCert)
-			for _, d := range []struct{ cfg, name string }{
-				{l.mpsigner(), "signer"}, {l.mpcombiner(), "combiner"}, {l.mpagent(), "agent"},
-			} {
-				if err := os.WriteFile(l.accessFile(d.cfg), []byte(renderAccessFile(d.cfg, d.name, pin)), 0o600); err != nil {
-					t.Fatal(err)
-				}
+			if _, err := tdns.ParseAccessFile([]byte(tc.body)); err != nil {
+				t.Fatalf("the file as it is does not load: %v", err)
 			}
-			var out strings.Builder
-			if err := reportNetworkAccess(cv, l, &out); err != nil {
-				t.Fatal(err)
+			af, err := tdns.ParseAccessFile([]byte(tc.fixed))
+			if err != nil {
+				t.Fatalf("followed, the advice gives a file that does not load: %v\n%s", err, tc.fixed)
 			}
-			want := "The management APIs listen on " + tc.internal + " (every address of this host), which the CLI entries'\nbaseurl: names: as root on this host tdns-mpcli uses the local\nadmin socket, and --tcp reaches the APIs at " + tc.host + ".\n"
-			if !strings.Contains(out.String(), want) {
-				t.Errorf("the report lacks %q:\n%s", want, out.String())
-			}
-			if strings.Contains(out.String(), "reaches the APIs at "+tc.internal+".") {
-				t.Errorf("the report names the wildcard as where --tcp reaches the APIs:\n%s", out.String())
+			if !slices.ContainsFunc(af.Clients, func(c tdns.AccessClient) bool { return c.Pin == pin }) {
+				t.Errorf("followed, the advice gives a file without the client:\n%s", tc.fixed)
 			}
 		})
 	}

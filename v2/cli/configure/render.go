@@ -65,7 +65,8 @@ type renderCtx struct {
 	// host reaches them over the local admin socket (tdns does not use it
 	// for an entry whose baseurl: is an address of another host), and with
 	// --tcp over TCP at InternalIP. One on another host uses the public
-	// IP, once it reaches InternalIP (a NAT forward).
+	// IP, once it reaches InternalIP (a NAT forward); none does when
+	// InternalIP is loopback.
 	// *Dial are the intra-component peer addresses each role uses
 	// to talk to the others; InternalIP works for both same-host
 	// (127.0.0.1) and multi-host (private IP) deployments.

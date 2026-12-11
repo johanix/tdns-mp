@@ -43,7 +43,7 @@ func runInterview(p *Prompter, current CoordinatedValues, l fsLayout) (Coordinat
 	fmt.Fprintln(p.Out, "\n=== Global ===")
 	out.Global.KeysDir = p.Ask("keys directory", OrDefault(current.Global.KeysDir, defaultKeysDir), AbsDir)
 	out.Global.CertsDir = p.Ask("certs directory", OrDefault(current.Global.CertsDir, defaultCertsDir), AbsDir)
-	out.Global.PublicIP = askIP(p, "public IP (advertised to peers, in TLS certs and in the example zone; where tdns-mpcli on another host reaches the APIs)",
+	out.Global.PublicIP = askIP(p, "public IP (advertised to peers, in TLS certs and in the example zone; with an internal IP other than loopback, where tdns-mpcli on another host reaches the APIs)",
 		publicIPDefault(current.Global), publicIP)
 	if out.Global.PublicIP == "" {
 		// Only when the input closed: the prompt takes no empty answer.
@@ -54,8 +54,7 @@ func runInterview(p *Prompter, current CoordinatedValues, l fsLayout) (Coordinat
 	// On a same-host deployment 127.0.0.1 is correct; on AWS EC2 / multi-host
 	// setups the operator must supply a private IP that is actually on the
 	// local interface (the public IP often is not).
-	internalSeed := OrDefault(current.Global.InternalIP, defaultInternalIP)
-	out.Global.InternalIP = askIP(p, "internal IP (bind address + inter-role dial target; 127.0.0.1 for single-host)", internalSeed, ipLiteral)
+	out.Global.InternalIP = askIP(p, "internal IP (bind address + inter-role dial target; 127.0.0.1 for single-host)", internalIPDefault(p.Out, current.Global), internalIP)
 
 	fmt.Fprintln(p.Out, "\n=== Identities ===")
 	out.Agent.Identity = p.AskIdentity("agent identity", current.Agent.Identity)
@@ -76,12 +75,20 @@ func runInterview(p *Prompter, current CoordinatedValues, l fsLayout) (Coordinat
 			// configure neither writes nor removes it, and reads it
 			// back: the next run offers the auditor again.
 			// Its access file only when there is one.
-			files := l.mpauditor() + " and"
+			// Its access file and its CLI entry only when they are there.
+			files := []string{l.mpauditor()}
 			if _, err := os.Stat(l.accessFile(l.mpauditor())); err == nil {
-				files = l.mpauditor() + ", " + l.accessFile(l.mpauditor()) + " and"
+				files = append(files, l.accessFile(l.mpauditor()))
 			}
-			fmt.Fprintf(p.Out, "  note: %s the auditor entry in %s stay on disk, unchanged; the auditor config is no longer checked against the port layout. Remove the auditor config to drop the auditor for good, or the next run offers it again\n",
-				files, l.mpcli())
+			if cliHasEntry(l.mpcli(), "auditor") {
+				files = append(files, "the auditor entry in "+l.mpcli())
+			}
+			verb := "stays"
+			if len(files) > 1 {
+				verb = "stay"
+			}
+			fmt.Fprintf(p.Out, "  note: %s %s on disk, unchanged; the auditor config is no longer checked against the port layout. Remove the auditor config to drop the auditor for good, or the next run offers it again\n",
+				joinAnd(files), verb)
 		}
 	}
 
@@ -452,6 +459,44 @@ func ipLiteral(s string) error {
 		return fmt.Errorf("%q is not an IP literal (hostnames not accepted here)", s)
 	}
 	return nil
+}
+
+// internalIP accepts an IP address of this host for the internal IP: not
+// the unspecified address (0.0.0.0, ::). The APIs listen on the internal
+// IP, the roles dial each other on it, and the signer and the combiner
+// allow transfers from it as a single-address prefix: a wildcard is none
+// of these.
+func internalIP(s string) error {
+	if err := ipLiteral(s); err != nil {
+		return err
+	}
+	if net.ParseIP(s).IsUnspecified() {
+		return fmt.Errorf("%s is the unspecified address; the internal IP is one address of this host, which the APIs listen on and the roles dial each other on (127.0.0.1 for single-host)", s)
+	}
+	return nil
+}
+
+// internalIPDefault is the internal IP prompt's default: the configs'
+// internal IP when the prompt takes it, else defaultInternalIP, saying in
+// one line why it dropped the configs' one. Kept as the default, it would
+// be refused on every Enter.
+func internalIPDefault(w io.Writer, g GlobalValues) string {
+	if g.InternalIP == "" {
+		return defaultInternalIP
+	}
+	if err := internalIP(canonicalIP(g.InternalIP)); err != nil {
+		fmt.Fprintf(w, "  not offered as the internal IP: %v\n", err)
+		return defaultInternalIP
+	}
+	return g.InternalIP
+}
+
+// joinAnd joins items as a list in prose: "a", "a and b", "a, b and c".
+func joinAnd(items []string) string {
+	if len(items) <= 1 {
+		return strings.Join(items, "")
+	}
+	return strings.Join(items[:len(items)-1], ", ") + " and " + items[len(items)-1]
 }
 
 // publicIP accepts an IP address that peers and a tdns-mpcli on another

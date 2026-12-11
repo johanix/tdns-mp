@@ -3,8 +3,9 @@
  *
  * mpcli configure subpackage: network access to the management APIs.
  *
- * configure arranges what a tdns-mpcli on another host needs to reach the
- * daemons over TCP:
+ * configure arranges what a tdns-mpcli needs to reach the daemons over TCP
+ * (on another host, only with an internal IP other than loopback, which
+ * the public IP reaches):
  *
  *   - the client certificate tdns-mpcli presents, the tool-neutral pair
  *     <certs dir>/client.{crt,key} that tdns-cli and tdns-mpcli share,

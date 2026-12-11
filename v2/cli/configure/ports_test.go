@@ -493,12 +493,13 @@ func TestDroppingTheAuditorSaysItsConfigStays(t *testing.T) {
 	if cv.Auditor.Identity != "" {
 		t.Errorf("auditor %q, want none after no", cv.Auditor.Identity)
 	}
-	want := "note: " + l.mpauditor() + " and the auditor entry in " + l.mpcli() + " stay on disk"
+	// Neither an access file nor a CLI config: only the auditor config.
+	want := "note: " + l.mpauditor() + " stays on disk"
 	if !strings.Contains(out, want) || !strings.Contains(out, "next run offers it again") {
-		t.Errorf("no word that the auditor config and CLI entry stay:\n%s", out)
+		t.Errorf("no word that the auditor config stays:\n%s", out)
 	}
-	if strings.Contains(out, l.accessFile(l.mpauditor())) {
-		t.Errorf("the note names an access file that is not there:\n%s", out)
+	if strings.Contains(out, l.accessFile(l.mpauditor())) || strings.Contains(out, "auditor entry") {
+		t.Errorf("the note names an access file or a CLI entry that is not there:\n%s", out)
 	}
 	if err := os.MkdirAll(l.ConfigDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -506,11 +507,28 @@ func TestDroppingTheAuditorSaysItsConfigStays(t *testing.T) {
 	if err := os.WriteFile(l.accessFile(l.mpauditor()), []byte("clients:\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A CLI config written before the auditor was added: no auditor entry.
+	cli := "apiservers:\n   - name: signer\n     baseurl: https://127.0.0.1:7053/api/v1\n"
+	if err := os.WriteFile(l.mpcli(), []byte(cli), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	_, out, err = interviewIn(t, l, current, answers)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want = l.mpauditor() + ", " + l.accessFile(l.mpauditor()) + " and the auditor entry in " + l.mpcli() + " stay on disk"
+	want = "note: " + l.mpauditor() + " and " + l.accessFile(l.mpauditor()) + " stay on disk"
+	if !strings.Contains(out, want) || strings.Contains(out, "auditor entry") {
+		t.Errorf("no word that the auditor config and access file stay, or a CLI entry named that is not there:\n%s", out)
+	}
+	cli += "   - name: auditor\n     baseurl: https://127.0.0.1:7056/api/v1\n"
+	if err := os.WriteFile(l.mpcli(), []byte(cli), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, out, err = interviewIn(t, l, current, answers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = "note: " + l.mpauditor() + ", " + l.accessFile(l.mpauditor()) + " and the auditor entry in " + l.mpcli() + " stay on disk"
 	if !strings.Contains(out, want) {
 		t.Errorf("no word that the auditor config, access file and CLI entry stay:\n%s", out)
 	}
@@ -518,7 +536,7 @@ func TestDroppingTheAuditorSaysItsConfigStays(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(out, "stay on disk") {
+	if strings.Contains(out, "on disk, unchanged") {
 		t.Errorf("a run that never had an auditor speaks of its config:\n%s", out)
 	}
 }
