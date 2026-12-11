@@ -58,6 +58,9 @@ func configureSpec(l fsLayout) Spec {
 		// config add and config update maintain it once it exists:
 		// replacing it would undo what they wrote.
 		CreateOnly: []string{l.mpcli()},
+		// Rendered only with an auditor: without one, an auditor
+		// config is neither written nor touched.
+		Optional: []string{l.mpauditor()},
 
 		ReadExisting: func() (any, error) {
 			return readExistingCoordinated(l)

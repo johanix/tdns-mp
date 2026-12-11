@@ -65,6 +65,12 @@ type Spec struct {
 	// (the write checks again, atomically). For a file other tools
 	// maintain once it is there.
 	CreateOnly []string
+
+	// Optional are paths of Paths that RenderAll may leave out of what
+	// it returns: one it leaves out is left as it is (absent stays
+	// absent). For a file of a role the operator did not choose this
+	// run. Any other path RenderAll leaves out is an error.
+	Optional []string
 }
 
 // Run drives the full bootstrap flow.
@@ -124,6 +130,9 @@ func run(spec Spec, w io.Writer, in *bufio.Reader) error {
 	changes := make([]FileChange, 0, len(spec.Paths))
 	for _, path := range spec.Paths {
 		newTxt, ok := rendered[path]
+		if !ok && slices.Contains(spec.Optional, path) {
+			continue
+		}
 		if !ok {
 			return fmt.Errorf("RenderAll did not produce content for %s; a missing-key here would silently clobber the existing file with empty YAML", path)
 		}

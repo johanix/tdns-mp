@@ -134,3 +134,58 @@ func TestCreateFileNeverReplaces(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+// An Optional path that RenderAll leaves out is left as it is, absent or
+// not: the auditor's config when the operator chose no auditor. Any other
+// path left out is still refused.
+func TestOptionalPathLeftOutIsLeftAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		existing *string
+	}{
+		{name: "absent", existing: nil},
+		{name: "present", existing: ptr("auditor: old\n")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			daemon := filepath.Join(dir, "tdns-mpagent.yaml")
+			auditor := filepath.Join(dir, "tdns-mpauditor.yaml")
+			if tc.existing != nil {
+				if err := os.WriteFile(auditor, []byte(*tc.existing), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			spec := Spec{
+				Paths:        []string{daemon, auditor},
+				Optional:     []string{auditor},
+				ReadExisting: func() (any, error) { return nil, nil },
+				RunInterview: func(*Prompter, any) (any, error) { return nil, nil },
+				RenderAll: func(any) (map[string]string, error) {
+					return map[string]string{daemon: "agent: new\n"}, nil
+				},
+			}
+			var out strings.Builder
+			if err := run(spec, &out, bufio.NewReader(strings.NewReader("yes\n"))); err != nil {
+				t.Fatalf("run: %v\n%s", err, out.String())
+			}
+			if got, _ := os.ReadFile(daemon); string(got) != "agent: new\n" {
+				t.Errorf("the daemon config is %q, want it written", got)
+			}
+			got, err := os.ReadFile(auditor)
+			switch {
+			case tc.existing == nil && err == nil:
+				t.Errorf("the left-out auditor config was written: %q", got)
+			case tc.existing != nil && string(got) != *tc.existing:
+				t.Errorf("the left-out auditor config is %q (%v), want it left as it was", got, err)
+			}
+
+			// Without Optional, leaving it out is an error.
+			spec.Optional = nil
+			out.Reset()
+			if err := run(spec, &out, bufio.NewReader(strings.NewReader("yes\n"))); err == nil ||
+				!strings.Contains(err.Error(), "did not produce content") {
+				t.Errorf("run without Optional: err %v, want the missing path refused", err)
+			}
+		})
+	}
+}
