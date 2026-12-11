@@ -72,7 +72,7 @@ func (pl PortLayout) uses(withAuditor bool) []portUse {
 		{"tdns-mpsigner DNS", pl.SignerDns},
 	}
 	if pl.SignerPort53 {
-		u = append(u, portUse{"tdns-mpsigner DNS", signerDns53Port})
+		u = append(u, portUse{"tdns-mpsigner DNS (port 53)", signerDns53Port})
 	}
 	u = append(u,
 		portUse{"tdns-mpsigner management API", pl.SignerApi},

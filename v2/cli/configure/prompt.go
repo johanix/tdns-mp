@@ -32,8 +32,9 @@ type Prompter struct {
 	In  *bufio.Reader
 	Out io.Writer
 
-	// closed is set once a read finds the input closed: every
-	// prompt after it takes its default.
+	// closed is set once a read finds the input closed. From then on
+	// Ask returns "" and AskYesNo its default; a caller that needs
+	// the default from Ask checks for "" (askPort does).
 	closed bool
 }
 

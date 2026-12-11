@@ -141,12 +141,13 @@ func TestSignerDnsPortsReadsPort53(t *testing.T) {
 // NS records name hosts: an address is refused, as it would become the
 // name "1.2.3.4.".
 func TestFqdnListRefusesIPLiterals(t *testing.T) {
-	for _, bad := range []string{"1.2.3.4", "1.2.3.4.", "ns1.example. 192.0.2.1", "2001:db8::1"} {
+	for _, bad := range []string{"1.2.3.4", "1.2.3.4.", "ns1.example. 192.0.2.1", "2001:db8::1",
+		"[2001:db8::1]", "[2001:db8::1].", "fe80::1%en0", "ns1.example:53"} {
 		if err := fqdnList(bad); err == nil {
 			t.Errorf("fqdnList(%q) accepted an IP address", bad)
 		}
 	}
-	for _, good := range []string{"", "ns1.example.", "ns1.example ns2.example.net."} {
+	for _, good := range []string{"", "-", "ns1.example.", "ns1.example ns2.example.net."} {
 		if err := fqdnList(good); err != nil {
 			t.Errorf("fqdnList(%q): %v", good, err)
 		}
@@ -162,6 +163,63 @@ func TestFqdnListRefusesIPLiterals(t *testing.T) {
 	}
 	if len(cv.Agent.LocalNameservers) != 1 || cv.Agent.LocalNameservers[0] != "ns1.alpha.example." {
 		t.Errorf("nameservers %v, want [ns1.alpha.example.]", cv.Agent.LocalNameservers)
+	}
+}
+
+// An earlier configure accepted an address as a nameserver. On the
+// re-run it is not offered as the default (Enter would be refused
+// forever), and "-" clears a default that is left.
+func TestNameserverSeedDropsIPLiterals(t *testing.T) {
+	current := CoordinatedValues{}
+	current.Agent.LocalNameservers = []string{"1.2.3.4.", "ns1.alpha.example.", "[2001:db8::1]."}
+	current.Agent.LocalNotify = []string{"192.0.2.7:53"}
+
+	answers := append([]string{}, firstRunAnswers...) // Enter at NS and NOTIFY
+	cv, out, err := interview(t, current, append(answers, "", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "not offered as nameservers") || !strings.Contains(out, "1.2.3.4.") {
+		t.Errorf("the dropped address is not reported:\n%s", out)
+	}
+	if strings.Contains(out, "is an IP address") {
+		t.Errorf("the default was refused:\n%s", out)
+	}
+	if got := cv.Agent.LocalNameservers; len(got) != 1 || got[0] != "ns1.alpha.example." {
+		t.Errorf("nameservers %v, want [ns1.alpha.example.]", got)
+	}
+	if got := cv.Agent.LocalNotify; len(got) != 1 || got[0] != "192.0.2.7:53" {
+		t.Errorf("notify %v, want the default kept", got)
+	}
+
+	// Only an address: nothing is offered, and Enter gives none.
+	current.Agent.LocalNameservers = []string{"1.2.3.4."}
+	cv, _, err = interview(t, current, append(append([]string{}, firstRunAnswers...), "", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cv.Agent.LocalNameservers) != 0 {
+		t.Errorf("nameservers %v, want none", cv.Agent.LocalNameservers)
+	}
+
+	// "-" clears a default.
+	current.Agent.LocalNameservers = []string{"ns1.alpha.example."}
+	answers = append([]string{}, firstRunAnswers[:8]...)
+	answers = append(answers, "-", "-", "", "")
+	cv, _, err = interview(t, current, answers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cv.Agent.LocalNameservers) != 0 || len(cv.Agent.LocalNotify) != 0 {
+		t.Errorf("nameservers %v notify %v, want none after \"-\"", cv.Agent.LocalNameservers, cv.Agent.LocalNotify)
+	}
+}
+
+// A clash with port 53 names it, not the signer's DNS port twice.
+func TestPort53ClashIsLabelled(t *testing.T) {
+	err := PortLayout{SignerDns: 53, SignerPort53: true}.withDefaults().check(false)
+	if err == nil || !strings.Contains(err.Error(), "tdns-mpsigner DNS and tdns-mpsigner DNS (port 53)") {
+		t.Errorf("err %v", err)
 	}
 }
 

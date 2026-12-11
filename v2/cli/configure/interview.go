@@ -15,6 +15,7 @@ package configure
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"strings"
 
@@ -69,11 +70,13 @@ func runInterview(p *Prompter, current CoordinatedValues) (CoordinatedValues, er
 	// zone's published NS RDATA and the downstream secondaries it
 	// NOTIFYs. Both are optional and can be edited later in the YAML.
 	fmt.Fprintln(p.Out, "\n=== Agent auto-zone ===")
-	nsSeed := strings.Join(current.Agent.LocalNameservers, " ")
-	nsAns := p.Ask("nameservers for agent zone (FQDNs published as NS records; whitespace-separated, blank ok)", nsSeed, fqdnList)
+	// Enter keeps the default, so "-" is how to say "none" when there
+	// is one.
+	nsSeed := strings.Join(hostNamesOnly(p.Out, current.Agent.LocalNameservers), " ")
+	nsAns := p.Ask(`nameservers for agent zone (host names published as NS records; whitespace-separated; "-" for none)`, nsSeed, fqdnList)
 	out.Agent.LocalNameservers = parseFqdnList(nsAns)
 	notifySeed := strings.Join(current.Agent.LocalNotify, " ")
-	notifyAns := p.Ask("notify addresses for agent zone (host:port of downstream secondaries; whitespace-separated, blank ok)", notifySeed, hostPortList)
+	notifyAns := p.Ask(`notify addresses for agent zone (host:port of downstream secondaries; whitespace-separated; "-" for none)`, notifySeed, hostPortList)
 	out.Agent.LocalNotify = parseHostPortList(notifyAns)
 
 	withAuditor := out.Auditor.Identity != ""
@@ -97,29 +100,79 @@ func runInterview(p *Prompter, current CoordinatedValues) (CoordinatedValues, er
 	return out, nil
 }
 
-// fqdnList accepts whitespace-separated FQDN-like tokens. Empty is
-// allowed. Each token must look like a domain name and not be an IP
-// address literal; a trailing dot is added automatically by
-// parseFqdnList.
+// noneAnswer is the answer to a list prompt that means "no entries":
+// an empty answer takes the default, which may not be empty.
+const noneAnswer = "-"
+
+// fqdnList accepts whitespace-separated host names, or noneAnswer.
+// Empty is allowed. A trailing dot is added by parseFqdnList.
 func fqdnList(s string) error {
+	if strings.TrimSpace(s) == noneAnswer {
+		return nil
+	}
 	for _, tok := range strings.Fields(s) {
-		// dns.IsDomainName accepts both fqdn and partial; we
-		// only need a coarse check that it is not garbage.
-		if _, ok := dns.IsDomainName(tok); !ok {
-			return fmt.Errorf("%q is not a valid domain name", tok)
-		}
-		// An NS record names a host, never an address: "1.2.3.4"
-		// would become the name "1.2.3.4.".
-		if net.ParseIP(strings.TrimSuffix(tok, ".")) != nil {
-			return fmt.Errorf("%q is an IP address; NS records name hosts (e.g. ns1.example.net.)", tok)
+		if err := nsNameError(tok); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
+// nsNameError says why tok cannot be an NS target, or returns nil.
+// An NS record names a host, never an address: "1.2.3.4" would become
+// the name "1.2.3.4.".
+func nsNameError(tok string) error {
+	if isIPLiteral(tok) {
+		return fmt.Errorf("%q is an IP address; NS records name hosts (e.g. ns1.example.net.)", tok)
+	}
+	// dns.IsDomainName accepts both fqdn and partial; we only need a
+	// coarse check that it is not garbage.
+	if _, ok := dns.IsDomainName(tok); !ok {
+		return fmt.Errorf("%q is not a valid domain name", tok)
+	}
+	// No host name has these; an address in another form (host:port,
+	// a URL) does.
+	if strings.ContainsAny(tok, ":[]%/") {
+		return fmt.Errorf("%q is not a host name; NS records name hosts (e.g. ns1.example.net.)", tok)
+	}
+	return nil
+}
+
+// isIPLiteral reports whether tok is an IPv4 or IPv6 address, also in
+// the forms "1.2.3.4.", "[2001:db8::1]" and "fe80::1%en0".
+func isIPLiteral(tok string) bool {
+	s := strings.TrimSuffix(tok, ".")
+	s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	if i := strings.IndexByte(s, '%'); i >= 0 {
+		s = s[:i]
+	}
+	return net.ParseIP(s) != nil
+}
+
+// hostNamesOnly returns the names that can be NS targets, and says in
+// one line which it dropped. An earlier configure accepted an address
+// here; kept as the default, it would be refused on every Enter.
+func hostNamesOnly(w io.Writer, names []string) []string {
+	var keep, dropped []string
+	for _, n := range names {
+		if nsNameError(n) != nil {
+			dropped = append(dropped, n)
+			continue
+		}
+		keep = append(keep, n)
+	}
+	if len(dropped) > 0 {
+		fmt.Fprintf(w, "  not offered as nameservers (NS records name hosts, not addresses): %s\n", strings.Join(dropped, " "))
+	}
+	return keep
+}
+
 // parseFqdnList splits whitespace-separated input into FQDNs (with
-// trailing dots added if missing).
+// trailing dots added if missing). noneAnswer gives none.
 func parseFqdnList(s string) []string {
+	if strings.TrimSpace(s) == noneAnswer {
+		return []string{}
+	}
 	tokens := strings.Fields(s)
 	out := make([]string, 0, len(tokens))
 	for _, t := range tokens {
@@ -128,9 +181,13 @@ func parseFqdnList(s string) []string {
 	return out
 }
 
-// hostPortList accepts whitespace-separated host:port tokens. Empty
-// is allowed. Each token must split via net.SplitHostPort.
+// hostPortList accepts whitespace-separated host:port tokens, or
+// noneAnswer. Empty is allowed. Each token must split via
+// net.SplitHostPort.
 func hostPortList(s string) error {
+	if strings.TrimSpace(s) == noneAnswer {
+		return nil
+	}
 	for _, tok := range strings.Fields(s) {
 		if _, _, err := net.SplitHostPort(tok); err != nil {
 			return fmt.Errorf("%q is not a valid host:port: %v", tok, err)
@@ -141,7 +198,11 @@ func hostPortList(s string) error {
 
 // parseHostPortList splits whitespace-separated input into host:port
 // strings, returning them as-is (already validated by hostPortList).
+// noneAnswer gives none.
 func parseHostPortList(s string) []string {
+	if strings.TrimSpace(s) == noneAnswer {
+		return []string{}
+	}
 	return strings.Fields(s)
 }
 

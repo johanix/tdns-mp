@@ -71,13 +71,21 @@ The interview asks for:
 - **Auditor?** — yes/no; if yes, auditor identity.
 - **Agent identity zone NS records** and **NOTIFY
   targets** for the secondaries that will hold it. Both
-  optional; leave blank if not needed. The NS records
-  name hosts: an IP address is refused.
+  optional; Enter keeps the default shown, `-` gives
+  none. The NS records name hosts: an IP address is
+  refused, and one left in the config by an earlier run
+  is not offered as the default.
 - **Signer on port 53?** — yes/no, default no. Only a
   signer that itself serves the zones to the public needs
   port 53; one that ships the signed zones to downstream
   secondaries does not. On a re-run the default is
   whether the signer's config listens on 53.
+
+configure does not ask for those downstream secondaries.
+The generated signer allows zone transfers only from the
+internal address and NOTIFYs only the agent; add each
+secondary by hand to `downstreams` and `notify` of
+the `mpzone` template in `tdns-mpsigner.yaml`.
 
 It then shows the port layout (the defaults below, with
 53 for the signer only if you said yes):
