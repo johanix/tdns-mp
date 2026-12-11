@@ -288,3 +288,30 @@ func TestPrivateFileReplacedKeepsMode0600(t *testing.T) {
 		t.Errorf("the replaced private file: stat %v (%v), want mode 0600", fi, err)
 	}
 }
+
+// A run with no changes to apply still makes the material that is missing
+// (GenerateMaterial), with no confirm: the configs name it.
+func TestGenerateMaterialRunsWithNoChanges(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "tdns-mpagent.yaml")
+	if err := os.WriteFile(cfg, []byte("agent: old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	generated := 0
+	spec := Spec{
+		Paths:        []string{cfg},
+		ReadExisting: func() (any, error) { return nil, nil },
+		RunInterview: func(*Prompter, any) (any, error) { return nil, nil },
+		RenderAll: func(any) (map[string]string, error) {
+			return map[string]string{cfg: "agent: old\n"}, nil
+		},
+		GenerateMaterial: func(any) error { generated++; return nil },
+	}
+	var out strings.Builder
+	if err := run(spec, &out, bufio.NewReader(strings.NewReader(""))); err != nil {
+		t.Fatalf("run: %v\n%s", err, out.String())
+	}
+	if generated != 1 || !strings.Contains(out.String(), "No changes to apply.") {
+		t.Errorf("GenerateMaterial ran %d times, want 1, on a run with no changes:\n%s", generated, out.String())
+	}
+}

@@ -10,7 +10,9 @@
  *   3. render templates (Spec.RenderAll)
  *   4. diff preview + top-level confirmation
  *   5. live-server gate (Spec.LiveTargets)
- *   6. generation of missing material (Spec.GenerateMaterial)
+ *   6. generation of missing material (Spec.GenerateMaterial), also
+ *      on a run with no config change to apply: a key or certificate
+ *      deleted since the last run is made again
  *   7. the final rendering (Spec.RenderFinal), for content that names
  *      material the preview could not (a certificate's pin)
  *   8. atomic write + backup of every changed file (a CreateOnly
@@ -57,9 +59,10 @@ type Spec struct {
 	LiveTargets func(state any) []LiveTarget
 
 	// GenerateMaterial runs after the top-level confirm and the
-	// live-server gate but before the atomic write. Apps call the
-	// EnsureXxx helpers here to create missing JOSE keys, TLS
-	// certs, etc. Existing files must be left untouched.
+	// live-server gate but before the atomic write, and on a run with
+	// no changes to apply (no confirm and no gate then: no config
+	// changes). Apps call the EnsureXxx helpers here to create missing
+	// JOSE keys, TLS certs, etc. Existing files must be left untouched.
 	GenerateMaterial func(state any) error
 
 	// CreateOnly are paths of Paths the flow writes only when they do
@@ -173,6 +176,13 @@ func run(spec Spec, w io.Writer, in *bufio.Reader) error {
 
 	if !hasChanges(changes) {
 		fmt.Fprintln(w, "\nNo changes to apply.")
+		// The configs name material that may have gone since they were
+		// written: make what is missing, and only that.
+		if spec.GenerateMaterial != nil {
+			if err := spec.GenerateMaterial(state); err != nil {
+				return fmt.Errorf("generate material: %w", err)
+			}
+		}
 		return report(spec, state, w)
 	}
 	if !confirmApply(w, in, changes) {
