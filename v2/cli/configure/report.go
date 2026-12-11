@@ -104,8 +104,8 @@ func reportAccessFiles(cv CoordinatedValues, l fsLayout, w io.Writer) {
 			fmt.Fprintf(w, "\n%s has the client with the pin of\n%s, disabled: to switch it on,\n   tdns-mpcli %s client enable <its name>\n",
 				path, clientCert, d.name)
 		case accessLacking:
-			fmt.Fprintf(w, "\n%s is left as it is, and has\nno client with the pin of %s.\nFor network access, add under clients:\n   - name: %s\n     pin: %s\n     role: %s\nthen run tdns-mpcli %s config reload.\n",
-				path, clientCert, accessClientName, pin, accessClientRole, d.name)
+			fmt.Fprintf(w, "\n%s is left as it is, and has\nno client with the pin of %s.\nFor network access, add under clients:\n   - name: %s\n     pin: %s\n     role: %s\nthen run tdns-mpcli %s config reload, and check with\n   tdns-mpcli --tcp %s ping\n",
+				path, clientCert, accessClientName, pin, accessClientRole, d.name, d.name)
 		case accessUnreadable:
 			fmt.Fprintf(w, "\n%s does not load: %v\n", path, err)
 		case accessAbsent:
@@ -130,11 +130,22 @@ func reportAccessFiles(cv CoordinatedValues, l fsLayout, w io.Writer) {
 	if public == internal {
 		return
 	}
-	fmt.Fprintf(w, "\nThe management APIs listen on %s, which the CLI entries'\nbaseurl: names: as root on this host tdns-mpcli uses the local\nadmin socket, and --tcp reaches the APIs at %s.\n", internal, internal)
-	if ip := net.ParseIP(internal); ip != nil && ip.IsLoopback() {
+	// baseurl: names the API's listen address, a wildcard as the loopback
+	// address of its family (apiHost).
+	host := apiHost(internal)
+	listen := internal
+	ip := net.ParseIP(internal)
+	if ip != nil && ip.IsUnspecified() {
+		listen = internal + " (every address of this host)"
+	}
+	fmt.Fprintf(w, "\nThe management APIs listen on %s, which the CLI entries'\nbaseurl: names: as root on this host tdns-mpcli uses the local\nadmin socket, and --tcp reaches the APIs at %s.\n", listen, host)
+	switch {
+	case ip != nil && ip.IsLoopback():
 		fmt.Fprintf(w, "tdns-mpcli on another host cannot reach them at %s. For\nthat, re-run configure with an internal IP that %s\nreaches.\n", public, public)
-	} else {
-		fmt.Fprintf(w, "tdns-mpcli on another host uses the public IP %s, on\nthe same ports, once it reaches %s: behind a NAT, forward\neach API port to it; on a host that has %s, add it\nto each daemon's apiserver.addresses.\n", public, internal, public)
+	case ip != nil && ip.IsUnspecified():
+		fmt.Fprintf(w, "tdns-mpcli on another host uses the public IP %s, on\nthe same ports: behind a NAT, forward each API port to this host.\n", public)
+	default:
+		fmt.Fprintf(w, "tdns-mpcli on another host uses the public IP %s, on\nthe same ports, once it reaches %s: behind a NAT, forward\neach API port to it. On a host that has %s itself,\nre-run configure with it as the internal IP: configure renders\nthe daemons' configs anew on every run, so an address added to\napiserver.addresses by hand is gone after the next run.\n", public, internal, public)
 	}
 }
 

@@ -15,11 +15,11 @@
 # command: path to the daemon binary, used by `... daemon start`.
 #
 # baseurl: and pins: are the daemon's management API over TCP, which
-# tdns-mpcli uses where the socket cannot be used (not root) and with
-# --tcp. baseurl: is the address the API listens on (apiserver.addresses
-# in the daemon's config), the internal IP ({{.Global.InternalIP}}): tdns-mpcli
-# uses the socket only for an entry whose baseurl: is an address its
-# daemon listens on, so this one keeps root on this host on the socket.
+# tdns-mpcli uses with --tcp, and where the socket cannot be used.
+# baseurl: is the address the API listens on (apiserver.addresses in the
+# daemon's config), the internal IP ({{.Global.InternalIP}}): tdns-mpcli does
+# not use the socket for an entry whose baseurl: is an address of another
+# host, and this one keeps root on this host on the socket.
 # It trusts the daemon by pins:, the SPKI SHA-256 pin of the daemon's API
 # certificate, and presents the client certificate named under client:
 # below. The tdns-mp commands are served over TCP too, each to the
@@ -36,8 +36,10 @@
 # public IP ({{.Global.PublicIP}}): the "from another host" URL beside each
 # baseurl:. The APIs listen on the internal IP only, so the public IP
 # must reach it first: in a NAT setup, forward each API port of the
-# public IP to the API's listen address; on a host that has the public
-# IP, add it to the daemon's apiserver.addresses.
+# public IP to the API's listen address. On a host that has the public
+# IP itself, re-run configure with it as the internal IP (configure
+# renders the daemons' configs anew, so an address added to
+# apiserver.addresses by hand is gone after its next run).
 {{- end}}
 apiservers:
    - name:         signer

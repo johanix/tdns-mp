@@ -62,10 +62,10 @@ type renderCtx struct {
 	// local interface IP isn't known here.
 	// *Api* bind InternalIP (127.0.0.1 single-host), and only it: the
 	// CLI entries' baseurl: names that address. tdns-mpcli as root on this
-	// host reaches them over the local admin socket (tdns uses it for an
-	// entry whose baseurl: is one its daemon listens on), and with --tcp
-	// over TCP at InternalIP. One on another host uses the public IP, once
-	// it reaches InternalIP (a NAT forward, or a listen address added).
+	// host reaches them over the local admin socket (tdns does not use it
+	// for an entry whose baseurl: is an address of another host), and with
+	// --tcp over TCP at InternalIP. One on another host uses the public
+	// IP, once it reaches InternalIP (a NAT forward).
 	// *Dial are the intra-component peer addresses each role uses
 	// to talk to the others; InternalIP works for both same-host
 	// (127.0.0.1) and multi-host (private IP) deployments.
@@ -282,9 +282,10 @@ func makeRenderCtx(cv CoordinatedValues, l fsLayout) renderCtx {
 	paths.ExampleZoneFile = l.exampleZoneFile()
 	clientCert, clientKey := clientCertPaths(cv.Global.CertsDir)
 	// baseurl: is where the API listens, so that tdns-mpcli as root on
-	// this host takes the local admin socket for it (tdns uses the socket
-	// for an entry whose baseurl: is an address its daemon lists), and
-	// --tcp reaches it. The public IP is in a comment beside it.
+	// this host takes the local admin socket for it (tdns does not for an
+	// entry whose baseurl: is an address of another host, as a NAT'd
+	// public IP is), and --tcp reaches it. The public IP is in a comment
+	// beside it.
 	baseURL := func(port int) string {
 		return apiBaseURL(internal, port)
 	}
@@ -347,13 +348,19 @@ func makeRenderCtx(cv CoordinatedValues, l fsLayout) renderCtx {
 // at the loopback address of its family, as tdns names a wildcard
 // listener in an entry.
 func apiBaseURL(ip string, port int) string {
+	return "https://" + net.JoinHostPort(apiHost(ip), strconv.Itoa(port)) + "/api/v1"
+}
+
+// apiHost is the host a CLI entry names for an API that listens on ip: ip,
+// or for a wildcard the loopback address of its family.
+func apiHost(ip string) string {
 	if parsed := net.ParseIP(ip); parsed != nil && parsed.IsUnspecified() {
-		ip = "127.0.0.1"
 		if parsed.To4() == nil {
-			ip = "::1"
+			return "::1"
 		}
+		return "127.0.0.1"
 	}
-	return "https://" + net.JoinHostPort(ip, strconv.Itoa(port)) + "/api/v1"
+	return ip
 }
 
 // withPins fills in ctx's pins of the daemons' API certificates: for the
@@ -452,7 +459,11 @@ func renderAll(cv CoordinatedValues, l fsLayout, final bool) (map[string]string,
 	}
 
 	// Each daemon's access file, with the operator's client (the client
-	// certificate's pin) commented out.
+	// certificate's pin) commented out. A client pair configure can neither
+	// use nor make is refused here, before the preview.
+	if _, err := clientPairState(ctx.ClientCert, ctx.ClientKey); err != nil {
+		return nil, fmt.Errorf("client certificate: %w", err)
+	}
 	clientPin, err := pinFor(ctx.ClientCert, final)
 	if err != nil {
 		return nil, err

@@ -35,16 +35,18 @@ combiner, agent, auditor), with its role, its config and its
 management API over TCP: the address the API listens on (the
 internal IP and API port), and the pin of the daemon's API
 certificate. tdns-mpcli run as root on this host reaches the
-daemon over the local admin socket its config names; not as
-root, or with --tcp, over TCP, presenting the client
-certificate <certs dir>/client.crt (made when it is not there,
-as "tdns-mpcli client init" makes one). A comment beside each
-baseurl: gives the public IP's URL, for a copy of the file on
-another host once the public IP reaches the API.
+daemon over the local admin socket its config names; with
+--tcp (or where the socket cannot be used), over TCP,
+presenting the client certificate <certs dir>/client.crt
+(made when it is not there, as "tdns-mpcli client init" makes
+one). A comment beside each baseurl: gives the public IP's
+URL, for a copy of the file on another host once the public
+IP reaches the API.
 
 Safe to re-run: existing values become the prompt defaults,
 and existing keys, certificates and the example zone file
-are left alone. Live servers (those that answer a ping on
+are left alone; missing ones are made, also on a run that
+changes no config. Live servers (those that answer a ping on
 their local admin socket) must be explicitly confirmed before
 their config is replaced.
 

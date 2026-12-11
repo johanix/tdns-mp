@@ -5,6 +5,7 @@ package configure
 
 import (
 	"bufio"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"os"
@@ -355,7 +356,7 @@ func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
 	}
 	wantAccess := signerAccess + " is left as it is, and has\nno client with the pin of " + clientCert +
 		".\nFor network access, add under clients:\n   - name: mpoperator\n     pin: " + spkiPin(t, clientCert) +
-		"\n     role: read-write\nthen run tdns-mpcli signer config reload.\n"
+		"\n     role: read-write\nthen run tdns-mpcli signer config reload, and check with\n   tdns-mpcli --tcp signer ping\n"
 	if !strings.Contains(out, wantAccess) {
 		t.Errorf("no notice for the access file that lacks the client:\nwant %s\nin\n%s", wantAccess, out)
 	}
@@ -453,4 +454,157 @@ func checkAccessFile(t *testing.T, path, clientPin string) {
 func notice0(out string, l fsLayout) string {
 	_, notice, _ := strings.Cut(out, l.mpcli()+" is left as it is. For network access")
 	return notice
+}
+
+// stackAnswers are the answers of a first run into root that takes the
+// defaults where it can, with an auditor, and applies.
+func stackAnswers(root string) []string {
+	return []string{
+		filepath.Join(root, "keys"), filepath.Join(root, "certs"),
+		"203.0.113.5", "", // public IP, internal IP
+		"agent.alpha.example.", "signer.alpha.example.", "combiner.alpha.example.",
+		"y", "auditor.alpha.example.",
+		"ns1.alpha.example.", "",
+		"", "", "", // no port 53, no secondaries, the layout
+		"yes",
+	}
+}
+
+// The client pair, deleted after a run, is made again by a re-run that
+// changes no config, and the report says what the access files, left as
+// they are with the old pin, need of the new one.
+func TestMissingClientPairIsMadeOnARerunWithNoChanges(t *testing.T) {
+	if _, err := exec.LookPath("openssl"); err != nil {
+		t.Skip("configure makes the certificates with openssl, which is not on PATH")
+	}
+	root := t.TempDir()
+	l := testLayout(root)
+	if out := runConfigure(t, l, stackAnswers(root)); !strings.Contains(out, "\nDone.") {
+		t.Fatalf("configure did not finish:\n%s", out)
+	}
+	clientCert, clientKey := clientCertPaths(filepath.Join(root, "certs"))
+	oldPin := spkiPin(t, clientCert)
+	for _, p := range []string{clientCert, clientKey} {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := runConfigure(t, l, make([]string, 14))
+	if !strings.Contains(out, "No changes to apply.") {
+		t.Fatalf("the re-run would change the configs:\n%s", out)
+	}
+	if _, err := tls.LoadX509KeyPair(clientCert, clientKey); err != nil {
+		t.Fatalf("the re-run did not make the client pair again: %v", err)
+	}
+	newPin := spkiPin(t, clientCert)
+	if newPin == oldPin {
+		t.Fatalf("the new client certificate has the old pin")
+	}
+	if strings.Contains(out, "No client certificate") {
+		t.Errorf("the report says there is no client certificate:\n%s", out)
+	}
+	for _, cfg := range []string{l.mpsigner(), l.mpcombiner(), l.mpagent(), l.mpauditor()} {
+		want := l.accessFile(cfg) + " is left as it is, and has\nno client with the pin of " + clientCert +
+			".\nFor network access, add under clients:\n   - name: mpoperator\n     pin: " + newPin + "\n"
+		if !strings.Contains(out, want) {
+			t.Errorf("the report does not say what %s needs:\n%s", l.accessFile(cfg), out)
+		}
+	}
+}
+
+// A client certificate without its key, or a key without its certificate,
+// is refused before the preview: no key, certificate or config is made.
+func TestABadClientPairIsRefusedBeforeThePreview(t *testing.T) {
+	certPEM, keyPEM := selfSignedPEM(t)
+	for _, tc := range []struct {
+		name string
+		cert []byte
+		key  []byte
+		want string
+	}{
+		{"the certificate without its key", certPEM, nil, "are not a usable pair"},
+		{"the key without its certificate", nil, keyPEM, "exists without its certificate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			l := testLayout(root)
+			certsDir := filepath.Join(root, "certs")
+			if err := os.MkdirAll(certsDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			clientCert, clientKey := clientCertPaths(certsDir)
+			if tc.cert != nil {
+				if err := os.WriteFile(clientCert, tc.cert, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.key != nil {
+				if err := os.WriteFile(clientKey, tc.key, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out strings.Builder
+			in := bufio.NewReader(strings.NewReader(strings.Join(stackAnswers(root), "\n") + "\n"))
+			err := run(configureSpec(l), &out, in)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("configure: err %v, want %q\n%s", err, tc.want, out.String())
+			}
+			if strings.Contains(out.String(), "file change(s)? Type") {
+				t.Errorf("the preview was shown:\n%s", out.String())
+			}
+			p := makeRolePaths(filepath.Join(root, "keys"), certsDir)
+			for _, f := range []string{p.AgentJosePriv, p.SignerCert, l.mpsigner(), l.mpcli()} {
+				if _, err := os.Stat(f); err == nil {
+					t.Errorf("%s was made", f)
+				}
+			}
+		})
+	}
+}
+
+// With a wildcard internal IP the report names the address baseurl: has,
+// the loopback address of its family, not the wildcard.
+func TestReportNamesTheBaseurlHostForAWildcard(t *testing.T) {
+	certPEM, keyPEM := selfSignedPEM(t)
+	for _, tc := range []struct{ internal, host string }{
+		{"0.0.0.0", "127.0.0.1"},
+		{"::", "::1"},
+	} {
+		t.Run(tc.internal, func(t *testing.T) {
+			root := t.TempDir()
+			l := testLayout(root)
+			cv := testValues(root, tc.internal, "203.0.113.5", false)
+			clientCert, clientKey := clientCertPaths(cv.Global.CertsDir)
+			for _, d := range []string{cv.Global.CertsDir, l.ConfigDir} {
+				if err := os.MkdirAll(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(clientCert, certPEM, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(clientKey, keyPEM, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			pin := spkiPin(t, clientCert)
+			for _, d := range []struct{ cfg, name string }{
+				{l.mpsigner(), "signer"}, {l.mpcombiner(), "combiner"}, {l.mpagent(), "agent"},
+			} {
+				if err := os.WriteFile(l.accessFile(d.cfg), []byte(renderAccessFile(d.cfg, d.name, pin)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out strings.Builder
+			if err := reportNetworkAccess(cv, l, &out); err != nil {
+				t.Fatal(err)
+			}
+			want := "The management APIs listen on " + tc.internal + " (every address of this host), which the CLI entries'\nbaseurl: names: as root on this host tdns-mpcli uses the local\nadmin socket, and --tcp reaches the APIs at " + tc.host + ".\n"
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("the report lacks %q:\n%s", want, out.String())
+			}
+			if strings.Contains(out.String(), "reaches the APIs at "+tc.internal+".") {
+				t.Errorf("the report names the wildcard as where --tcp reaches the APIs:\n%s", out.String())
+			}
+		})
+	}
 }

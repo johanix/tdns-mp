@@ -55,23 +55,13 @@ func clientCertPaths(certsDir string) (cert, key string) {
 // pair. An existing pair is never touched: it must be a usable pair, and a
 // key without its certificate is refused.
 func EnsureClientCert(certPath, keyPath, cn string) (pin string, created bool, err error) {
-	if _, err := os.Stat(certPath); err == nil {
-		p, perr := certFilePin(certPath)
-		if perr != nil {
-			return "", false, perr
-		}
-		// The pair, not the certificate alone: a pin whose key is gone
-		// would enrol a client that can never connect.
-		if _, kerr := tls.LoadX509KeyPair(certPath, keyPath); kerr != nil {
-			return "", false, fmt.Errorf("%s exists, but it and %s are not a usable pair (%v); not touching either: fix the key, or remove both and run configure again",
-				certPath, keyPath, kerr)
-		}
-		return p, false, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
+	present, err := clientPairState(certPath, keyPath)
+	if err != nil {
 		return "", false, err
 	}
-	if _, err := os.Stat(keyPath); err == nil {
-		return "", false, fmt.Errorf("%s exists without its certificate %s; not overwriting a key", keyPath, certPath)
+	if present {
+		p, err := certFilePin(certPath)
+		return p, false, err
 	}
 	for _, d := range []string{filepath.Dir(certPath), filepath.Dir(keyPath)} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
@@ -117,6 +107,34 @@ func EnsureClientCert(certPath, keyPath, cn string) (pin string, created bool, e
 		return "", false, err
 	}
 	return tdns.SPKISHA256(leaf), true, nil
+}
+
+// clientPairState says whether the client certificate pair at certPath and
+// keyPath is there, and refuses one configure cannot use or make: a
+// certificate whose key is missing or is not its key, a key without its
+// certificate. Checked before the preview, so that a run that cannot make or
+// use the pair stops before it makes anything.
+func clientPairState(certPath, keyPath string) (present bool, err error) {
+	if _, err := os.Stat(certPath); err == nil {
+		if _, perr := certFilePin(certPath); perr != nil {
+			return false, perr
+		}
+		// The pair, not the certificate alone: a pin whose key is gone
+		// would enrol a client that can never connect.
+		if _, kerr := tls.LoadX509KeyPair(certPath, keyPath); kerr != nil {
+			return false, fmt.Errorf("%s exists, but it and %s are not a usable pair (%v); not touching either: fix the key, or remove both and run configure again",
+				certPath, keyPath, kerr)
+		}
+		return true, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if _, err := os.Stat(keyPath); err == nil {
+		return false, fmt.Errorf("%s exists without its certificate %s; not overwriting a key: remove it, or put its certificate back, and run configure again", keyPath, certPath)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	return false, nil
 }
 
 // createNewFile writes data to path, which must not exist yet. A write that
