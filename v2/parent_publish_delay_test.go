@@ -378,6 +378,111 @@ func TestADSSeenOnlyBeforeTheFirstLookThatCountsShortensNoWait(t *testing.T) {
 	}
 }
 
+// A DS TTL a look before the first that counts saw, lowered at that first look,
+// is held for from it as any lowered TTL, whose DS it was aside; and with the
+// leaver's DS seen only by such a look, no wait is shorter than the DS TTL served
+// since. None ends earlier than when that DS was read into the first look that
+// counts (follow-up of CodeRabbit 4872521826 on #373).
+func TestADSTTLSeenBeforeTheFirstLookThatCountsIsHeldWhenItLowers(t *testing.T) {
+	kept := func(r *leaverRig, ttl uint32, tags ...uint16) {
+		r.t.Helper()
+		var dsrrs []*dns.DS
+		for _, tag := range tags {
+			dsrrs = append(dsrrs, &dns.DS{KeyTag: tag})
+		}
+		r.parentErr = errors.New("no server gave an NS RRset")
+		r.served(parentSeen{ds: tags, dsRRs: dsrrs, dsTTL: ttl, dsServed: true, noNS: true, each: []parentSeen{{noNS: true}}})
+		r.next()
+		if _, ok := r.conf.parentNow(r.zone); ok {
+			r.t.Fatal("a look with no NS RRset told reads as the first that counts")
+		}
+		r.parentErr = nil
+	}
+	// gone has the DNSKEY gone after wait, the delay included, and not before;
+	// the wait counts from now
+	gone := func(r *leaverRig, wait time.Duration) {
+		r.t.Helper()
+		r.aged(wait - 2*time.Minute)
+		r.next()
+		if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+			r.t.Fatalf("its DNSKEY went before %s: %v, steps %v", wait, r.withdrawals, r.taken())
+		}
+		r.aged(4 * time.Minute)
+		r.next()
+		if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+			r.t.Errorf("its DNSKEY did not go after %s: %v, steps %v", wait, r.withdrawals, r.taken())
+		}
+	}
+
+	t.Run("keys unknown", func(t *testing.T) {
+		r := newSweepRig(t, "dsheldkeys.remove.example.")
+		r.toDSStep()
+		r.newLook()
+		r.keysUnknown = true
+		kept(r.leaverRig, 7200, 1, 2)
+		r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1}, dsTTL: 120, dsTold: true})
+		r.next()
+		gone(r.leaverRig, 2*time.Hour+parentPublishDelayDefault)
+	})
+
+	t.Run("word before any read", func(t *testing.T) {
+		logs := captureLog(t)
+		r := newLeaverRigAt(t, "dsheldword.remove.example.", removalAt(t, 41, "agent", "a,b", "a,n"), removalAt(t, 42, "agent", "a,b", "a"),
+			parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1, 2}, dsTTL: 120, dsTold: true})
+		r.newLook()
+		for range 3 {
+			kept(r, 7200, 1, 2)
+		}
+		if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+			t.Fatal(err)
+		}
+		r.parentErr = errors.New("no server gave an NS RRset")
+		r.next()
+		if !slices.Contains(r.withdrawals, "n.role.example CDS") {
+			t.Fatalf("the step was not taken at the word: %v, steps %v", r.withdrawals, r.taken())
+		}
+		r.next()
+		if !strings.Contains(logs.String(), "outcome=server-silent") {
+			t.Fatalf("no wait counting before any read: %s", logs)
+		}
+		r.aged(90 * time.Minute) // error looks only, the leaver's DS kept at 7200
+		r.next()
+		r.parentErr = nil
+		r.served(parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1}, dsTTL: 120, dsTold: true})
+		r.next()
+		if !strings.Contains(logs.String(), "outcome=unread-before") {
+			t.Errorf("no unread-before wait: %s", logs)
+		}
+		gone(r, 2*time.Hour+parentPublishDelayDefault)
+	})
+
+	t.Run("only others' DS kept", func(t *testing.T) {
+		r := newSweepRig(t, "dsheldothers.remove.example.")
+		r.toDSStep()
+		r.newLook()
+		kept(r.leaverRig, 7200, 1)
+		r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1, 2}, dsTTL: 120, dsTold: true})
+		r.next()
+		r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1}, dsTTL: 120, dsTold: true})
+		r.next()
+		gone(r.leaverRig, 2*time.Hour+parentPublishDelayDefault)
+	})
+
+	t.Run("a longer TTL served since", func(t *testing.T) {
+		logs := captureLog(t)
+		r := newSweepRig(t, "dsheldsince.remove.example.")
+		r.toDSStep()
+		r.newLook()
+		kept(r.leaverRig, 120, 1, 2)
+		r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1}, dsTTL: 7200}) // a server has not told
+		r.next()
+		if !strings.Contains(logs.String(), "outcome=server-silent") || !strings.Contains(logs.String(), "parent_ds_ttl=2h0m0s") {
+			t.Errorf("no server-silent wait of the TTL served since: %s", logs)
+		}
+		gone(r.leaverRig, 2*time.Hour+parentPublishDelayDefault)
+	})
+}
+
 // With the parent not read, its CDS stays, and the leader's operator's word goes
 // on past that. The word says its TTLs are counted from when the withdrawal is
 // confirmed, not from now: the step's wait starts there (CodeRabbit 4872521870

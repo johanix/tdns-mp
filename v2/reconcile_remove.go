@@ -660,8 +660,9 @@ var parentLookGo = func(look func()) { go look() }
 // parentLookEvery; its answer brings a turn. A look that tells only one RRset
 // moves that one on from a look that told both; before any such look it has found
 // nothing out, as an RRset not told would read as empty, though a DS it saw
-// served is kept apart for the DS step (unread, removalDSWait). A look whose book
-// is gone when it ends, its transition done, is dropped: it is not the next one's.
+// served is kept apart for the DS step (unread, removalDSWait), and its TTL is
+// the first that counts' last served. A look whose book is gone when it ends, its
+// transition done, is dropped: it is not the next one's.
 func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 	rb := &conf.InternalMp.reconciles
 	key := canonicalName(zone)
@@ -687,7 +688,16 @@ func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 			if read {
 				got.keepUntold(zr.parent)
 				got.at = time.Now()
-				got.after(zr.parent)
+				last := zr.parent
+				if last.at.IsZero() && zr.unread.dsServed {
+					// the first look that counts: the DS TTL the looks before it
+					// saw is as last served, and what it gave is held for it if
+					// this look lowers it, whose DS it is aside; that DS is not
+					// seen here (unread, removalDSWait; CodeRabbit 4872521826 on
+					// #373)
+					last.dsTTL, last.dsServed = zr.unread.dsTTL, true
+				}
+				got.after(last)
 				lowered = !got.nsHeldTo.Equal(zr.parent.nsHeldTo) || !got.dsHeldTo.Equal(zr.parent.dsHeldTo)
 				zr.parent = got
 			} else if len(got.dsRRs) > 0 {
@@ -1005,7 +1015,9 @@ func (conf *Config) removalDSLook(zone, step string, in SerialDigest) string {
 // KSKs not held the watch goes by dsLeft. So too past a look the word passed,
 // the parent not read: the parent may have dropped its DS with its CDS, before
 // any read here. Its DS seen only by a look before the first that counts
-// (unread) is not never seen, and no wait is shorter than the TTL that look saw.
+// (unread) is not never seen, and no wait is shorter than the TTL that look saw
+// or the DS TTL served since; a TTL that look saw, lowered at the first that
+// counts, is held for as any other (parentNow).
 // The leader's operator's word ends the watch, not what follows it; a word kept
 // from before a restart waits for the parent to be read again (unsure); in is
 // the transition the step is of. "" once passed.
@@ -1067,9 +1079,16 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 		return ""
 	}
 	// its DS seen only by a look before the first that counts: not never seen,
-	// and no wait above is shortened by it (CodeRabbit 4872521826 on #373)
-	if u := time.Duration(unread.dsTTL) * time.Second; theirsUnread && u >= ttl {
-		ttl, ttlSeen = u, true
+	// and no wait above is shortened by it, nor is it shorter than the DS TTL
+	// served since (CodeRabbit 4872521826 on #373)
+	if theirsUnread {
+		u := time.Duration(unread.dsTTL) * time.Second
+		if seen.dsTTLKnown() {
+			u = max(u, time.Duration(seen.dsTTL)*time.Second)
+		}
+		if u >= ttl {
+			ttl, ttlSeen = u, true
+		}
 	}
 	publish := parentPublishDelayFor(conf.MpConfig())
 	since := rb.sinceFirst(key, wait, time.Now())
