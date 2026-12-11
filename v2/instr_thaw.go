@@ -42,6 +42,15 @@ type thawBook struct {
 	wake    chan struct{}
 	fetched map[string]time.Time // the instructions RFIs asked, by zone, serial, digest and member
 	gate    map[string]bool      // the excusals from a group's gate logged, by group and member
+	// restartWaits: when the restart rule first waited for the word of a
+	// fleet with roles, for a newest serial that has no voting member, by
+	// zone, folded (noVoterWord), until the active serial is known (know)
+	restartWaits map[string]time.Time
+	// restartGens: how many times each zone's serials were pruned in this
+	// run, or its wait ended by know, by zone, folded (restartWaitPruned,
+	// restartWaitDone), so that a prune or a know while the rule looks puts
+	// no wait back (restartWaitSince)
+	restartGens map[string]uint64
 	// turn: one turn at a time, of any zone (thawTurn)
 	turn sync.Mutex
 }

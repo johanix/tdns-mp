@@ -32,6 +32,39 @@ func (r *thawRig) noRecord(copies ...*Instructions) {
 	}
 }
 
+// loseRecord is noRecord for a zone in any phase: the record lost, as on a
+// disk that lost it, is not the operator's Forget (design rule 3), which a
+// zone that agrees refuses. A zone active at 41 that holds a newer serial
+// taking every role away agrees on it once S17b (#352) builds the taking of
+// a role, and is steady, its newest refused, while that is not built: the
+// record goes either way.
+func (r *thawRig) loseRecord(copies ...*Instructions) {
+	r.t.Helper()
+	s := r.store
+	s.mu.Lock()
+	z := s.zones[r.zone]
+	if z == nil {
+		s.mu.Unlock()
+		r.t.Fatalf("zone %s: no serials kept", r.zone)
+	}
+	hadActive := z.Active != nil
+	err := s.forgetLocked(r.zone)
+	s.mu.Unlock()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	// the active serial goes: told once the lock is let go, as Forget does
+	if hadActive && s.onActive != nil {
+		s.onActive(r.zone)
+	}
+	for _, in := range copies {
+		r.store.Note(r.zone, in, nil)
+	}
+	if !r.store.activeUnknown(r.zone) {
+		r.t.Fatal("an active serial is known with no record")
+	}
+}
+
 // restart is the agent's start: its store and its lists read from disk, a
 // new epoch, and nothing heard or thawed yet.
 func (r *thawRig) restart() {
@@ -124,6 +157,447 @@ func TestAMemberWithNoRecordTakesOnlyTheLeadersWord(t *testing.T) {
 	}
 	if why := r.conf.zoneFrozen(r.zone); len(why) > 0 {
 		t.Errorf("still frozen: %v", why)
+	}
+}
+
+// An HSYNCPARAM that gives no role, the way in's step 1: no voting member
+// under the newest serial, so nobody leads it or tells it, and its active
+// serial was never known. It is taken at once, with nothing frozen (the
+// project owner, 2026-11-06). A member that tells another active serial with a
+// voting member still has the rule's word: an agent that lost its record does
+// not leave a fleet whose active serial gives roles.
+func TestASerialWithNoVotingMemberIsKnownAtOnce(t *testing.T) {
+	r := newThawRig(t, "novoter.restart.example.", "")
+	none := freezeAt(t, 91, "none", "", "")
+	r.noRecord(none)
+	r.conf.thawTurn(r.zone)
+	if r.known() != 91 {
+		t.Fatalf("a serial with no voting member is not known: %q", r.conf.thawLine(r.zone))
+	}
+	if why := r.conf.zoneFrozen(r.zone); len(why) > 0 {
+		t.Errorf("frozen: %v", why)
+	}
+
+	f := newThawRig(t, "fleet.restart.example.", roleB)
+	f.noRecord(f.n, freezeAt(t, 92, "none", "", ""))
+	f.leadGroup(f.n, roleB)
+	f.hear(roleB, tells(f.n, f.n), true)
+	f.conf.thawTurn(f.zone)
+	if f.known() != 41 {
+		t.Fatalf("b leads 41, which gives roles, and tells it: known %d", f.known())
+	}
+
+	// a start with nothing heard yet, 41, which gives roles, held below:
+	// the fleet's word is waited for, the leaving timeout at the most, and
+	// not taken from the newest before it speaks
+	c := newThawRig(t, "cold.restart.example.", "")
+	c.noRecord(c.n, freezeAt(t, 92, "none", "", ""))
+	c.conf.thawTurn(c.zone)
+	if c.known() != 0 {
+		t.Fatalf("nothing heard, a serial that gives roles held: known %d", c.known())
+	}
+	if line := c.conf.thawLine(c.zone); !strings.Contains(line, "waiting for the word of a member, as a serial held gives roles") {
+		t.Errorf("the status while it waits: %q", line)
+	}
+	// the fleet's leader speaks after the first turn: its word is taken
+	c.leadGroup(c.n, roleB)
+	c.hear(roleB, tells(c.n, c.n), true)
+	c.conf.thawTurn(c.zone)
+	if c.known() != 41 {
+		t.Errorf("the leader of 41 tells it after the first turn: known %d", c.known())
+	}
+	cb := &c.conf.InternalMp.thaws
+	cb.mu.Lock()
+	_, kept := cb.restartWaits[canonicalName(c.zone)]
+	cb.mu.Unlock()
+	if kept {
+		t.Error("the wait is kept once the leader's word is known")
+	}
+	// the serials forgotten, then a newer one with no voting member, at a
+	// turn a leaving timeout after the first wait: the rule waits afresh, and
+	// does not take the newest on the first wait's time. 41 known with 92
+	// held agrees on 92 once S17b (#352) is built: the record is lost, not
+	// forgotten by the operator, whom an agreeing zone refuses (loseRecord)
+	c.loseRecord(c.n, freezeAt(t, 93, "none", "", ""))
+	later := time.Now().Add(leavingTimeoutFor(c.conf.MpConfig()) + time.Second)
+	if v, _ := c.conf.restartView(c.zone, later); v.take != nil || len(v.waits) == 0 {
+		t.Errorf("after a forget, the first wait's time counts: take %v, waits %q", v.take, v.waits)
+	}
+	// nobody speaks: the leaving timeout bounds the wait
+	q := newThawRig(t, "quiet.restart.example.", "")
+	q.noRecord(q.n, freezeAt(t, 92, "none", "", ""))
+	q.conf.thawTurn(q.zone)
+	b := &q.conf.InternalMp.thaws
+	b.mu.Lock()
+	b.restartWaits[canonicalName(q.zone)] = time.Now().Add(-leavingTimeoutFor(q.conf.MpConfig()))
+	b.mu.Unlock()
+	q.conf.thawTurn(q.zone)
+	if q.known() != 92 {
+		t.Errorf("the leaving timeout passed with no word: known %d", q.known())
+	}
+
+	// the leader's stamp of 41, heard longer ago than the leaving timeout,
+	// counts for nothing: a member that tells the newest now is taken
+	s := newThawRig(t, "stale.restart.example.", "")
+	stale := freezeAt(t, 92, "none", "", "")
+	s.noRecord(s.n, stale)
+	s.leadGroup(s.n, roleB)
+	s.hear(roleB, tells(s.n, s.n), true)
+	s.stamps.mu.Lock()
+	m := s.stamps.kept[canonicalName(roleB)]
+	m.Heard = time.Now().Add(-2 * leavingTimeoutFor(s.conf.MpConfig()))
+	for z := range m.ZoneHeard {
+		m.ZoneHeard[z] = m.Heard
+	}
+	s.stamps.mu.Unlock()
+	s.hear(roleN, tells(stale, stale), true)
+	s.conf.thawTurn(s.zone)
+	if s.known() != 92 {
+		t.Errorf("the leader's stamp of 41 is stale, a member tells 92: known %d", s.known())
+	}
+
+	// the leader tells the newest active while another member, not the
+	// leader, still tells 41: nobody leads the newest, and the member behind
+	// vetoes nothing
+	l := newThawRig(t, "lagging.restart.example.", "")
+	newest := freezeAt(t, 92, "none", "", "")
+	l.noRecord(l.n, newest)
+	l.leadGroup(l.n, roleB)
+	l.hear(roleB, tells(newest, newest), true)
+	l.hear(roleN, tells(l.n, l.n), true)
+	l.conf.thawTurn(l.zone)
+	if l.known() != 92 {
+		t.Errorf("the leader tells the newest, a member still 41: known %d", l.known())
+	}
+
+	// a member tells a serial this agent does not hold: nobody votes in the
+	// newest, so it is fetched from that member
+	u := newThawRig(t, "unheld.restart.example.", "")
+	u.noRecord(freezeAt(t, 91, "none", "", ""))
+	other := freezeAt(t, 93, "other", "", "")
+	u.hear(roleB, tells(other, other), true)
+	view, _ := u.conf.restartView(u.zone, time.Now())
+	if len(view.fetch) != 1 || view.fetch[0].member != roleB || view.fetch[0].sd.Serial != 93 {
+		t.Errorf("a serial told that is not held: fetch %+v", view.fetch)
+	}
+}
+
+// A zone that leaves the configuration and comes back in the same run
+// (pruneInstructions): the restart rule's wait it had ends with its serials,
+// and the rule waits afresh, not on the time of the wait from before.
+func TestAZoneAddedAgainWaitsAfresh(t *testing.T) {
+	p := newThawRig(t, "pruned.restart.example.", "")
+	p.noRecord(p.n, freezeAt(t, 92, "none", "", ""))
+	p.conf.thawTurn(p.zone)
+	if p.known() != 0 {
+		t.Fatalf("precondition: a serial that gives roles held, nothing heard: known %d", p.known())
+	}
+	zd, ok := tdns.Zones.Get(p.zone)
+	if !ok {
+		t.Fatal("the zone is not among tdns's zones")
+	}
+	was := zd.Options[tdns.OptMultiProvider]
+	zd.Options[tdns.OptMultiProvider] = false // the zone left the configuration
+	p.conf.pruneInstructions()
+	zd.Options[tdns.OptMultiProvider] = was
+	if p.store.keeps(p.zone) {
+		t.Fatal("the serials of a zone that left the configuration are kept")
+	}
+	p.store.Note(p.zone, p.n, nil)
+	p.store.Note(p.zone, freezeAt(t, 92, "none", "", ""), nil)
+	later := time.Now().Add(leavingTimeoutFor(p.conf.MpConfig()) + time.Second)
+	if v, _ := p.conf.restartView(p.zone, later); v.take != nil || len(v.waits) == 0 {
+		t.Errorf("added again, a leaving timeout after the first wait: take %v, waits %q", v.take, v.waits)
+	}
+}
+
+// A zone pruned while the restart rule looks at it, between rolesHeld and
+// restartWaitSince, as a status request can be (CodeRabbit on #381): the
+// rule puts no wait back with the time it was asked at, so the zone added
+// again waits afresh, and does not take the newest a leaving timeout after
+// that time.
+func TestAPruneWhileTheRuleLooksPutsNoWaitBack(t *testing.T) {
+	p := newThawRig(t, "racing.restart.example.", "")
+	p.noRecord(p.n, freezeAt(t, 92, "none", "", ""))
+	zd, ok := tdns.Zones.Get(p.zone)
+	if !ok {
+		t.Fatal("the zone is not among tdns's zones")
+	}
+	pruned := false
+	restartWaitHook = func(zone string) {
+		if pruned || !core.EqualNames(zone, p.zone) {
+			return
+		}
+		pruned = true
+		was := zd.Options[tdns.OptMultiProvider]
+		zd.Options[tdns.OptMultiProvider] = false // the zone left the configuration
+		p.conf.pruneInstructions()
+		zd.Options[tdns.OptMultiProvider] = was
+	}
+	t.Cleanup(func() { restartWaitHook = nil })
+	asked := time.Now()
+	p.conf.restartView(p.zone, asked)
+	if !pruned {
+		t.Fatal("precondition: the rule did not reach the wait")
+	}
+	if p.store.keeps(p.zone) {
+		t.Fatal("the serials of a zone that left the configuration are kept")
+	}
+	b := &p.conf.InternalMp.thaws
+	b.mu.Lock()
+	since, kept := b.restartWaits[canonicalName(p.zone)]
+	b.mu.Unlock()
+	if kept {
+		t.Errorf("a wait put back for a pruned zone, since %s", since.Format(time.TimeOnly))
+	}
+	p.store.Note(p.zone, p.n, nil)
+	p.store.Note(p.zone, freezeAt(t, 92, "none", "", ""), nil)
+	later := asked.Add(leavingTimeoutFor(p.conf.MpConfig()) + time.Second)
+	if v, _ := p.conf.restartView(p.zone, later); v.take != nil || len(v.waits) == 0 {
+		t.Errorf("added again, a leaving timeout after the status request: take %v, waits %q", v.take, v.waits)
+	}
+}
+
+// The active serial made known while the restart rule looks at the zone,
+// between rolesHeld and restartWaitSince, as a status request can be beside
+// the zone's turn (cubic on #381): the rule puts no wait back once know has
+// ended it, so after a forget the rule waits afresh, and does not take the
+// newest a leaving timeout after the status request.
+func TestAKnowWhileTheRuleLooksPutsNoWaitBack(t *testing.T) {
+	k := newThawRig(t, "knowing.restart.example.", "")
+	k.noRecord(k.n, freezeAt(t, 92, "none", "", ""))
+	known := false
+	restartWaitHook = func(zone string) {
+		if known || !core.EqualNames(zone, k.zone) {
+			return
+		}
+		known = true
+		k.conf.know(k.zone, SerialDigest{Serial: k.n.Serial, Digest: k.n.Digest()}, nil, false, roleB, knownFromLeader)
+	}
+	t.Cleanup(func() { restartWaitHook = nil })
+	asked := time.Now()
+	k.conf.restartView(k.zone, asked)
+	if !known {
+		t.Fatal("precondition: the rule did not reach the wait")
+	}
+	if k.known() != 41 {
+		t.Fatalf("precondition: 41 made known while the rule looked: known %d", k.known())
+	}
+	b := &k.conf.InternalMp.thaws
+	b.mu.Lock()
+	since, kept := b.restartWaits[canonicalName(k.zone)]
+	b.mu.Unlock()
+	if kept {
+		t.Errorf("a wait put back after the active serial was known, since %s", since.Format(time.TimeOnly))
+	}
+	// 41 known with 92 held agrees on 92 once S17b (#352) is built: the
+	// record is lost, not forgotten by the operator (loseRecord)
+	k.loseRecord(k.n, freezeAt(t, 92, "none", "", ""))
+	later := asked.Add(leavingTimeoutFor(k.conf.MpConfig()) + time.Second)
+	if v, _ := k.conf.restartView(k.zone, later); v.take != nil || len(v.waits) == 0 {
+		t.Errorf("after a forget, a leaving timeout after the status request: take %v, waits %q", v.take, v.waits)
+	}
+}
+
+// With no voting member under the newest serial, the other voting members'
+// word counts like the leader's before the newest is taken (the project
+// owner, 2026-12-08, on merging #360 into #381). Held: 41, under which a and
+// b vote, and 92, with no voting member; b leads nothing by the election
+// records. X: b tells 41 and nobody tells 92: 41 is taken at once, not after
+// the wait for the fleet. Y: b tells 41 and n, with no role under either,
+// tells 92: 41 is taken, not 92. S: 42, under which a and n vote, is held
+// too, and n's telling of 42 was not heard lately: it stops 41 as #360's
+// rule has it, so nothing is taken while the rule waits; the stamps as heard
+// count, not only those heard within the leaving timeout.
+func TestTheVotersWordComesBeforeANewestWithNoVotingMember(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		take uint32
+	}{
+		{name: "X", take: 41},
+		{name: "Y", take: 41},
+		{name: "S"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newThawRig(t, strings.ToLower(c.name)+".voters.novoter.restart.example.", "")
+			none := freezeAt(t, 92, "none", "", "")
+			switch c.name {
+			case "S":
+				older := freezeAt(t, 42, "y", "a,n", "")
+				r.noRecord(r.n, older, none)
+				r.hear(roleB, tells(r.n, none), true)
+				r.hear(roleN, tells(older, none), true)
+				r.stamps.mu.Lock()
+				r.stamps.kept[canonicalName(roleN)].ZoneHeard[r.zone] = time.Now().Add(-2 * leavingTimeoutFor(r.conf.MpConfig()))
+				r.stamps.mu.Unlock()
+			default:
+				r.noRecord(r.n, none)
+				r.hear(roleB, tells(r.n, none), true)
+				if c.name == "Y" {
+					r.hear(roleN, tells(none, none), true)
+				}
+			}
+			v, ok := r.conf.restartView(r.zone, time.Now())
+			if !ok {
+				t.Fatal("no view")
+			}
+			switch {
+			case c.take == 0 && v.take != nil:
+				t.Errorf("%d taken (%s)", v.take.Serial, v.from)
+			case c.take == 0 && len(v.waits) == 0:
+				t.Errorf("nothing taken and nothing waited for: %s", v.line())
+			case c.take != 0 && (v.take == nil || v.take.Serial != c.take):
+				t.Errorf("want %d taken, the view takes %+v: %s", c.take, v.take, v.line())
+			case c.take != 0 && v.from != knownFromRecords:
+				t.Errorf("%d taken from %q, want %q", c.take, v.from, knownFromRecords)
+			}
+			if c.take == 0 {
+				return
+			}
+			r.conf.thawTurn(r.zone)
+			if r.known() != c.take {
+				t.Errorf("after the turn: known %d, want %d", r.known(), c.take)
+			}
+		})
+	}
+}
+
+// roleU is a peer with an HSYNC3 record only where a test gives it one.
+const roleU = "u.role.example."
+
+// recordsWithU are freezeRecords with an ON record for roleU too.
+var recordsWithU = append(slices.Clone(freezeRecords), `3600 IN HSYNC3 ON u u.role.example. .`)
+
+// With no voting member under the newest serial, a member is one that a
+// serial held lists in its HSYNC3 records (the project owner, 2026-12-09, on
+// cubic's finding on #381). u, listed in no serial held, tells 93, which has
+// no voting member, while 41, under which a and b vote, is held: 93 is not
+// fetched from it. With 93 held too, u's telling of it takes nothing either:
+// the rule waits for the fleet's word. The same with a newest that has an
+// HSYNCPARAM and no HSYNC3 record, by which every peer would vote.
+func TestAPeerNoSerialHeldListsNeitherFetchesNorTakesTheNewest(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		newest func(t *testing.T) *Instructions
+	}{
+		{name: "records", newest: func(t *testing.T) *Instructions { return freezeAt(t, 91, "none", "", "") }},
+		{name: "bare", newest: func(t *testing.T) *Instructions { return jAt(t, 91, `nsmgmt="agent" suffix="bare"`) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newThawRig(t, c.name+".unlisted.novoter.restart.example.", "")
+			told := freezeAt(t, 93, "other", "", "")
+			r.noRecord(r.n, c.newest(t))
+			r.hear(roleU, tells(told, told), true)
+			v, _ := r.conf.restartView(r.zone, time.Now())
+			if len(v.fetch) != 0 || v.take != nil {
+				t.Fatalf("a peer no serial held lists tells 93: fetch %+v, take %+v", v.fetch, v.take)
+			}
+			if len(v.waits) == 0 {
+				t.Errorf("nothing waited for: %s", v.line())
+			}
+
+			if err := r.store.Hold(r.zone, told); err != nil {
+				t.Fatal(err)
+			}
+			r.conf.thawTurn(r.zone)
+			if r.known() != 0 {
+				t.Fatalf("93 held, a peer no serial held lists tells it: known %d", r.known())
+			}
+			if line := r.conf.thawLine(r.zone); !strings.Contains(line, "waiting for the word of a member, as a serial held gives roles") {
+				t.Errorf("the status while it waits: %q", line)
+			}
+		})
+	}
+}
+
+// u, listed in the HSYNC3 records of 41 alone, is a member by a serial held:
+// its telling of 93, which has no voting member, is fetched from it, and once
+// held, taken on its word.
+func TestAPeerASerialHeldListsIsAMemberForTheNewest(t *testing.T) {
+	r := newThawRig(t, "listed.novoter.restart.example.", "")
+	held := jAt(t, 41, `servers="a,b" nsmgmt="agent" suffix="u"`, recordsWithU...)
+	told := freezeAt(t, 93, "other", "", "")
+	r.noRecord(held, freezeAt(t, 91, "none", "", ""))
+	r.hear(roleU, tells(told, told), true)
+	v, _ := r.conf.restartView(r.zone, time.Now())
+	if len(v.fetch) != 1 || v.fetch[0].member != roleU || v.fetch[0].sd != sd(told) {
+		t.Fatalf("41 lists u, u tells 93: fetch %+v", v.fetch)
+	}
+	if err := r.store.Hold(r.zone, told); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := r.conf.restartView(r.zone, time.Now()); v.take == nil || *v.take != sd(told) || v.from != knownFromNoVoter {
+		t.Fatalf("93 held, u tells it: take %+v from %q: %s", v.take, v.from, v.line())
+	}
+	r.conf.thawTurn(r.zone)
+	if r.known() != 93 {
+		t.Errorf("after the turn: known %d", r.known())
+	}
+}
+
+// The leaving timeout still bounds the wait when only a peer no serial held
+// lists tells the newest: nothing is taken on its word, and once the timeout
+// has passed the newest is taken all the same.
+func TestTheLeavingTimeoutTakesTheNewestThatOnlyAnUnlistedPeerTells(t *testing.T) {
+	r := newThawRig(t, "timeout.unlisted.novoter.restart.example.", "")
+	newest := freezeAt(t, 93, "none", "", "")
+	r.noRecord(r.n, newest)
+	r.hear(roleU, tells(newest, newest), true)
+	r.conf.thawTurn(r.zone)
+	if r.known() != 0 {
+		t.Fatalf("taken on the word of a peer no serial held lists: known %d", r.known())
+	}
+	b := &r.conf.InternalMp.thaws
+	b.mu.Lock()
+	if _, ok := b.restartWaits[canonicalName(r.zone)]; !ok {
+		b.mu.Unlock()
+		t.Fatal("the rule does not wait")
+	}
+	b.restartWaits[canonicalName(r.zone)] = time.Now().Add(-leavingTimeoutFor(r.conf.MpConfig()))
+	b.mu.Unlock()
+	r.conf.thawTurn(r.zone)
+	if r.known() != 93 {
+		t.Errorf("the leaving timeout passed: known %d: %s", r.known(), r.conf.thawLine(r.zone))
+	}
+}
+
+// restartView reads the restart count before newestReading, its first read
+// of the store: the zone pruned and added again right after that read gets no
+// wait put back with the time the rule was asked at.
+func TestTheRuleReadsTheRestartCountBeforeTheStore(t *testing.T) {
+	p := newThawRig(t, "countfirst.restart.example.", "")
+	p.noRecord(p.n, freezeAt(t, 92, "none", "", ""))
+	zd, ok := tdns.Zones.Get(p.zone)
+	if !ok {
+		t.Fatal("the zone is not among tdns's zones")
+	}
+	pruned := false
+	restartReadHook = func(zone string) {
+		if pruned || !core.EqualNames(zone, p.zone) {
+			return
+		}
+		pruned = true
+		was := zd.Options[tdns.OptMultiProvider]
+		zd.Options[tdns.OptMultiProvider] = false // the zone left the configuration
+		p.conf.pruneInstructions()
+		zd.Options[tdns.OptMultiProvider] = was
+		p.store.Note(p.zone, p.n, nil)
+		p.store.Note(p.zone, freezeAt(t, 92, "none", "", ""), nil)
+	}
+	t.Cleanup(func() { restartReadHook = nil })
+	p.conf.restartView(p.zone, time.Now())
+	if !pruned {
+		t.Fatal("precondition: the hook did not run")
+	}
+	if !p.store.keeps(p.zone) {
+		t.Fatal("precondition: the zone was not added again")
+	}
+	b := &p.conf.InternalMp.thaws
+	b.mu.Lock()
+	since, kept := b.restartWaits[canonicalName(p.zone)]
+	b.mu.Unlock()
+	if kept {
+		t.Errorf("a wait put back by a rule that read the store before the prune, since %s", since.Format(time.TimeOnly))
 	}
 }
 
