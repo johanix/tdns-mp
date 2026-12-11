@@ -68,7 +68,11 @@ The interview asks for:
   use the local interface address.
 - **Agent identity**, **signer identity**, **combiner
   identity** — the FQDNs from the prerequisites.
-- **Auditor?** — yes/no; if yes, auditor identity.
+- **Auditor?** — yes/no; if yes, auditor identity. A
+  no on a re-run leaves an existing
+  `tdns-mpauditor.yaml` on disk as it is: remove it to
+  drop the auditor for good, or the next run offers it
+  again.
 - **Agent identity zone NS records** and **NOTIFY
   targets** for the secondaries that will hold it. Both
   optional; Enter keeps the default shown, `-` gives
@@ -88,7 +92,11 @@ The interview asks for:
   of the `mpzone` template in `tdns-mpsigner.yaml`,
   besides the agent and the internal address. Optional;
   `-` gives none. A signer without port 53 reaches the
-  public only through them.
+  public only through them. Refused: the agent's or the
+  signer's own address (the internal IP on the agent's
+  or the signer's DNS port), and an address of the other
+  family than the internal IP's, as the signer listens
+  on that family only.
 
 It then shows the port layout (the defaults below, with
 53 for the signer only if you said yes):
@@ -137,9 +145,12 @@ the prompt defaults, existing key material and the
 example zone file are left alone, and you are asked
 before any live server's config is replaced. A re-run
 renders the daemon configs anew, though: any other hand
-edit of them is replaced. The preview shows it as
-removed lines; answer no there and redo the edit
-afterwards, or keep it out of configure's way.
+edit of them is replaced. The preview compares the old
+and the new file line by line, by position: an edited
+line shows as a changed line, but an added or removed
+line shifts the rest, which then shows as changed too.
+Read it with that in mind; answer no there and redo the
+edit afterwards, or keep it out of configure's way.
 
 ## 3. Start the Daemons
 
