@@ -4,32 +4,66 @@
 # maintain it.
 
 # The daemons this CLI drives. An entry's name is the command word that
-# reaches it: `tdns-mpcli signer ...` uses the entry named signer.
+# reaches it: `tdns-mpcli signer ...` uses the entry named signer. role:
+# is the daemon's type (signer, combiner, agent, auditor).
 #
 # config-file: is the daemon's own config. tdns-mpcli, run as root on
 # this host, reaches the daemon over the local admin socket that config
-# names, with no key and no certificate; there is no baseurl:, as the
-# tdns-mp commands are served to the socket only. config-file: is also
-# what `... config check` reads and what `... daemon start`, `stop` and
+# names, as admin, with no certificate. config-file: is also what
+# `... config check` reads and what `... daemon start`, `stop` and
 # `restart` act on.
 # command: path to the daemon binary, used by `... daemon start`.
+#
+# baseurl: and pins: are the daemon's management API over TCP, which
+# tdns-mpcli uses where the socket cannot be used (not root, or on
+# another host with a copy of this file) and with --tcp. It trusts the
+# daemon by pins:, the SPKI SHA-256 pin of the daemon's API certificate,
+# and presents the client certificate named under client: below. The
+# tdns-mp commands are served over TCP too, each to the clients whose
+# role in the daemon's access file allows it (read-only, read-write);
+# admin commands only on the socket.
+#
+# baseurl: names the public IP ({{.Global.PublicIP}}), while the APIs
+# listen on the internal IP ({{.Global.InternalIP}}). In a NAT setup the
+# public IP must be forwarded to the API's listen address, port by port.
+# tdns-mpcli uses the socket only for an entry whose baseurl: is an
+# address of this host or one its daemon listens on: for any other, it
+# cannot tell this host's daemon from another host's, and goes over TCP.
 apiservers:
    - name:         signer
+     role:         signer
      config-file:  {{.Layout.ConfigDir}}/tdns-mpsigner.yaml
      command:      {{.Layout.LibexecDir}}/tdns-mpsigner
+     baseurl:      {{.SignerBaseURL}}
+     pins:         [ '{{.SignerPin}}' ]
 
    - name:         combiner
+     role:         combiner
      config-file:  {{.Layout.ConfigDir}}/tdns-mpcombiner.yaml
      command:      {{.Layout.LibexecDir}}/tdns-mpcombiner
+     baseurl:      {{.CombinerBaseURL}}
+     pins:         [ '{{.CombinerPin}}' ]
 
    - name:         agent
+     role:         agent
      config-file:  {{.Layout.ConfigDir}}/tdns-mpagent.yaml
      command:      {{.Layout.LibexecDir}}/tdns-mpagent
+     baseurl:      {{.AgentBaseURL}}
+     pins:         [ '{{.AgentPin}}' ]
 {{if .Auditor.Identity}}
    - name:         auditor
+     role:         auditor
      config-file:  {{.Layout.ConfigDir}}/tdns-mpauditor.yaml
      command:      {{.Layout.LibexecDir}}/tdns-mpauditor
+     baseurl:      {{.AuditorBaseURL}}
+     pins:         [ '{{.AuditorPin}}' ]
 {{end}}
+# The client certificate tdns-mpcli presents over TCP: the pair tdns-cli
+# and tdns-mpcli share. Its pin is the one the access files name.
+client:
+   cert:   {{.ClientCert}}
+   key:    {{.ClientKey}}
+
 log:
    file:   {{.Layout.LogDir}}/tdns-mpcli.log
    level:  info

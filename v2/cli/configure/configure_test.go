@@ -123,6 +123,17 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 			if !strings.Contains(out, "(zone file "+l.exampleZoneFile()+",") {
 				t.Errorf("the example zone line does not name %s:\n%s", l.exampleZoneFile(), out)
 			}
+			// The preview shows the pins of the certificates it has not
+			// made yet as stand-ins; the CLI config written has the pins.
+			if !strings.Contains(out, pendingPinPrefix) {
+				t.Errorf("the preview shows no stand-in for a pin of a certificate not made yet:\n%s", out)
+			}
+			if fi, err := os.Stat(l.mpcli()); err != nil || fi.Mode().Perm() != 0o600 {
+				t.Errorf("the CLI config: stat %v (%v), want mode 0600", fi, err)
+			}
+			if strings.Contains(out, "is left as it is. For network access") {
+				t.Errorf("a CLI config configure wrote is reported as lacking something:\n%s", out)
+			}
 			internal := OrDefault(tc.wantInternal, "127.0.0.1")
 
 			paths := []string{l.mpagent(), l.mpsigner(), l.mpcombiner(), l.mpcli()}
@@ -138,6 +149,9 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 					t.Fatalf("configure did not write %s: %v", path, err)
 				}
 				written[path] = string(body)
+			}
+			if strings.Contains(written[l.mpcli()], pendingPinPrefix) {
+				t.Errorf("the CLI config written has a stand-in for a pin:\n%s", written[l.mpcli()])
 			}
 			signer, _ := loadDaemonConfig(t, l.mpsigner())
 			for _, path := range paths {
@@ -181,8 +195,9 @@ func TestConfigureWritesAStackTheDaemonsLoad(t *testing.T) {
 			// apply, and no key, certificate or zone file made again. The
 			// layout, port 53 and the secondaries are kept.
 			p := makeRolePaths(cv.Global.KeysDir, cv.Global.CertsDir)
+			clientCert, clientKey := clientCertPaths(cv.Global.CertsDir)
 			material := []string{p.AgentJosePriv, p.SignerJosePriv, p.CombinerJosePriv,
-				p.AgentCert, p.SignerCert, p.CombinerCert, l.exampleZoneFile()}
+				p.AgentCert, p.SignerCert, p.CombinerCert, l.exampleZoneFile(), clientCert, clientKey}
 			if tc.auditor {
 				material = append(material, p.AuditorJosePriv, p.AuditorCert)
 			}
@@ -228,4 +243,82 @@ func readAll(t *testing.T, paths []string) map[string]string {
 		out[path] = string(body)
 	}
 	return out
+}
+
+// An existing tdns-mpcli.yaml is left as it is (configure never replaces
+// it), and the run says what configure would have put in it that it lacks:
+// each entry's role:, baseurl: and pins:, an entry it has not at all, and
+// the client: block. A file that has all of it gets no notice.
+func TestExistingCliConfigLeftAloneWithNotice(t *testing.T) {
+	if _, err := exec.LookPath("openssl"); err != nil {
+		t.Skip("configure makes the certificates with openssl, which is not on PATH")
+	}
+	root := t.TempDir()
+	l := testLayout(root)
+	// An old file: the socket model, no auditor, no client: block.
+	old := `apiservers:
+   - name:         signer
+     config-file:  ` + l.mpsigner() + `
+   - name:         combiner
+     config-file:  ` + l.mpcombiner() + `
+     baseurl:      https://198.51.100.9:7055/api/v1
+   - name:         agent
+     config-file:  ` + l.mpagent() + `
+`
+	if err := os.MkdirAll(l.ConfigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(l.mpcli(), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	answers := []string{
+		filepath.Join(root, "keys"), filepath.Join(root, "certs"),
+		"203.0.113.5", "", // public IP, internal IP
+		"agent.alpha.example.", "signer.alpha.example.", "combiner.alpha.example.",
+		"y", "auditor.alpha.example.",
+		"ns1.alpha.example.", "",
+		"", "", "", // no port 53, no secondaries, the layout
+		"yes",
+	}
+	out := runConfigure(t, l, answers)
+	if !strings.Contains(out, "\nDone.") {
+		t.Fatalf("configure did not finish:\n%s", out)
+	}
+	if body, _ := os.ReadFile(l.mpcli()); string(body) != old {
+		t.Fatalf("configure changed the existing CLI config:\n%s", body)
+	}
+	cv, err := readExistingCoordinated(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := makeRolePaths(cv.Global.KeysDir, cv.Global.CertsDir)
+	clientCert, clientKey := clientCertPaths(cv.Global.CertsDir)
+	_, notice, found := strings.Cut(out, l.mpcli()+" is left as it is. For network access")
+	if !found {
+		t.Fatalf("no notice for the CLI config left as it is:\n%s", out)
+	}
+	for _, want := range []string{
+		"   signer:\n      role:     signer\n      baseurl:  https://203.0.113.5:7053/api/v1\n      pins:     [ '" + spkiPin(t, p.SignerCert) + "' ]",
+		"      baseurl:  https://203.0.113.5:7055/api/v1   (it has https://198.51.100.9:7055/api/v1)",
+		"   no entry named auditor; configure would have added it, with\n      role:     auditor",
+		"      pins:     [ '" + spkiPin(t, p.AuditorCert) + "' ]",
+		"   client:   (at the top level)\n      cert:     " + clientCert + "\n      key:      " + clientKey,
+	} {
+		if !strings.Contains(notice, want) {
+			t.Errorf("the notice lacks %q:\n%s", want, notice)
+		}
+	}
+
+	// The file as configure would write it lacks nothing: no notice.
+	full, err := renderFinalIn(cv, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(l.mpcli(), []byte(full[l.mpcli()]), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out = runConfigure(t, l, make([]string, 14))
+	if strings.Contains(out, "is left as it is. For network access") {
+		t.Errorf("a CLI config with everything is reported as lacking something:\n%s", out)
+	}
 }

@@ -60,9 +60,10 @@ type renderCtx struct {
 	// *Dns* bind the wildcard of InternalIP's address family (0.0.0.0
 	// or ::) because the DNS engine serves external clients and the
 	// local interface IP isn't known here.
-	// *Api* bind InternalIP (127.0.0.1 single-host) — management
-	// API stays loopback-only for now; mpcli reaches it via SSH
-	// tunnel or local invocation.
+	// *Api* bind InternalIP (127.0.0.1 single-host). tdns-mpcli on this
+	// host reaches them over the local admin socket; one elsewhere over
+	// TCP at the public IP (the CLI entries' baseurl:), which must reach
+	// InternalIP (a NAT forward when it is not the same address).
 	// *Dial are the intra-component peer addresses each role uses
 	// to talk to the others; InternalIP works for both same-host
 	// (127.0.0.1) and multi-host (private IP) deployments.
@@ -115,6 +116,21 @@ type renderCtx struct {
 	ProviderLabel  string
 	AuditorLabel   string
 	PublicIPRRType string
+
+	// The CLI config's entries: each daemon's management API over TCP at
+	// the public IP (*BaseURL), and the SPKI pin of its API certificate
+	// (*Pin). ClientCert and ClientKey are the client certificate pair
+	// tdns-mpcli presents over TCP.
+	SignerBaseURL   string
+	CombinerBaseURL string
+	AgentBaseURL    string
+	AuditorBaseURL  string
+	SignerPin       string
+	CombinerPin     string
+	AgentPin        string
+	AuditorPin      string
+	ClientCert      string
+	ClientKey       string
 }
 
 // rolePaths collects the deterministic per-role filenames.
@@ -256,7 +272,17 @@ func makeRenderCtx(cv CoordinatedValues, l fsLayout) renderCtx {
 	}
 	paths := makeRolePaths(cv.Global.KeysDir, cv.Global.CertsDir)
 	paths.ExampleZoneFile = l.exampleZoneFile()
+	clientCert, clientKey := clientCertPaths(cv.Global.CertsDir)
+	baseURL := func(port int) string {
+		return apiBaseURL(cv.Global.PublicIP, port)
+	}
 	return renderCtx{
+		SignerBaseURL:           baseURL(ports.SignerApi),
+		CombinerBaseURL:         baseURL(ports.CombinerApi),
+		AgentBaseURL:            baseURL(ports.AgentApi),
+		AuditorBaseURL:          baseURL(ports.AuditorApi),
+		ClientCert:              clientCert,
+		ClientKey:               clientKey,
 		SignerZoneTemplate:      signerZoneTemplate,
 		SignerSecondaries:       secondaries,
 		SignerSecondaryPrefixes: secondaryPrefixes,
@@ -294,9 +320,54 @@ func makeRenderCtx(cv CoordinatedValues, l fsLayout) renderCtx {
 	}
 }
 
+// apiBaseURL is the URL of a management API at ip, port: https, the IP
+// in brackets when it is IPv6, and tdns's /api/v1.
+func apiBaseURL(ip string, port int) string {
+	return "https://" + net.JoinHostPort(ip, strconv.Itoa(port)) + "/api/v1"
+}
+
+// withPins fills in ctx's pins of the daemons' API certificates: for the
+// final rendering each must be there; for the preview, one configure makes
+// on apply shows as a stand-in (pinFor). The auditor's only with an auditor.
+func (ctx *renderCtx) withPins(final bool) error {
+	pins := []struct {
+		dst  *string
+		cert string
+	}{
+		{&ctx.SignerPin, ctx.Paths.SignerCert},
+		{&ctx.CombinerPin, ctx.Paths.CombinerCert},
+		{&ctx.AgentPin, ctx.Paths.AgentCert},
+	}
+	if ctx.Auditor.Identity != "" {
+		pins = append(pins, struct {
+			dst  *string
+			cert string
+		}{&ctx.AuditorPin, ctx.Paths.AuditorCert})
+	}
+	for _, p := range pins {
+		pin, err := pinFor(p.cert, final)
+		if err != nil {
+			return err
+		}
+		*p.dst = pin
+	}
+	return nil
+}
+
 // renderAllIn produces the rendered YAML for each config file of
-// layout l, keyed by its filesystem path.
+// layout l, keyed by its filesystem path, for the preview: the pin of a
+// certificate configure has not made yet is a stand-in.
 func renderAllIn(cv CoordinatedValues, l fsLayout) (map[string]string, error) {
+	return renderAll(cv, l, false)
+}
+
+// renderFinalIn is renderAllIn with every pin from its certificate, which
+// must be there: what configure writes.
+func renderFinalIn(cv CoordinatedValues, l fsLayout) (map[string]string, error) {
+	return renderAll(cv, l, true)
+}
+
+func renderAll(cv CoordinatedValues, l fsLayout, final bool) (map[string]string, error) {
 	// The example zone is written only when absent, with the label the agent
 	// identity gives. Refuse a label tdns would refuse here, before the
 	// preview and before any key or certificate is made.
@@ -318,6 +389,9 @@ func renderAllIn(cv CoordinatedValues, l fsLayout) (map[string]string, error) {
 		return nil, err
 	}
 	ctx := makeRenderCtx(cv, l)
+	if err := ctx.withPins(final); err != nil {
+		return nil, err
+	}
 
 	pairs := []struct {
 		path string

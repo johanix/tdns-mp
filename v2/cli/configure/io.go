@@ -53,11 +53,11 @@ func backupPath(path string, now time.Time) string {
 	return path + ".bak." + stamp
 }
 
-// writeTempFile validates content as YAML and writes it, mode 0644,
-// to a new tempfile in path's directory, to be renamed or linked
-// into place. Returns the tempfile's name: the caller removes it
-// when it is not moved.
-func writeTempFile(path, content string) (string, error) {
+// writeTempFile validates content as YAML and writes it, with mode
+// perm, to a new tempfile in path's directory, to be renamed or
+// linked into place. Returns the tempfile's name: the caller removes
+// it when it is not moved.
+func writeTempFile(path, content string, perm os.FileMode) (string, error) {
 	if parseErr := ValidateYAML(content); parseErr != nil {
 		return "", fmt.Errorf("refuse to write invalid YAML to %s: %w", path, parseErr)
 	}
@@ -79,7 +79,7 @@ func writeTempFile(path, content string) (string, error) {
 	if _, err := tmp.WriteString(content); err != nil {
 		return fail(fmt.Errorf("write tempfile: %w", err))
 	}
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(perm); err != nil {
 		return fail(fmt.Errorf("chmod tempfile: %w", err))
 	}
 	if err := tmp.Close(); err != nil {
@@ -94,7 +94,7 @@ func writeTempFile(path, content string) (string, error) {
 // If `path` already exists it is renamed to a timestamped backup
 // first. Returns the backup path (empty if no prior file).
 func atomicWrite(path, content string) (backup string, err error) {
-	tmpName, err := writeTempFile(path, content)
+	tmpName, err := writeTempFile(path, content, 0o644)
 	if err != nil {
 		return "", err
 	}
@@ -133,10 +133,10 @@ func atomicWrite(path, content string) (backup string, err error) {
 // interview ran) is left as it is. The content goes to a tempfile
 // that is then hard-linked into place: link(2) fails when the target
 // exists, so the check and the write are one step, and no reader
-// sees a partial file. Returns false, and no error, when the path
-// was there.
-func createFile(path, content string) (created bool, err error) {
-	tmpName, err := writeTempFile(path, content)
+// sees a partial file. The file has mode perm. Returns false, and no
+// error, when the path was there.
+func createFile(path, content string, perm os.FileMode) (created bool, err error) {
+	tmpName, err := writeTempFile(path, content, perm)
 	if err != nil {
 		return false, err
 	}

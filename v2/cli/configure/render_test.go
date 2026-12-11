@@ -5,14 +5,18 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/pem"
 	"io"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +25,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/mitchellh/mapstructure"
+	"github.com/spf13/viper"
 	"gopkg.in/yaml.v3"
 
 	tdnsmp "github.com/johanix/tdns-mp/v2"
@@ -120,23 +125,13 @@ func selfSignedPEM(t *testing.T) (certPEM, keyPEM []byte) {
 		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 }
 
-// renderToDisk writes the rendered configs and the material they name:
-// JOSE keys (the multi-provider parser checks they exist), a TLS pair per
-// role and the example zone file.
+// renderToDisk writes the material the configs name, as configure makes it
+// before it writes them: JOSE keys (the multi-provider parser checks they
+// exist), a TLS pair per role (each its own key, so each its own pin), the
+// client certificate, then the configs as configure writes them (the final
+// rendering, with the pins of those certificates) and the example zone file.
 func renderToDisk(t *testing.T, cv CoordinatedValues, l fsLayout) map[string]string {
 	t.Helper()
-	out, err := renderAllIn(cv, l)
-	if err != nil {
-		t.Fatalf("renderAllIn: %v", err)
-	}
-	for path, body := range out {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
 	for _, dir := range []string{l.DbDir, l.LogDir, cv.Global.CertsDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
@@ -154,12 +149,28 @@ func renderToDisk(t *testing.T, cv CoordinatedValues, l fsLayout) map[string]str
 			t.Fatalf("EnsureJoseKeypair(%s): %v", priv, err)
 		}
 	}
-	certPEM, keyPEM := selfSignedPEM(t)
 	for _, pair := range pairs {
+		certPEM, keyPEM := selfSignedPEM(t)
 		if err := os.WriteFile(pair[0], certPEM, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(pair[1], keyPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clientCert, clientKey := clientCertPaths(cv.Global.CertsDir)
+	if _, _, err := EnsureClientCert(clientCert, clientKey, accessClientName); err != nil {
+		t.Fatalf("EnsureClientCert: %v", err)
+	}
+	out, err := renderFinalIn(cv, l)
+	if err != nil {
+		t.Fatalf("renderFinalIn: %v", err)
+	}
+	for path, body := range out {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -231,11 +242,13 @@ func loadDaemonConfig(t *testing.T, path string) (*tdns.Config, *tdnsmp.MultiPro
 	return checkKnownKeys(t, name, raw), mp
 }
 
-// mpcliFile is a tdns-mpcli config, decoded into tdns's own ApiDetails.
+// mpcliFile is a tdns-mpcli config, decoded into tdns's own CliConf (its
+// apiservers: entries tdns's ApiDetails, its client: block tdns's
+// CliClientConf), with the blocks tdns-mpcli reads besides.
 type mpcliFile struct {
-	Include    []string             `yaml:"include"`
-	Apiservers []tdnscli.ApiDetails `yaml:"apiservers"`
-	Log        struct {
+	tdnscli.CliConf `yaml:",inline"`
+	Include         []string `yaml:"include"`
+	Log             struct {
 		File  string `yaml:"file"`
 		Level string `yaml:"level"`
 	} `yaml:"log"`
@@ -249,19 +262,53 @@ func decodeMpcli(t *testing.T, name string, body []byte) mpcliFile {
 	if err := dec.Decode(&f); err != nil {
 		t.Fatalf("%s: %v", name, err)
 	}
-	for _, e := range f.Apiservers {
+	for _, e := range f.ApiServers {
 		if _, known := mpcliRoleNames[e.Name]; !known && e.Role == "" {
 			t.Errorf("%s: apiserver %q is neither a name tdns-mpcli looks up nor an instance with role:", name, e.Name)
 		}
-		// The socket model: the daemon is reached over the local admin
-		// socket its config names. A TCP entry would need pins and a
-		// client certificate, and the tdns-mp commands are served to the
-		// socket only.
-		if e.ConfigFile == "" || e.BaseURL != "" || len(e.Pins) != 0 {
-			t.Errorf("%s: apiserver %q: config-file %q, baseurl %q, pins %v; want a config-file: and no TCP address", name, e.Name, e.ConfigFile, e.BaseURL, e.Pins)
+		if e.ConfigFile == "" {
+			t.Errorf("%s: apiserver %q has no config-file:, which names the daemon and its local admin socket", name, e.Name)
 		}
 	}
 	return f
+}
+
+// viperMpcli reads a tdns-mpcli config as tdns-mpcli's root does: viper,
+// then Unmarshal into tdns's CliConf, which goes by mapstructure, not by
+// the yaml tags decodeMpcli goes by.
+func viperMpcli(t *testing.T, path string) tdnscli.CliConf {
+	t.Helper()
+	v := viper.New()
+	v.SetConfigFile(path)
+	if err := v.ReadInConfig(); err != nil {
+		t.Fatalf("%s: viper: %v", path, err)
+	}
+	var c tdnscli.CliConf
+	if err := v.Unmarshal(&c); err != nil {
+		t.Fatalf("%s: viper.Unmarshal: %v", path, err)
+	}
+	return c
+}
+
+// spkiPin is the SPKI SHA-256 pin of the certificate in the PEM file at
+// path, computed here, not by configure: base64 of the SHA-256 digest of
+// its SubjectPublicKeyInfo, the form tdns's checkSpkiPin takes.
+func spkiPin(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := pem.Decode(data)
+	if b == nil {
+		t.Fatalf("%s: no PEM block", path)
+	}
+	c, err := x509.ParseCertificate(b.Bytes)
+	if err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	sum := sha256.Sum256(c.RawSubjectPublicKeyInfo)
+	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
 // listensOn reports whether conf's listeners bind dial's port on its host,
@@ -387,12 +434,28 @@ func checkExampleZone(t *testing.T, cv CoordinatedValues, l fsLayout) {
 func checkMpcli(t *testing.T, l fsLayout, out map[string]string, cv CoordinatedValues) {
 	t.Helper()
 	cli := decodeMpcli(t, "tdns-mpcli.yaml", []byte(out[l.mpcli()]))
+	viaViper := viperMpcli(t, l.mpcli())
+	if !reflect.DeepEqual(viaViper.ApiServers, cli.ApiServers) || viaViper.Client != cli.Client {
+		t.Errorf("mpcli: viper reads %+v, client %+v; yaml reads %+v, client %+v",
+			viaViper.ApiServers, viaViper.Client, cli.ApiServers, cli.Client)
+	}
+	// The client: block names the shared pair in the certs dir, and it is
+	// a pair: tdns-mpcli presents it over TCP.
+	wantCert, wantKey := filepath.Join(cv.Global.CertsDir, "client.crt"), filepath.Join(cv.Global.CertsDir, "client.key")
+	if cli.Client.Cert != wantCert || cli.Client.Key != wantKey {
+		t.Errorf("mpcli client: %+v, want cert %s, key %s", cli.Client, wantCert, wantKey)
+	} else if _, err := tls.LoadX509KeyPair(cli.Client.Cert, cli.Client.Key); err != nil {
+		t.Errorf("mpcli client: not a usable pair: %v", err)
+	}
 	seen := map[string]bool{}
-	for _, e := range cli.Apiservers {
+	for _, e := range cli.ApiServers {
 		file := mpcliRoleNames[e.Name]
 		seen[e.Name] = true
 		if filepath.Base(e.ConfigFile) != file {
 			t.Errorf("mpcli %s: config-file %q, want .../%s", e.Name, e.ConfigFile, file)
+		}
+		if e.Role != e.Name {
+			t.Errorf("mpcli %s: role %q, want %q", e.Name, e.Role, e.Name)
 		}
 		daemon, rendered := out[e.ConfigFile]
 		if !rendered {
@@ -411,6 +474,26 @@ func checkMpcli(t *testing.T, l fsLayout, out map[string]string, cv CoordinatedV
 		}
 		if strings.Contains(daemon, "apikey") {
 			t.Errorf("mpcli %s: daemon config %s still has an API key", e.Name, e.ConfigFile)
+		}
+		// baseurl: is the public IP on the port the daemon's API
+		// listens on; pins: the pin of the certificate it serves.
+		conf := &tdns.Config{}
+		raw, _, err := tdns.LoadRawConfigMap(e.ConfigFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decodeKnownKeys(t, e.ConfigFile, map[string]interface{}{"apiserver": raw["apiserver"]}, conf)
+		if len(conf.ApiServer.Addresses) == 0 {
+			t.Errorf("mpcli %s: daemon config %s has no API address", e.Name, e.ConfigFile)
+			continue
+		}
+		_, port, _ := net.SplitHostPort(conf.ApiServer.Addresses[0])
+		wantURL := "https://" + net.JoinHostPort(cv.Global.PublicIP, port) + "/api/v1"
+		if e.BaseURL != wantURL {
+			t.Errorf("mpcli %s: baseurl %q, want %q", e.Name, e.BaseURL, wantURL)
+		}
+		if want := []string{spkiPin(t, conf.ApiServer.CertFile)}; !slices.Equal(e.Pins, want) {
+			t.Errorf("mpcli %s: pins %v, want %v (the pin of %s)", e.Name, e.Pins, want, conf.ApiServer.CertFile)
 		}
 	}
 	if seen["auditor"] != (cv.Auditor.Identity != "") {

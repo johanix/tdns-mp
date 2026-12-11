@@ -5,6 +5,8 @@ package configure
 
 import (
 	"bufio"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,30 +108,37 @@ func TestCreateOnlyFileCreatedMeanwhileIsLeftAlone(t *testing.T) {
 	}
 }
 
-// createFile creates an absent file, mode 0644, and leaves an
-// existing one as it is; no tempfile stays either way.
+// createFile creates an absent file, with the mode it is given, and
+// leaves an existing one as it is; no tempfile stays either way.
 func TestCreateFileNeverReplaces(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "c.yaml")
-	created, err := createFile(path, "a: 1\n")
+	created, err := createFile(path, "a: 1\n", 0o644)
 	if err != nil || !created {
 		t.Fatalf("absent: created %v, err %v; want created", created, err)
 	}
 	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o644 {
 		t.Errorf("absent: stat %v (%v), want mode 0644", fi, err)
 	}
-	created, err = createFile(path, "a: 2\n")
+	created, err = createFile(path, "a: 2\n", 0o644)
 	if err != nil || created {
 		t.Fatalf("present: created %v, err %v; want neither", created, err)
 	}
 	if got, _ := os.ReadFile(path); string(got) != "a: 1\n" {
 		t.Errorf("present: content %q, want the first write's", got)
 	}
-	if _, err := createFile(path, "a: [\n"); err == nil {
+	if _, err := createFile(path, "a: [\n", 0o644); err == nil {
 		t.Errorf("invalid YAML: no error")
 	}
 	if left, _ := filepath.Glob(filepath.Join(dir, "c.yaml.*")); len(left) > 0 {
 		t.Errorf("tempfiles left: %v", left)
+	}
+	private := filepath.Join(dir, "p.yaml")
+	if created, err := createFile(private, "a: 1\n", 0o600); err != nil || !created {
+		t.Fatalf("private: created %v, err %v; want created", created, err)
+	}
+	if fi, err := os.Stat(private); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("private: stat %v (%v), want mode 0600", fi, err)
 	}
 }
 
@@ -187,5 +196,66 @@ func TestOptionalPathLeftOutIsLeftAlone(t *testing.T) {
 				t.Errorf("run without Optional: err %v, want the missing path refused", err)
 			}
 		})
+	}
+}
+
+// RenderFinal's content is what is written, in place of what the preview
+// showed, and Private files are created mode 0600. Report runs after the
+// write, and after a run with nothing to apply, but not after an abort.
+func TestRenderFinalReplacesThePreviewAndReportRuns(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "tdns-mpagent.yaml")
+	cli := filepath.Join(dir, "tdns-mpcli.yaml")
+	reports := 0
+	spec := Spec{
+		Paths:        []string{cfg, cli},
+		CreateOnly:   []string{cli},
+		Private:      []string{cli},
+		ReadExisting: func() (any, error) { return nil, nil },
+		RunInterview: func(*Prompter, any) (any, error) { return nil, nil },
+		RenderAll: func(any) (map[string]string, error) {
+			return map[string]string{cfg: "agent: new\n", cli: "pin: (made on apply)\n"}, nil
+		},
+		RenderFinal: func(any) (map[string]string, error) {
+			return map[string]string{cfg: "agent: new\n", cli: "pin: abc\n"}, nil
+		},
+		Report: func(_ any, w io.Writer) error {
+			reports++
+			fmt.Fprintln(w, "the report")
+			return nil
+		},
+	}
+	var out strings.Builder
+	if err := run(spec, &out, bufio.NewReader(strings.NewReader("no\n"))); err != nil {
+		t.Fatalf("run: %v\n%s", err, out.String())
+	}
+	if reports != 0 {
+		t.Errorf("an aborted run reported")
+	}
+	out.Reset()
+	if err := run(spec, &out, bufio.NewReader(strings.NewReader("yes\n"))); err != nil {
+		t.Fatalf("run: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "+ pin: (made on apply)") {
+		t.Errorf("the preview does not show what RenderAll gave:\n%s", out.String())
+	}
+	if got, _ := os.ReadFile(cli); string(got) != "pin: abc\n" {
+		t.Errorf("wrote %q, want what RenderFinal gave", got)
+	}
+	if fi, err := os.Stat(cli); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("the private file: stat %v (%v), want mode 0600", fi, err)
+	}
+	if fi, err := os.Stat(cfg); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Errorf("the other file: stat %v (%v), want mode 0644", fi, err)
+	}
+	if reports != 1 || !strings.HasSuffix(out.String(), "Done.\nthe report\n") {
+		t.Errorf("reports %d, want 1, after Done:\n%s", reports, out.String())
+	}
+	out.Reset()
+	if err := run(spec, &out, bufio.NewReader(strings.NewReader(""))); err != nil {
+		t.Fatalf("run: %v\n%s", err, out.String())
+	}
+	if reports != 2 || !strings.Contains(out.String(), "No changes to apply.\nthe report\n") {
+		t.Errorf("reports %d, want 2, after no changes:\n%s", reports, out.String())
 	}
 }
