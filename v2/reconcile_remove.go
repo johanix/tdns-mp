@@ -1101,11 +1101,11 @@ var dsLeft = func(conf *Config, zone string, seen parentSeen) bool {
 
 // leaverDS tells the leaving provider's DS from others', matched as dsLeft
 // matches (dsInSet) against what its KSKs give. False with none of them held here,
-// or with a key it names not held (leaverKeysWhole), when it cannot be told. A
+// or with a key it names not held (shareWhole), when it cannot be told. A
 // test stands in.
 var leaverDS = func(conf *Config, zone, id string) (func(*dns.DS) bool, bool) {
-	keys := conf.leaverKSKs(zone, id)
-	if len(keys) == 0 || !conf.leaverKeysWhole(zone, id) {
+	keys, whole := conf.leaverKSKs(zone, id)
+	if len(keys) == 0 || !whole {
 		return nil, false
 	}
 	intended := func(digest uint8) ([]dns.RR, bool) {
@@ -1122,8 +1122,11 @@ var leaverDS = func(conf *Config, zone, id string) (func(*dns.DS) bool, bool) {
 
 // leaverKSKs are the leaving provider's keys with the SEP flag, as this agent
 // holds them: its own signer's word, or what the provider told. They stay until
-// its DNSKEY step, which follows the DS step.
-func (conf *Config) leaverKSKs(zone, id string) []*dns.DNSKEY {
+// its DNSKEY step, which follows the DS step. whole: every key it names that can
+// have a DS has its record here (shareWhole), read from the same share as its
+// keys: a key told between two reads would be in the one and not in the other
+// (CodeRabbit 4872521896 on #373).
+func (conf *Config) leaverKSKs(zone, id string) ([]*dns.DNSKEY, bool) {
 	zone = dns.Fqdn(zone)
 	var keys []*dns.DNSKEY
 	add := func(key *dns.DNSKEY) {
@@ -1146,43 +1149,37 @@ func (conf *Config) leaverKSKs(zone, id string) []*dns.DNSKEY {
 				}
 			}
 		}
-		return keys
+		return keys, true // its signer's inventory, each key with its record
 	}
+	whole := true
 	if tm := conf.InternalMp.MPTransport; tm != nil {
-		for agent, share := range tm.foreignSharesFor(ZoneName(zone)) {
+		for agent, share := range foreignSharesOf(tm, ZoneName(zone)) {
 			if core.EqualNames(string(agent), id) {
 				for _, key := range share.dnskeys {
 					add(key)
 				}
+				whole = whole && shareWhole(share)
 			}
 		}
 	}
-	return keys
+	return keys, whole
 }
 
-// leaverKeysWhole: every key the leaving provider names that can have a DS, its
-// ds=1 or undecided, has its DNSKEY record here, as the computed DS set asks
+// foreignSharesOf is tm's foreignSharesFor; a test stands in for it.
+var foreignSharesOf = func(tm *MPTransportBridge, zone ZoneName) map[AgentId]foreignShare {
+	return tm.foreignSharesFor(zone)
+}
+
+// shareWhole: every key the share names that can have a DS, its ds=1 or
+// undecided, has its DNSKEY record in it, as the computed DS set asks
 // (computedDSSet, dsWaitNoRecord). A key named without its record gives no DS to
 // match, so a DS of it would read as not the leaver's, and with only that one
 // served the step would end at once. What its other KSKs give is then not all of
-// its DS (CodeRabbit on #373). This agent's own provider's keys are its signer's
-// inventory, each with its record.
-func (conf *Config) leaverKeysWhole(zone, id string) bool {
-	if slices.ContainsFunc(ourHsyncIdentities(conf.MpConfig()), func(us string) bool { return core.EqualNames(us, id) }) {
-		return true
-	}
-	tm := conf.InternalMp.MPTransport
-	if tm == nil {
-		return true
-	}
-	for agent, share := range tm.foreignSharesFor(ZoneName(dns.Fqdn(zone))) {
-		if !core.EqualNames(string(agent), id) {
-			continue
-		}
-		for _, st := range share.states {
-			if (st.DS == nil || *st.DS) && !dnskeyRecordKnown(share.dnskeys, st.KeyTag) {
-				return false
-			}
+// its DS (CodeRabbit on #373).
+func shareWhole(share foreignShare) bool {
+	for _, st := range share.states {
+		if (st.DS == nil || *st.DS) && !dnskeyRecordKnown(share.dnskeys, st.KeyTag) {
+			return false
 		}
 	}
 	return true

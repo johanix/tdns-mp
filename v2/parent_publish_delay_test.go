@@ -784,10 +784,10 @@ func TestLeaverDSMatchesAsDSLeftDoes(t *testing.T) {
 	if _, held := leaverDS(r.conf, z, "agent.gone.example."); held {
 		t.Error("the KSKs of a provider that told none are not held")
 	}
-	if keys := r.conf.leaverKSKs(z, leaver); len(keys) != 1 || keys[0].KeyTag() != told.KeyTag() {
+	if keys, _ := r.conf.leaverKSKs(z, leaver); len(keys) != 1 || keys[0].KeyTag() != told.KeyTag() {
 		t.Errorf("its KSKs alone: %v", keys)
 	}
-	if keys := r.conf.leaverKSKs(z, ourID); len(keys) != 1 || keys[0].KeyTag() != own.KeyTag() {
+	if keys, _ := r.conf.leaverKSKs(z, ourID); len(keys) != 1 || keys[0].KeyTag() != own.KeyTag() {
 		t.Errorf("our signer's KSKs alone: %v", keys)
 	}
 }
@@ -841,6 +841,38 @@ func TestALeaversKeyNamedWithoutItsRecordLeavesItsKSKsNotHeld(t *testing.T) {
 		if ok && !theirs(held.ToDS(dns.SHA256)) {
 			t.Errorf("%s: the held key's DS is not its", c.name)
 		}
+	}
+}
+
+// The leaver's keys and whether its share names a key without its record are
+// read from one share: the record told between two reads gave a matcher without
+// the key and a share read as whole, and a DS of that key read as not its
+// (CodeRabbit 4872521896 on #373).
+func TestALeaversKeysAndWholenessAreReadFromOneShare(t *testing.T) {
+	yes := true
+	r := newComputedDSRig(t, "oneshare.ds.example.", []string{"us", "p2"})
+	z := r.mpzd.ZoneName
+	const leaver = "agent.p2.example."
+	held := testDnskey(t, z, 257)
+	named := otherKSK(t, z, held)
+	states := []core.KeyState{{KeyTag: held.KeyTag(), State: KeyStateActive, DS: &yes}, {KeyTag: named.KeyTag(), State: KeyStateActive, DS: &yes}}
+	shares := []map[AgentId]foreignShare{
+		{AgentId(leaver): {states: states, dnskeys: []*dns.DNSKEY{held}}},
+		{AgentId(leaver): {states: states, dnskeys: []*dns.DNSKEY{held, named}}},
+	}
+	real := foreignSharesOf
+	t.Cleanup(func() { foreignSharesOf = real })
+	reads := 0
+	foreignSharesOf = func(*MPTransportBridge, ZoneName) map[AgentId]foreignShare {
+		reads++
+		return shares[min(reads, len(shares))-1]
+	}
+	theirs, ok := leaverDS(r.conf, z, leaver)
+	if ok {
+		t.Fatalf("its KSKs held, from a share that names %d without its record: %d reads, the named key's DS its %v", named.KeyTag(), reads, theirs(named.ToDS(dns.SHA256)))
+	}
+	if theirs, ok := leaverDS(r.conf, z, leaver); !ok || !theirs(named.ToDS(dns.SHA256)) || !theirs(held.ToDS(dns.SHA256)) {
+		t.Errorf("from the share with its record: held %v", ok)
 	}
 }
 
