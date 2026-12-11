@@ -660,8 +660,8 @@ var parentLookGo = func(look func()) { go look() }
 // parentLookEvery; its answer brings a turn. A look that tells only one RRset
 // moves that one on from a look that told both; before any such look it has found
 // nothing out, as an RRset not told would read as empty, though a DS it saw
-// served is kept for the first that counts (unread). A look whose book is gone
-// when it ends, its transition done, is dropped: it is not the next one's.
+// served is kept apart for the DS step (unread, removalDSWait). A look whose book
+// is gone when it ends, its transition done, is dropped: it is not the next one's.
 func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 	rb := &conf.InternalMp.reconciles
 	key := canonicalName(zone)
@@ -685,13 +685,9 @@ func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 			lowered := false
 			read := err == nil || (len(got.each) > 0 && !zr.parent.at.IsZero())
 			if read {
-				last := zr.parent
-				if last.at.IsZero() {
-					last = zr.unread
-				}
 				got.keepUntold(zr.parent)
 				got.at = time.Now()
-				got.after(last)
+				got.after(zr.parent)
 				lowered = !got.nsHeldTo.Equal(zr.parent.nsHeldTo) || !got.dsHeldTo.Equal(zr.parent.dsHeldTo)
 				zr.parent = got
 			} else if len(got.dsRRs) > 0 {
@@ -760,6 +756,16 @@ func (b *reconcileBook) unsure(zone, wait string) bool {
 	}
 	_, counting := zr.since[wait]
 	return !counting && !zr.lookWord[wait]
+}
+
+// unreadDS is the DS looks before the first that counts saw served (parentNow).
+func (b *reconcileBook) unreadDS(zone string) parentSeen {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if zr := b.zones[zone]; zr != nil {
+		return zr.unread
+	}
+	return parentSeen{}
 }
 
 // lookByWord: the step's look last passed by the word, the parent not read;
@@ -998,9 +1004,11 @@ func (conf *Config) removalDSLook(zone, step string, in SerialDigest) string {
 // leaverDS), what is left cannot be read: an hour plus the delay, and with its
 // KSKs not held the watch goes by dsLeft. So too past a look the word passed,
 // the parent not read: the parent may have dropped its DS with its CDS, before
-// any read here. The leader's operator's word ends the watch, not what follows
-// it; a word kept from before a restart waits for the parent to be read again
-// (unsure); in is the transition the step is of. "" once passed.
+// any read here. Its DS seen only by a look before the first that counts
+// (unread) is not never seen, and no wait is shorter than the TTL that look saw.
+// The leader's operator's word ends the watch, not what follows it; a word kept
+// from before a restart waits for the parent to be read again (unsure); in is
+// the transition the step is of. "" once passed.
 func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) string {
 	if !conf.removalWithdrawn(zone, id, "CDS") {
 		// nothing counts before the withdrawal, a word given earlier included
@@ -1032,12 +1040,14 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 		return removalWaitSaid(conf, zone, id, "3 (its DS)", "until the parent no longer serves its DS"+text+conf.parentRefusalNote(zone, id, step, in))
 	}
 	rb.watches(key, "", SerialDigest{})
-	ttl := removalTTLUnknown
+	unread := rb.unreadDS(key)
+	theirsUnread := keysHeld && slices.ContainsFunc(unread.dsEver, theirs)
+	ttl, ttlSeen := removalTTLUnknown, false
 	outcome, said := "ds-seen", "for the DS TTL"
 	switch {
 	case keysHeld && slices.ContainsFunc(seen.dsEver, theirs):
 		if seen.dsTTLKnown() {
-			ttl = time.Duration(seen.dsTTL) * time.Second
+			ttl, ttlSeen = time.Duration(seen.dsTTL)*time.Second, true
 		}
 	case !keysHeld:
 		outcome, said = "keys-unknown", "for the hour, as this agent does not hold its KSKs,"
@@ -1045,11 +1055,21 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 		outcome, said = "server-silent", "for the hour, as a server of the parent has not told of its DS,"
 	case rb.lookByWord(key, wait):
 		outcome, said = "unread-before", "for the hour, as the parent was not read before its CDS went,"
+	case theirsUnread:
+		outcome, ttl = "ds-seen-unread", 0
+		if seen.dsTTLKnown() {
+			ttl, ttlSeen = time.Duration(seen.dsTTL)*time.Second, true
+		}
 	default:
 		if rb.sayOnce(key, wait+" at once") {
 			lg.Info("a removal's DS step ends at once", "zone", zone, "provider", id, "outcome", "never-seen", "parent_servers", len(seen.each))
 		}
 		return ""
+	}
+	// its DS seen only by a look before the first that counts: not never seen,
+	// and no wait above is shortened by it (CodeRabbit 4872521826 on #373)
+	if u := time.Duration(unread.dsTTL) * time.Second; theirsUnread && u >= ttl {
+		ttl, ttlSeen = u, true
 	}
 	publish := parentPublishDelayFor(conf.MpConfig())
 	since := rb.sinceFirst(key, wait, time.Now())
@@ -1059,7 +1079,7 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	}
 	// the wait's terms as they are read, and again if one of them changes
 	if rb.sayOnce(key, fmt.Sprintf("%s terms %s %s %s %s %s", wait, outcome, ttl, publish, since, until)) {
-		lg.Info("a removal's DS step counts its wait", "zone", zone, "provider", id, "outcome", outcome, "parent_ds_ttl", ttl, "ttl_seen", outcome == "ds-seen" && seen.dsTTLKnown(), "parent_publish_delay", publish,
+		lg.Info("a removal's DS step counts its wait", "zone", zone, "provider", id, "outcome", outcome, "parent_ds_ttl", ttl, "ttl_seen", ttlSeen, "parent_publish_delay", publish,
 			"since", since.UTC().Format(time.RFC3339), "until", until.UTC().Format(time.RFC3339))
 	}
 	if time.Now().Before(until) {

@@ -330,6 +330,54 @@ func TestADSSeenByALookBeforeTheFirstThatCountsIsNotNeverSeen(t *testing.T) {
 	}
 }
 
+// The leaver's DS seen only by a look before the first that counts, a server
+// silent in the looks that count: that DS shortens no wait. The hour stays when
+// it is longer than the TTL that look saw, and that TTL is waited when it is
+// longer (reviewer's point on the fix of CodeRabbit 4872521826 on #373).
+func TestADSSeenOnlyBeforeTheFirstLookThatCountsShortensNoWait(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ttl  uint32        // the DS TTL the look before the first that counts saw
+		wait time.Duration // the DS step's wait, the delay left out
+	}{
+		{"short", 120, removalTTLUnknown},
+		{"long", 7200, 2 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLog(t)
+			r := newLeaverRigAt(t, "dsunread"+tc.name+".remove.example.", removalAt(t, 41, "agent", "a,b", "a,n"), removalAt(t, 42, "agent", "a,b", "a"),
+				parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1}, dsTTL: 120})
+			r.newLook()
+			r.parentErr = errors.New("no server gave an NS RRset")
+			r.served(parentSeen{ds: []uint16{1, 2}, dsRRs: []*dns.DS{{KeyTag: 1}, {KeyTag: 2}}, dsTTL: tc.ttl, dsServed: true, noNS: true, each: []parentSeen{{noNS: true}}})
+			if _, ok := r.conf.parentNow(r.zone); ok {
+				t.Fatal("a look with no NS RRset told reads as the first that counts")
+			}
+			r.parentErr = nil
+			r.served(parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1}, dsTTL: 120}) // a server has not told
+			for range 4 {
+				r.next()
+			}
+			if !slices.Contains(r.withdrawals, "n.role.example CDS") {
+				t.Fatalf("its CDS did not go: %v, steps %v", r.withdrawals, r.taken())
+			}
+			if want := "parent_ds_ttl=" + tc.wait.String(); !strings.Contains(logs.String(), "outcome=server-silent") || !strings.Contains(logs.String(), want) {
+				t.Errorf("no server-silent wait with %s: %s", want, logs)
+			}
+			r.aged(tc.wait + parentPublishDelayDefault - time.Minute)
+			r.next()
+			if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+				t.Fatalf("its DNSKEY went before %s and the delay: %v, steps %v", tc.wait, r.withdrawals, r.taken())
+			}
+			r.aged(2 * time.Minute)
+			r.next()
+			if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+				t.Errorf("its DNSKEY did not go after %s and the delay: %v, steps %v", tc.wait, r.withdrawals, r.taken())
+			}
+		})
+	}
+}
+
 // With the parent not read, its CDS stays, and the leader's operator's word goes
 // on past that. The word says its TTLs are counted from when the withdrawal is
 // confirmed, not from now: the step's wait starts there (CodeRabbit 4872521870
