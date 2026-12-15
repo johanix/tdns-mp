@@ -2,15 +2,16 @@
 #
 # tdns-mpsigner is the multi-provider DNSSEC signer: a tdns
 # authoritative server that pulls the combined zone from the combiner,
-# signs it when HSYNCPARAM makes this provider a signer, and serves it.
+# signs it when HSYNCPARAM makes this provider a signer, and ships it to
+# downstream secondaries (or, listening on port 53, serves it itself).
 # It also runs the MP key-state protocol with the agent (KEYSTATE over
 # CHUNK).
 #
 # `tdns-mpcli configure` writes a config of this shape for a single-host
 # testbed, together with keys, certificates and an example zone. This
 # sample documents the same keys plus optional ones, on the same port
-# layout: signer DNS 8053 and 53, management API 7053; combiner DNS
-# 8055; agent DNS 8054.
+# layout: signer DNS 8053 (and 53 only if the operator asks for it),
+# management API 7053; combiner DNS 8055; agent DNS 8054.
 
 multi-provider:
    role:      signer
@@ -55,8 +56,10 @@ service:
    # maxrefresh:     1800     # seconds, ceiling for SOA Refresh
 
 listeners:
-   # The high port for the local roles, 53 for everyone else.
-   addresses:      [ '0.0.0.0:8053', '0.0.0.0:53' ]
+   # The high port for the local roles. Add '0.0.0.0:53' only if
+   # this signer itself serves its zones to the public; one that
+   # ships them to downstream secondaries needs no port 53.
+   addresses:      [ '0.0.0.0:8053' ]
    transports:     [ do53 ]
 
 authengine:
@@ -125,8 +128,14 @@ templates:
      primaries:      [ { addr: '127.0.0.1:8055', key: NOKEY } ]
      options:        [ multi-provider ]
      dnssecpolicy:   default
-     notify:         [ { addr: '127.0.0.1:8054', key: NOKEY } ]
-     downstreams:    [ { prefix: '127.0.0.1/32', key: NOKEY } ]
+     # NOTIFY the agent and each downstream secondary (configure asks
+     # for the secondaries), and let them transfer the signed zone.
+     notify:
+        - { addr: '127.0.0.1:8054', key: NOKEY }
+        - { addr: '192.0.2.53:53', key: NOKEY }
+     downstreams:
+        - { prefix: '127.0.0.1/32', key: NOKEY }
+        - { prefix: '192.0.2.53/32', key: NOKEY }
 
 zones:
    - name:           mptest.example.

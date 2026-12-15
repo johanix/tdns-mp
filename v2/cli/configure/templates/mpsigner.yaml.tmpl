@@ -41,10 +41,20 @@ service:
    verbose:        true
    debug:          false
 
-# Where the signer's DNS service listens: its high port for the
-# local roles, and 53 for everyone else.
+{{if .SignerDnsListen53 -}}
+# Where the signer's DNS service listens: its high port, for the local
+# roles and the downstream secondaries, and port 53, for everyone else.
+# Port 53 is needed only by a signer that itself serves its zones to the
+# public.
+{{- else -}}
+# Where the signer's DNS service listens: its high port, for the local
+# roles and the downstream secondaries. No port 53: a signer that ships
+# its zones to downstream secondaries serves no DNS to the public. A
+# signer that does serve the public listens on port 53 too (re-run
+# tdns-mpcli configure to add it).
+{{- end}}
 listeners:
-   addresses:      [ '{{.SignerDnsListen}}', '{{.SignerDnsListen53}}' ]
+   addresses:      [ '{{.SignerDnsListen}}'{{if .SignerDnsListen53}}, '{{.SignerDnsListen53}}'{{end}} ]
    transports:     [ do53 ]
 
 authengine:
@@ -104,7 +114,7 @@ log:
 # If the templates: and zones: sections grow large, move them to a
 # separate YAML file and pull it in via a top-level "include:" entry.
 templates:
-   - name:           mpzone
+   - name:           {{.SignerZoneTemplate}}
      type:           secondary
      store:          map
      # The signer pulls zone data from the local combiner.
@@ -113,12 +123,24 @@ templates:
      # Policy applied if HSYNCPARAM puts this provider in the signers
      # set; otherwise this signer serves the zone unsigned.
      dnssecpolicy:   default
-     # After signing, NOTIFY the agent so it pulls the new serial.
-     notify:         [ { addr: '{{.AgentDnsDial}}', key: NOKEY } ]
-     # Who may transfer the signed zone: the local roles.
-     downstreams:    [ { prefix: '{{.InternalPrefix}}', key: NOKEY } ]
+     # After signing, NOTIFY the agent so it pulls the new serial, and
+     # the downstream secondaries. tdns-mpcli configure asks for the
+     # secondaries and reads them back from here; a re-run replaces any
+     # other edit of this file.
+     notify:
+        - { addr: '{{.AgentDnsDial}}', key: NOKEY }
+{{- range .SignerSecondaries}}
+        - { addr: '{{.Addr}}', key: NOKEY }
+{{- end}}
+     # Who may transfer the signed zone: the local roles and the
+     # downstream secondaries.
+     downstreams:
+        - { prefix: '{{.InternalPrefix}}', key: NOKEY }
+{{- range .SignerSecondaryPrefixes}}
+        - { prefix: '{{.}}', key: NOKEY }
+{{- end}}
 
 zones:
    # The example zone. A customer zone is added the same way.
    - name:           {{.ExampleZone}}
-     template:       mpzone
+     template:       {{.SignerZoneTemplate}}

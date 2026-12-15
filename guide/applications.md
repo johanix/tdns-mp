@@ -53,7 +53,9 @@ originator, and survive restarts.
 
 A DNSSEC signer that consumes the combined zone from
 the combiner, signs it with locally managed keys, and
-serves the signed zone authoritatively to the world.
+ships the signed zone to downstream secondaries, which
+serve it to the public. Only a signer that listens on
+port 53 serves the zone to the public itself.
 Coordinates DNSKEY publication state with the local
 agent via the KEYSTATE EDNS(0) option so multi-signer
 key rollovers are consistent across all providers in

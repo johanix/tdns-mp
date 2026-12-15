@@ -10,9 +10,14 @@
  *   3. render templates (Spec.RenderAll)
  *   4. diff preview + top-level confirmation
  *   5. live-server gate (Spec.LiveTargets)
- *   6. generation of missing material (Spec.GenerateMaterial)
- *   7. atomic write + backup of every changed file (a CreateOnly
+ *   6. generation of missing material (Spec.GenerateMaterial), also
+ *      on a run with no config change to apply: a key or certificate
+ *      deleted since the last run is made again
+ *   7. the final rendering (Spec.RenderFinal), for content that names
+ *      material the preview could not (a certificate's pin)
+ *   8. atomic write + backup of every changed file (a CreateOnly
  *      file is created atomically, never replaced)
+ *   9. the report (Spec.Report): what the operator does next
  *
  * State is passed opaquely as `any` — the app owns the shape.
  * The library never inspects it.
@@ -54,9 +59,10 @@ type Spec struct {
 	LiveTargets func(state any) []LiveTarget
 
 	// GenerateMaterial runs after the top-level confirm and the
-	// live-server gate but before the atomic write. Apps call the
-	// EnsureXxx helpers here to create missing JOSE keys, TLS
-	// certs, etc. Existing files must be left untouched.
+	// live-server gate but before the atomic write, and on a run with
+	// no changes to apply (no confirm and no gate then: no config
+	// changes). Apps call the EnsureXxx helpers here to create missing
+	// JOSE keys, TLS certs, etc. Existing files must be left untouched.
 	GenerateMaterial func(state any) error
 
 	// CreateOnly are paths of Paths the flow writes only when they do
@@ -65,6 +71,29 @@ type Spec struct {
 	// (the write checks again, atomically). For a file other tools
 	// maintain once it is there.
 	CreateOnly []string
+
+	// Optional are paths of Paths that RenderAll may leave out of what
+	// it returns: one it leaves out is left as it is (absent stays
+	// absent). For a file of a role the operator did not choose this
+	// run. Any other path RenderAll leaves out is an error.
+	Optional []string
+
+	// Private are paths of Paths that are written mode 0600, not 0644,
+	// whether created or replaced: files only their owner may write, or
+	// read.
+	Private []string
+
+	// RenderFinal, when set, renders again after GenerateMaterial, and
+	// what it gives is written in place of what the preview showed: for
+	// content that names material the flow makes on apply (the pin of a
+	// certificate not made yet), which the preview shows as a stand-in.
+	// It must give what RenderAll gave for everything else.
+	RenderFinal func(state any) (map[string]string, error)
+
+	// Report, when set, is called at the end of a run that applied its
+	// changes or had none to apply (not of one the operator aborted):
+	// notices about the files left as they are, and the next steps.
+	Report func(state any, w io.Writer) error
 }
 
 // Run drives the full bootstrap flow.
@@ -124,6 +153,9 @@ func run(spec Spec, w io.Writer, in *bufio.Reader) error {
 	changes := make([]FileChange, 0, len(spec.Paths))
 	for _, path := range spec.Paths {
 		newTxt, ok := rendered[path]
+		if !ok && slices.Contains(spec.Optional, path) {
+			continue
+		}
 		if !ok {
 			return fmt.Errorf("RenderAll did not produce content for %s; a missing-key here would silently clobber the existing file with empty YAML", path)
 		}
@@ -138,9 +170,21 @@ func run(spec Spec, w io.Writer, in *bufio.Reader) error {
 			// before the write (config add, while the interview
 			// runs): the write replaces no file.
 			CreateOnly: slices.Contains(spec.CreateOnly, path),
+			Private:    slices.Contains(spec.Private, path),
 		})
 	}
 
+	if !hasChanges(changes) {
+		fmt.Fprintln(w, "\nNo changes to apply.")
+		// The configs name material that may have gone since they were
+		// written: make what is missing, and only that.
+		if spec.GenerateMaterial != nil {
+			if err := spec.GenerateMaterial(state); err != nil {
+				return fmt.Errorf("generate material: %w", err)
+			}
+		}
+		return report(spec, state, w)
+	}
 	if !confirmApply(w, in, changes) {
 		fmt.Fprintln(w, "\nAborted. No files changed.")
 		return nil
@@ -159,10 +203,43 @@ func run(spec Spec, w io.Writer, in *bufio.Reader) error {
 		}
 	}
 
+	if spec.RenderFinal != nil {
+		final, err := spec.RenderFinal(state)
+		if err != nil {
+			return fmt.Errorf("render: %w", err)
+		}
+		for i, c := range changes {
+			if !c.Changed() {
+				continue
+			}
+			txt, ok := final[c.Path]
+			if !ok {
+				return fmt.Errorf("RenderFinal did not produce content for %s, which the preview showed", c.Path)
+			}
+			changes[i].NewTxt = txt
+		}
+	}
+
 	if _, err := applyChanges(w, changes); err != nil {
 		return fmt.Errorf("apply: %w", err)
 	}
 	fmt.Fprintln(w, "\nDone.")
+	return report(spec, state, w)
+}
+
+// hasChanges says whether any of changes moves content.
+func hasChanges(changes []FileChange) bool {
+	return slices.ContainsFunc(changes, FileChange.Changed)
+}
+
+// report runs spec.Report, if any.
+func report(spec Spec, state any, w io.Writer) error {
+	if spec.Report == nil {
+		return nil
+	}
+	if err := spec.Report(state, w); err != nil {
+		return fmt.Errorf("report: %w", err)
+	}
 	return nil
 }
 

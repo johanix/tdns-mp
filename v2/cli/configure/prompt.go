@@ -31,6 +31,11 @@ type Validator func(string) error
 type Prompter struct {
 	In  *bufio.Reader
 	Out io.Writer
+
+	// closed is set once a read finds the input closed. From then on
+	// Ask returns "" and AskYesNo its default; a caller that needs
+	// the default from Ask checks for "" (askPort does).
+	closed bool
 }
 
 // NewPrompter returns a Prompter bound to os.Stdin / os.Stdout.
@@ -50,6 +55,7 @@ func (p *Prompter) Ask(label, dflt string, v Validator) string {
 		}
 		line, err := p.In.ReadString('\n')
 		if err != nil && line == "" {
+			p.closed = true
 			return ""
 		}
 		val := strings.TrimSpace(line)
@@ -87,6 +93,7 @@ func (p *Prompter) AskYesNo(label string, defaultYes bool) bool {
 	fmt.Fprintf(p.Out, "%s %s: ", label, tag)
 	line, err := p.In.ReadString('\n')
 	if err != nil && line == "" {
+		p.closed = true
 		return defaultYes
 	}
 	ans := strings.ToLower(strings.TrimSpace(line)) // not-a-name: an operator's answer

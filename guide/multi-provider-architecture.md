@@ -43,7 +43,7 @@ database layer, but each has a distinct job:
 | Role     | Binary             | What it owns                                |
 |----------|--------------------|---------------------------------------------|
 | Combiner | tdns-mpcombiner    | Persistent state for the customer zone     |
-| Signer   | tdns-mpsigner      | DNSSEC signing and the public-facing zone  |
+| Signer   | tdns-mpsigner      | DNSSEC signing and the signed zone          |
 | Agent    | tdns-mpagent       | Coordination with other providers           |
 
 A fourth role — the **auditor** (tdns-mpauditor) — is an
@@ -78,7 +78,11 @@ The signer is a regular tdns-auth instance configured with
    transfer from the local combiner.
 2. Signs it with locally managed DNSSEC keys (online
    signing).
-3. Serves the signed zone authoritatively to the world.
+3. Ships the signed zone, by NOTIFY and zone transfer,
+   to downstream secondaries, which serve it to the
+   public. Only a signer that listens on port 53 serves
+   the zone to the public itself; one that does not
+   provides no DNS service.
 4. Coordinates DNSKEY publication state with the local
    agent via the KEYSTATE EDNS(0) option, so that key
    rollovers are consistent across all signing providers.
@@ -112,14 +116,14 @@ For the detailed design of the agent's data plane, see
 flowchart TD
     ZO["Zone Owner<br/>(external auth server)"]
     CO["Combiner<br/>(persistent contributions)"]
-    SI["Signer<br/>(DNSSEC, public-facing)"]
+    SI["Signer<br/>(DNSSEC)"]
     AG["Agent<br/>(SDE + peer coord)"]
-    R["Auth nameservers"]
+    R["Downstream secondaries<br/>(serve the public)"]
 
     ZO -- "AXFR/IXFR + NOTIFY<br/>(customer zone)" --> CO
     CO -- "AXFR/IXFR + NOTIFY<br/>(merged zone)" --> SI
     SI -- "NOTIFY" --> AG
-    SI -- "queries" --> R
+    SI -- "AXFR/IXFR + NOTIFY<br/>(signed zone)" --> R
     AG -- "UPDATE<br/>(contributions)" --> CO
     SI <-- "KEYSTATE EDNS(0)" --> AG
 ```
@@ -127,8 +131,10 @@ flowchart TD
 Three things travel inside a single provider:
 
 1. **The zone itself**, flowing zone-owner → combiner →
-   signer → resolvers. Standard NOTIFY + AXFR/IXFR all
-   the way.
+   signer → downstream secondaries, which answer the
+   resolvers. Standard NOTIFY + AXFR/IXFR all the way. A
+   signer that listens on port 53 answers resolvers
+   itself, in place of or besides the secondaries.
 2. **Contributions from the agent to the combiner**,
    carried as DNS UPDATE messages. These are the records
    the local provider wants applied (e.g. NS records this

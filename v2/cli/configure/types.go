@@ -23,6 +23,7 @@ type CoordinatedValues struct {
 	Signer   SignerValues
 	Combiner CombinerValues
 	Auditor  AuditorValues
+	Ports    PortLayout
 }
 
 // GlobalValues are cross-role settings prompted only once.
@@ -58,8 +59,15 @@ type AgentValues struct {
 }
 
 // SignerValues is the coordinated config for tdns-mpsigner.
+//
+// Secondaries are the downstream nameservers (IP:port) that transfer the
+// signed zones from the signer and get its NOTIFYs: the mpzone template's
+// notify and downstreams name each, besides the agent and the local
+// roles. A signer that does not serve DNS on port 53 reaches the public
+// only through them. Empty is fine.
 type SignerValues struct {
-	Identity string
+	Identity    string
+	Secondaries []string
 }
 
 // CombinerValues is the coordinated config for tdns-mpcombiner.
@@ -75,4 +83,31 @@ type CombinerValues struct {
 // generation alongside the three core roles.
 type AuditorValues struct {
 	Identity string
+}
+
+// PortLayout is where each role listens: its DNS service, its management
+// API and, for the agent and the auditor, the agent-to-agent sync API.
+// A zero port means "not known yet" and takes the built-in default (see
+// withDefaults); a first run starts from those defaults, and a re-run
+// from the ports the configs on disk name.
+//
+// SignerPort53 says whether tdns-mpsigner also serves DNS on port 53.
+// It does so only when the operator says so: a signer that signs and
+// ships its zones to downstream secondaries serves no DNS to the public,
+// and needs no port 53.
+type PortLayout struct {
+	SignerDns    int
+	SignerApi    int
+	SignerPort53 bool
+
+	CombinerDns int
+	CombinerApi int
+
+	AgentDns     int
+	AgentApi     int
+	AgentSyncApi int
+
+	AuditorDns     int
+	AuditorApi     int
+	AuditorSyncApi int
 }

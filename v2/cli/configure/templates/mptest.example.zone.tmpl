@@ -9,6 +9,14 @@
 ; them their roles by label. This provider ("{{.ProviderLabel}}") is the only
 ; server and the only signer. HSYNCPARAM's serial numbers these instructions:
 ; raise it at every edit of the HSYNC3 or HSYNCPARAM records.
+;
+{{- if .SignerDnsListen53}}
+; ns1 is this host's public IP, where tdns-mpsigner serves the zone on port 53.
+{{- else}}
+; ns1 stands in for the nameservers that serve the zone to the public. This
+; stack serves no DNS on port 53 (tdns-mpsigner does not, unless configure is
+; told so): name the downstream secondaries that serve the zone instead.
+{{- end}}
 $TTL 300
 {{.ExampleZone}}      IN SOA  ns1.{{.ExampleZone}} hostmaster.{{.ExampleZone}} 1 3600 600 604800 300
 {{.ExampleZone}}      IN NS   ns1.{{.ExampleZone}}
