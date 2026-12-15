@@ -805,6 +805,35 @@ func TestALowerSerialToldDoesNotStartTheCountOver(t *testing.T) {
 	}
 }
 
+// A lower serial told past copyStuckAfter warns of the higher one still owed,
+// with the member that told it: the refresh may bring the lower one, and the
+// warning would be said of nothing while the higher one stays out (CodeRabbit
+// 4883293400 on #373).
+func TestTheWarningNamesTheHighestSerialToldAndItsMember(t *testing.T) {
+	seven, eight, ten := stampAt(t, 7, "a"), stampAt(t, 8, "a"), stampAt(t, 10, "a")
+	bob := stampTableAt(t, stampBeta, seven)
+	bob.fetch = func(zone string) (string, bool) { return zone, true }
+	var warned []string
+	bob.copyStuck = func(_ string, told uint32, member string) {
+		warned = append(warned, fmt.Sprintf("%d %s", told, member))
+	}
+	seq := uint64(0)
+	hear := func(from string, in *Instructions) {
+		seq++
+		bob.note(told(from, 1, seq, tells(seven, in)), from, "DNS")
+	}
+	hear(stampAlpha, ten)
+	bob.mu.Lock()
+	f := bob.fetched[canonicalName(stampZone)]
+	f.since, f.at = f.since.Add(-copyStuckAfter-time.Minute), f.at.Add(-copyStuckAfter-time.Minute)
+	bob.fetched[canonicalName(stampZone)] = f
+	bob.mu.Unlock()
+	hear(stampDelta, eight)
+	if want := []string{fmt.Sprintf("10 %s", stampAlpha)}; !slices.Equal(warned, want) {
+		t.Errorf("warned %v, want %v", warned, want)
+	}
+}
+
 // soaServer answers for zone's SOA with serial; the address it listens on is
 // what it returns.
 func soaServer(t *testing.T, zone string, serial uint32) string {
