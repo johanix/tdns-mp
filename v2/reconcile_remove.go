@@ -452,8 +452,9 @@ func (one parentSeen) toldDS() bool { return !one.noDS }
 // not told, as one that does not answer: the look has not heard every server
 // tell of its DS (dsTold), so it ends no step at once. Nor has a server whose
 // DS reply the reader of #437 did not read (askParent): it is named in a
-// warning, once, with the reader's reason, as the joiner's look names a server
-// it did not hear, since the step's status says only that one has not told.
+// warning, once, with the reader's reason for it, each server's its own, as the
+// joiner's look names a server it did not hear, since the step's status says
+// only that one has not told.
 var parentLook = func(conf *Config, zone string) (parentSeen, error) {
 	mpzd, ok := Zones.Get(zone)
 	if !ok || mpzd == nil || mpzd.ZoneData == nil {
@@ -470,11 +471,11 @@ var parentLook = func(conf *Config, zone string) (parentSeen, error) {
 		lg.Warn("the address of a server of the parent could not be looked up; a removal's look has not heard every server", "zone", name, "parent", ps.Parent, "servers", ps.Failed)
 	}
 	var dsUnread []string // the servers whose DS reply was not read
-	var dsWhy error
+	var dsWhy []string    // the reader's reason for each, which names its server (CodeRabbit 4929864350 on #373)
 	seen, err := parentAtEveryServer(ps.hostPorts(), func(server string, rrtype uint16) ([]dns.RR, error) {
 		rrs, err := parentAsk(name, ps.Parent, server, rrtype)
 		if err != nil && rrtype == dns.TypeDS {
-			dsUnread, dsWhy = append(dsUnread, server), err
+			dsUnread, dsWhy = append(dsUnread, server), append(dsWhy, err.Error())
 		}
 		return rrs, err
 	})
@@ -482,7 +483,7 @@ var parentLook = func(conf *Config, zone string) (parentSeen, error) {
 		seen.dsTold = false
 	}
 	if len(dsUnread) > 0 && conf.InternalMp.reconciles.sayOnce(canonicalName(name), "parent DS not read "+strings.Join(dsUnread, " ")) {
-		lg.Warn("a server of the parent told nothing of the zone's DS; a removal's look has not heard every server", "zone", name, "parent", ps.Parent, "servers", dsUnread, "err", dsWhy)
+		lg.Warn("a server of the parent told nothing of the zone's DS; a removal's look has not heard every server", "zone", name, "parent", ps.Parent, "servers", dsUnread, "err", strings.Join(dsWhy, "; "))
 	}
 	if err != nil {
 		return seen, fmt.Errorf("zone %s: %w", name, err)

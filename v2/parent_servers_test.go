@@ -547,3 +547,49 @@ func TestARemovalsLookNamesTheServerWhoseDSReplyItDidNotRead(t *testing.T) {
 		t.Errorf("said again at the next look: %q", lines)
 	}
 }
+
+// Each server whose DS reply was not read is named with its own reason: one
+// that does not answer and one whose reply is Bogus are told apart, a later
+// reason not taking the place of an earlier one (CodeRabbit 4929864350 on
+// #373).
+func TestARemovalsLookGivesEachUnreadServerItsOwnReason(t *testing.T) {
+	logs := captureLog(t)
+	const parent, zone = "remove.example.", "dswhy.remove.example."
+	c := newCachedImr(t)
+	c.zoneCut(parent, parent)
+	c.parentNS(parent, 3600, "ns1.remove.example.", "ns2.remove.example.")
+	c.addrs("ns1.remove.example.", dns.TypeA, 3600, "192.0.2.1")
+	c.nodata("ns1.remove.example.", dns.TypeAAAA)
+	c.addrs("ns2.remove.example.", dns.TypeA, 3600, "192.0.2.2")
+	c.nodata("ns2.remove.example.", dns.TypeAAAA)
+	conf := lookConf(t, zone, c)
+	why := map[string]string{
+		"192.0.2.1:53": "i/o timeout",
+		"192.0.2.2:53": "its DS RRset is Bogus",
+	}
+	prev := parentAsk
+	t.Cleanup(func() { parentAsk = prev })
+	parentAsk = func(zone, _, server string, rrtype uint16) ([]dns.RR, error) {
+		if rrtype == dns.TypeDS {
+			return nil, errors.New(server + ": " + why[server])
+		}
+		return []dns.RR{dsTestRR(t, zone+" 300 IN NS ns1.a.example.")}, nil
+	}
+	if _, err := parentLook(conf, zone); err == nil {
+		t.Fatal("a look where no server told of its DS gave no error")
+	}
+	var lines []string
+	for line := range strings.Lines(logs.String()) {
+		if strings.Contains(line, "level=WARN") && strings.Contains(line, "told nothing of the zone's DS") {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) != 1 {
+		t.Fatalf("the warnings naming a server whose DS was not read: %q, want one\n%s", lines, logs)
+	}
+	for server, reason := range why {
+		if !strings.Contains(lines[0], server+": "+reason) {
+			t.Errorf("no %q in %q", server+": "+reason, lines[0])
+		}
+	}
+}
