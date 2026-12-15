@@ -253,6 +253,7 @@ func (l leaver) steps(p planView) []plannedStep {
 				return conf.removalDSLook(zone, removalKey(label, "ds"), in)
 			},
 			start: func(conf *Config, zone string) {
+				conf.removalDSLookTaken(zone, removalKey(label, "ds"))
 				askWithdrawal(conf, zone, Withdraw{Provider: id, RRtype: "CDS"})
 				logRemovalStep(zone, id, "3 (its DS)", "")
 			},
@@ -800,7 +801,7 @@ func (b *reconcileBook) sinceFirst(zone, wait string, now time.Time) time.Time {
 // watches until the parent is read again, or until the word is given again. A
 // word that passed the step's look here, the parent not read, was given on no
 // look at all: its wait counts from its first read past the CDS withdrawal
-// (removalDSLook). wait is the step's (waitOf).
+// (removalDSLookTaken). wait is the step's (waitOf).
 func (b *reconcileBook) unsure(zone, wait string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1037,17 +1038,32 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 // with the step, and a parent can drop its DS at once: unread until then, that DS
 // would read as never there. A signer that serves nothing has no step before this
 // one that reads the parent. The leader's operator's word goes on past it; in is
-// the transition the step is of, kept with the watch as the waits keep it.
+// the transition the step is of, kept with the watch as the waits keep it. How
+// it passed is kept as the step is taken (removalDSLookTaken), not here: a status
+// read runs it too.
 func (conf *Config) removalDSLook(zone, step string, in SerialDigest) string {
 	if _, ok := conf.parentNow(zone); ok || conf.InternalMp.Instructions.parentWord(zone, step) {
-		// the step is not taken yet: its wait counts from its first read past
-		// its CDS withdrawal, not from a word given here (goOnPastParent)
-		conf.InternalMp.reconciles.forgetWait(canonicalName(zone), waitOf(step, in))
-		conf.InternalMp.reconciles.passedLook(canonicalName(zone), waitOf(step, in), !ok)
 		return ""
 	}
 	conf.InternalMp.reconciles.watches(canonicalName(zone), step, in)
 	return "until the parent's DS RRset is known"
+}
+
+// removalDSLookTaken keeps, as the leader takes the DS step, how its look passed:
+// by the word, the parent not read, or by a read; and has its wait count from its
+// first read past its CDS withdrawal, not from a word given at the look
+// (goOnPastParent). Only the turn that takes the step keeps them: a status read
+// that ran the look before the step was taken, and ends after it, would keep
+// what the parent was then (CodeRabbit 4883293431 on #373).
+func (conf *Config) removalDSLookTaken(zone, step string) {
+	in, ok := conf.InternalMp.Instructions.reconcileInputs(zone)
+	if !ok {
+		return
+	}
+	_, read := conf.parentNow(zone)
+	key, wait := canonicalName(zone), waitOf(step, in.active.SerialDigest)
+	conf.InternalMp.reconciles.forgetWait(key, wait)
+	conf.InternalMp.reconciles.passedLook(key, wait, !read)
 }
 
 // removalDSWait is what the leaving provider's DS step waits for: its CDS

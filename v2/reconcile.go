@@ -496,7 +496,7 @@ type zoneReconcile struct {
 	watchedIn SerialDigest    // the transition that step is of
 	worded    map[string]bool // by wait (waitOf): the word was given here for its watch (unwatch)
 	warnedAt  time.Time
-	lookWord  map[string]bool // by wait (waitOf): its step's look last passed by the word, the parent not read (removalDSLook)
+	lookWord  map[string]bool // by wait (waitOf): its step's look passed by the word, the parent not read, as the step was taken (removalDSLookTaken)
 }
 
 func (b *reconcileBook) zone(zone string) *zoneReconcile {
