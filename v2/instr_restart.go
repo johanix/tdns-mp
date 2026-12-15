@@ -583,20 +583,23 @@ func (conf *Config) know(zone string, sd SerialDigest, th *Thaw, reconciling boo
 // nothing with them under its active serial. It starts over as a newcomer does:
 // the readers read the newest serial, so its peers are named again and discovery
 // and comms run, every record entering as at a first load, and it takes the
-// leader's word for the active serial (knowActive).
-func (conf *Config) startOverIfNamedAgain(zone string) {
+// leader's word for the active serial (knowActive). False when its active
+// serial could not be dropped: the turn ends there, as it would go on under that
+// serial and could make the one that names it active, with no start-over
+// (CodeRabbit 4883293416 on #373). The next turn tries again.
+func (conf *Config) startOverIfNamedAgain(zone string) bool {
 	mp := conf.MpConfig()
 	if mp == nil || mp.Identity == "" {
-		return
+		return true
 	}
 	s := conf.InternalMp.Instructions
 	started, err := s.startOver(zone, dns.Fqdn(mp.Identity))
 	if err != nil {
 		lg.Warn("the zone names this provider again, and its active serial could not be dropped", "zone", zone, "err", err)
-		return
+		return false
 	}
 	if started == nil {
-		return
+		return true
 	}
 	name := started.name
 	lg.Info("the zone names this provider again: its active serial has no record of it, so it starts over as a newcomer", "zone", name, "active_was", started.was.Serial, "named_by", started.named.Serial)
@@ -606,6 +609,7 @@ func (conf *Config) startOverIfNamedAgain(zone string) {
 		conf.onSetsChanged(mpzd, true)
 		conf.InternalMp.CatchUp.askUnasked(ZoneName(name))
 	}
+	return true
 }
 
 // placeGroupsAtStart places the zones in their groups before their first

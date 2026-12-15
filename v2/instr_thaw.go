@@ -572,7 +572,8 @@ func (conf *Config) runThaws(ctx context.Context) {
 }
 
 // thawTurn is the zone's turn: an agent the owner names again after its
-// removal starts over (startOverIfNamedAgain); with no active serial known here,
+// removal starts over (startOverIfNamedAgain), and a start-over not kept ends
+// the turn; with no active serial known here,
 // the restart rule's (knowActive, S9); otherwise a transition under way goes on
 // (the reconciliation's turn, plan S12), the leader thaws it when it is
 // ready, and cancels its parent work when that is all the thaw waits for
@@ -583,7 +584,9 @@ func (conf *Config) thawTurn(zone string) {
 	b := &conf.InternalMp.thaws
 	b.turn.Lock()
 	defer b.turn.Unlock()
-	conf.startOverIfNamedAgain(zone)
+	if !conf.startOverIfNamedAgain(zone) {
+		return
+	}
 	if conf.InternalMp.Instructions.activeUnknown(zone) {
 		conf.knowActive(zone)
 		return
