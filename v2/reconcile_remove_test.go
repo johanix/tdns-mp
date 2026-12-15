@@ -706,18 +706,20 @@ func TestALookThatOutlivesItsTransitionIsDropped(t *testing.T) {
 }
 
 // A lower TTL that the parent serves later shortens neither wait: a resolver
-// may hold the RRset it served before (CodeRabbit on #352).
+// may hold the RRset it served before (CodeRabbit on #352). The first check is
+// past the lower TTL and the delay, so only the hold of the TTL served before
+// keeps the DNSKEY (CodeRabbit 4883293423 on #373).
 func TestALowerTTLServedLaterShortensNoRemovalWait(t *testing.T) {
 	r := newLeaverRig(t, "lowerttl.remove.example.", "agent")
 	r.toDSStep() // the parent served the DS with TTL 900
 	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1}, dsTTL: 120})
 	r.next()
-	r.aged(6 * time.Minute) // over the TTL served now and the delay, under the DS TTL served before
+	r.aged(8 * time.Minute) // over the TTL served now and the delay, under the DS TTL served before
 	r.next()
 	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
 		t.Fatalf("its DNSKEY went within the DS TTL served before: %v", r.withdrawals)
 	}
-	r.aged(15 * time.Minute) // over the DS TTL served before and the delay
+	r.aged(13 * time.Minute) // over the DS TTL served before and the delay
 	r.next()
 	if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
 		t.Errorf("its DNSKEY did not go after the DS TTL served before: %v, steps %v", r.withdrawals, r.taken())
