@@ -382,6 +382,39 @@ func TestADSSeenOnlyBeforeTheFirstLookThatCountsShortensNoWait(t *testing.T) {
 	}
 }
 
+// An NS TTL a look before the first that counts saw, lowered at that first look,
+// is held for from it as the DS TTL is: such a look told the NS RRset, though
+// none of the DS (CodeRabbit 4929864371 on #373).
+func TestAnNSTTLSeenBeforeTheFirstLookThatCountsIsHeldWhenItLowers(t *testing.T) {
+	r := newLeaverRig(t, "nsheldunread.remove.example.", "agent")
+	r.zoneServesNS(60)
+	r.next()
+	r.next()
+	r.newLook()
+	// every server tells the NS RRset at a TTL of 600, none its DS
+	told := parentSeen{ns: r.parent.ns, nsTTL: 600, nsServer: parentA, noDS: true}
+	told.each = []parentSeen{told}
+	r.parentErr = errors.New(parentA + ": its DS RRset is Bogus")
+	r.served(told)
+	r.next()
+	if _, ok := r.conf.parentNow(r.zone); ok {
+		t.Fatal("a look that told no DS reads as the first that counts")
+	}
+	r.parentErr = nil
+	r.served(parentSeen{ns: []string{"ns1.a.example.", "ns1.b.example."}, nsTTL: 60, nsServer: parentA})
+	r.next()
+	r.aged(7 * time.Minute) // past the lower TTL and the delay, within the longer's
+	r.next()
+	if len(r.taken()) != 2 {
+		t.Fatalf("went on while a resolver can hold the NS from the longer TTL: %v", r.taken())
+	}
+	r.aged(9 * time.Minute) // past the longer TTL and the delay
+	r.next()
+	if !slices.Equal(r.taken(), []string{"names", "ns", "confirmers"}) {
+		t.Errorf("after them: %v", r.taken())
+	}
+}
+
 // A DS TTL a look before the first that counts saw, lowered at that first look,
 // is held for from it as any lowered TTL, whose DS it was aside; and with the
 // leaver's DS seen only by such a look, no wait is shorter than the DS TTL served

@@ -484,7 +484,7 @@ type zoneReconcile struct {
 
 	// What a removal's steps read, at the leader (S17b).
 	parent    parentSeen
-	unread    parentSeen // the DS looks saw before the first that told both RRsets (parentNow)
+	unread    parentSeen // the DS, and the NS TTL, looks saw before the first that told both RRsets (parentNow)
 	lookedAt  time.Time
 	looking   bool
 	zoneNSTTL uint32               // the largest TTL of the zone's own NS RRset an NS wait has read

@@ -693,8 +693,8 @@ var parentLookGo = func(look func()) { go look() }
 // moves that one on from a look that told both; before any such look it has found
 // nothing out, as an RRset not told would read as empty, though a DS it saw
 // served is kept apart for the DS step (unread, removalDSWait), and its TTL is
-// the first that counts' last served. A look whose book is gone when it ends, its
-// transition done, is dropped: it is not the next one's.
+// the first that counts' last served, as is the NS TTL it saw. A look whose book
+// is gone when it ends, its transition done, is dropped: it is not the next one's.
 func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 	rb := &conf.InternalMp.reconciles
 	key := canonicalName(zone)
@@ -717,10 +717,22 @@ func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 			zr.looking = false
 			lowered := false
 			read := err == nil || (len(got.each) > 0 && !zr.parent.at.IsZero())
+			if !read {
+				// the NS TTL a look told before the first look that counts, 0
+				// with none told (CodeRabbit 4929864371 on #373)
+				zr.unread.nsTTL = max(zr.unread.nsTTL, got.nsTTL)
+			}
 			if read {
 				got.keepUntold(zr.parent)
 				got.at = time.Now()
 				last := zr.parent
+				if last.at.IsZero() {
+					// the first look that counts: the NS TTL the looks before it
+					// saw is as last served, as the DS TTL is, and what it gave is
+					// held for if this look lowers it (CodeRabbit 4929864371 on
+					// #373)
+					last.nsTTL = zr.unread.nsTTL
+				}
 				if last.at.IsZero() && zr.unread.dsServed {
 					// the first look that counts: the DS TTL the looks before it
 					// saw is as last served, and what it gave is held for it if
