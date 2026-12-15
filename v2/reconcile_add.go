@@ -39,7 +39,6 @@
 package tdnsmp
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -392,49 +391,8 @@ var parentDSLook = func(conf *Config, zone string) (parentDSSeen, error) {
 		return parentDSSeen{}, err
 	}
 	return dsAtEveryServer(mpzd.ParentServers, func(server string) ([]dns.RR, error) {
-		return askParentDS(mpzd.ZoneName, server)
+		return askParentDS(mpzd.ZoneName, mpzd.GetParent(), server)
 	})
-}
-
-// askParentDS asks one parent server for the zone's DS RRset. NODATA and NXDOMAIN
-// with the parent's SOA are answers that hold none; a referral, a reply with no
-// SOA and any other rcode are no answer (parentDSIn). tdns.AuthQuery makes an
-// error of NXDOMAIN.
-func askParentDS(zone, server string) ([]dns.RR, error) {
-	m := new(dns.Msg)
-	m.SetQuestion(zone, dns.TypeDS)
-	m.SetEdns0(dns.DefaultMsgSize, false)
-	ctx, cancel := context.WithTimeout(context.Background(), parentDSAskBound)
-	defer cancel()
-	// over TCP when the reply is truncated: the dns fork's Exchange does not,
-	// and what a truncated reply leaves out says nothing of the DS
-	res, err := exchangeServing(ctx, m, server)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", server, err)
-	}
-	return parentDSIn(res, m, server)
-}
-
-// parentDSAskBound bounds one parent server's DS query, a retry over TCP
-// included.
-const parentDSAskBound = 2 * servingAskTimeout
-
-// parentDSIn is the zone's DS records in a parent server's reply r to query, by
-// readServed's rules: only DS records the zone owns count, and a referral or an
-// NXDOMAIN with no SOA is no answer, not "no DS". So is a NOERROR with no DS and
-// no SOA: the parent's SOA comes with each of its authoritative replies, and a
-// server that does not serve the parent zone says nothing of the zone's DS.
-func parentDSIn(r, query *dns.Msg, server string) ([]dns.RR, error) {
-	rrset, _, err := readServed(r, query, dns.TypeDS)
-	switch {
-	case err == nil:
-		return rrset.RRs, nil
-	case !errors.Is(err, errServesNoRRset):
-		return nil, fmt.Errorf("%s: %w", server, err)
-	case !enclosingSOA(r, query.Question[0].Name):
-		return nil, fmt.Errorf("%s: no DS and no SOA in its reply (%s)", server, dns.RcodeToString[r.Rcode])
-	}
-	return nil, nil
 }
 
 // dsAtEveryServer is parentDSSeen from asking each of servers. A validator may
