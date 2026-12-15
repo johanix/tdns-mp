@@ -1456,9 +1456,15 @@ func warnCopyStuck(store *InstructionStore, zone string, told uint32, member str
 		lgGossip.Warn("a member tells newer instructions and refreshing the zone has not brought them; this agent's copy has no SOA", "zone", zone, "told", told, "member", member)
 		return
 	}
+	// the refresh asked with this may set the upstreams anew, under the zone's
+	// lock: they are read under it, and asked without it (CodeRabbit 4883293409
+	// on #373)
+	zd.Lock()
+	ups := slices.Clone(zd.Upstreams)
+	zd.Unlock()
 	var upstreams []string
 	above, notAbove, silent := false, false, false
-	for _, up := range zd.Upstreams {
+	for _, up := range ups {
 		rrs, err := tdns.AuthQuery(zd.ZoneName, up.Addr, dns.TypeSOA)
 		if err != nil || len(rrs) == 0 {
 			upstreams = append(upstreams, up.Addr+"=no answer")

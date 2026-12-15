@@ -859,6 +859,31 @@ func soaServer(t *testing.T, zone string, serial uint32) string {
 	return pc.LocalAddr().String()
 }
 
+// The warning reads the zone's upstreams under the zone's lock: the refresh asked
+// with it may set them anew, as tdns does under that lock (setUpstreamsFor).
+// Caught by the race detector (CodeRabbit 4883293409 on #373).
+func TestTheWarningReadsTheUpstreamsUnderTheZonesLock(t *testing.T) {
+	const zone = "locked.soa.example."
+	zd := seedZoneWithHSYNC3(t, zone, roleA)
+	tdns.Zones.Set(zone, zd)
+	t.Cleanup(func() { tdns.Zones.Remove(zone) })
+	upstreams := []tdns.PeerConf{{Addr: soaServer(t, zone, 427)}}
+	zd.Lock()
+	zd.Upstreams = upstreams
+	zd.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			zd.Lock()
+			zd.Upstreams = slices.Clone(upstreams)
+			zd.Unlock()
+		}
+	}()
+	warnCopyStuck(nil, zone, 425, stampAlpha)
+	<-done
+}
+
 // The rig's RA1: the agent's copy came from another provider's chain, and its
 // own chain's SOA is lower. The warning names both and what its operator does.
 func TestTheWarningNamesACopyAboveItsUpstream(t *testing.T) {
