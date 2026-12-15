@@ -1441,7 +1441,8 @@ func (s *InstructionStore) parentWord(zone, step string) bool {
 // (agent parentsync go-on, decision 110): the step held, which watches a parent
 // that does not move, stops watching it. What follows the watch runs as ever,
 // its TTLs counted from now; a DS step's look, before its CDS goes, has its TTLs
-// counted from its first read past the withdrawal (removalDSLook), and says so.
+// counted from the leader's first reading of the step's wait once the step and
+// its CDS withdrawal are confirmed (removalDSWait), and says so.
 // Refused unless a step here watches the parent.
 func (conf *Config) goOnPastParent(zone string) (string, error) {
 	rb := &conf.InternalMp.reconciles
@@ -1470,9 +1471,10 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 	lg.Warn("the leader's operator gave the word: a removal's step no longer watches the parent", "zone", zone, "step", step, "parent_ns", seen.ns, "parent_ds", seen.ds)
 	conf.askThaw(zone)
 	if look {
-		// its wait starts at its first read past the withdrawal, not here
-		// (CodeRabbit 4872521870 on #373)
-		return fmt.Sprintf("Zone %s: step %q no longer waits for a look at the parent before its CDS goes, and the parent may still hold what leaves; its TTLs are counted from when the CDS withdrawal is confirmed", zone, step), nil
+		// its wait starts at the leader's first reading of it once the step
+		// and the withdrawal are confirmed, not here (CodeRabbit 4872521870
+		// and 4883293436 on #373)
+		return fmt.Sprintf("Zone %s: step %q no longer waits for a look at the parent before its CDS goes, and the parent may still hold what leaves; its TTLs are counted from the leader's first reading of its wait once the step and its CDS withdrawal are confirmed", zone, step), nil
 	}
 	return fmt.Sprintf("Zone %s: step %q no longer watches the parent, which may still hold what leaves; its TTLs are counted from now", zone, step), nil
 }

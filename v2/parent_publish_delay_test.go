@@ -521,8 +521,9 @@ func TestADSTTLSeenBeforeTheFirstLookThatCountsIsHeldWhenItLowers(t *testing.T) 
 }
 
 // With the parent not read, its CDS stays, and the leader's operator's word goes
-// on past that. The word says its TTLs are counted from when the withdrawal is
-// confirmed, not from now: the step's wait starts there (CodeRabbit 4872521870
+// on past that. The word says its TTLs are counted from the leader's first
+// reading of the step's wait once the step and the withdrawal are confirmed, not
+// from now: the step's wait starts there (CodeRabbit 4872521870 and 4883293436
 // on #373). A word at the DS step's own watch counts them from now.
 func TestTheDSStepWaitsForALookBeforeItsWithdrawal(t *testing.T) {
 	r := newLeaverRigAt(t, "dslook.remove.example.", removalAt(t, 41, "agent", "a,b", "a,n"), removalAt(t, 42, "agent", "a,b", "a"),
@@ -540,7 +541,7 @@ func TestTheDSStepWaitsForALookBeforeItsWithdrawal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(msg, "counted from when the CDS withdrawal is confirmed") || strings.Contains(msg, "from now") {
+	if !strings.Contains(msg, "counted from the leader's first reading of its wait once the step and its CDS withdrawal are confirmed") || strings.Contains(msg, "from now") {
 		t.Errorf("the word at the look: %q", msg)
 	}
 	r.next()
