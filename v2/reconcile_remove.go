@@ -1024,8 +1024,10 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 		return removalWaitSaid(conf, zone, id, "2 (its NS)", "for the NS TTL until "+removalTime(until))
 	}
 	// a look from before the wait's end, kept while later ones fail, does not
-	// end it: the parent may serve the names again
-	if seen.at.Before(until) {
+	// end it: the parent may serve the names again. Nor does a look no server
+	// told the NS in: the names it keeps are an older look's (keepUntold;
+	// CodeRabbit 4883293427 on #373)
+	if seen.at.Before(until) || seen.noNS {
 		return removalWaitSaid(conf, zone, id, "2 (its NS)", "until a look at the parent after the NS TTL")
 	}
 	return ""
@@ -1155,7 +1157,8 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	if time.Now().Before(until) {
 		return removalWaitSaid(conf, zone, id, "3 (its DS)", said+" until "+removalTime(until))
 	}
-	if seen.at.Before(until) {
+	// as the NS wait: only a look after the TTL that told the DS ends it
+	if seen.at.Before(until) || seen.noDS {
 		return removalWaitSaid(conf, zone, id, "3 (its DS)", "until a look at the parent after the DS TTL")
 	}
 	return ""

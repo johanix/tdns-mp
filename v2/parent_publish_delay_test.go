@@ -636,6 +636,59 @@ func TestADSBackInALookWithoutTheNSTakesTheWatchBack(t *testing.T) {
 	}
 }
 
+// A look past the NS TTL that no server told the NS in does not end the NS wait:
+// the names it keeps are an older look's, and the parent may name the leaver
+// again. A look that tells the NS ends it, the DS untold (CodeRabbit 4883293427
+// on #373).
+func TestOnlyALookThatToldTheNSEndsTheNSWait(t *testing.T) {
+	r := newLeaverRig(t, "nsuntoldend.remove.example.", "agent")
+	r.next()
+	r.next()
+	gone := []string{"ns1.a.example.", "ns1.b.example."}
+	r.served(parentSeen{ns: gone, nsTTL: 600, ds: r.parent.ds, dsTTL: 900})
+	r.next() // the wait counts from here
+	r.aged(2 * time.Hour)
+	r.parentErr = errors.New("no answer")
+	r.served(parentSeen{ds: []uint16{1, 2}, dsTTL: 900, noNS: true, each: []parentSeen{{noNS: true}}})
+	r.next()
+	if !slices.Equal(r.taken(), []string{"names", "ns"}) {
+		t.Fatalf("a look that told no NS ended the NS wait: %v", r.taken())
+	}
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until a look at the parent after the NS TTL") {
+		t.Errorf("the status: %q", line)
+	}
+	r.served(parentSeen{ns: gone, nsTTL: 600, noDS: true, each: []parentSeen{{noDS: true}}})
+	r.next()
+	if !slices.Equal(r.taken(), []string{"names", "ns", "confirmers"}) {
+		t.Errorf("a look that told the NS gone, the DS untold: %v", r.taken())
+	}
+}
+
+// So too the DS wait: a look past the DS TTL that no server told the DS in does
+// not withdraw the leaver's DNSKEY; a look that tells the DS does, the NS untold
+// (CodeRabbit 4883293427 on #373).
+func TestOnlyALookThatToldTheDSEndsTheDSWait(t *testing.T) {
+	r := newLeaverRig(t, "dsuntoldend.remove.example.", "agent")
+	r.toDSStep()
+	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, ds: []uint16{1}, dsTTL: 900})
+	r.next() // the wait counts from here
+	r.aged(3 * time.Hour)
+	r.parentErr = errors.New("no answer")
+	r.served(parentSeen{ns: r.parent.ns, nsTTL: 600, noDS: true, each: []parentSeen{{noDS: true}}})
+	r.next()
+	if slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Fatalf("its DNSKEY went at a look that told no DS: %v", r.withdrawals)
+	}
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until a look at the parent after the DS TTL") {
+		t.Errorf("the status: %q", line)
+	}
+	r.served(parentSeen{ds: []uint16{1}, dsTTL: 900, noNS: true, each: []parentSeen{{noNS: true}}})
+	r.next()
+	if !slices.Contains(r.withdrawals, "n.role.example DNSKEY") {
+		t.Errorf("its DNSKEY did not go at a look that told its DS gone, the NS untold: %v, steps %v", r.withdrawals, r.taken())
+	}
+}
+
 // What no server told stays as the last look that told it: a DS not told is not a
 // DS gone, and the look moves on only what it told.
 func TestAnRRsetNoServerToldStaysAsLastTold(t *testing.T) {
