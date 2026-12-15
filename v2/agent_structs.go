@@ -268,6 +268,10 @@ type AgentRegistry struct {
 	GossipStateTable      *GossipStateTable
 	HsyncEngine           *hsync.Engine
 	AuditState            *AuditStateManager // auditor only: zone config checks
+	// localAgentReport is LocalAgent as dump-agentregistry gives it, the
+	// config report's copy (conf.InternalMp.mpReport) when the registry
+	// was made: the dump never reads the live config SetupAgent writes.
+	localAgentReport *MultiProviderConf
 }
 
 type AgentBeatPost struct {

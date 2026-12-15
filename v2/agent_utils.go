@@ -57,6 +57,7 @@ func (conf *Config) NewAgentRegistry() *AgentRegistry {
 		// S:              cmap.New[*Agent](),
 		S:                    core.NewStringer[AgentId, *Agent](),
 		LocalAgent:           mp,
+		localAgentReport:     conf.InternalMp.mpReport.Load(),
 		ProviderGroupManager: NewProviderGroupManager(mp.Identity),
 		GossipStateTable:     NewGossipStateTable(mp.Identity),
 	}

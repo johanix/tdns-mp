@@ -17,8 +17,10 @@ import (
 )
 
 // SetupMPCombinerRoutes registers combiner-specific API routes on
-// the existing API router. Called from StartMPCombiner.
+// the existing API router. Called from StartMPCombiner. Their roles over
+// TCP are in mpRouteRoles.
 func (conf *Config) SetupMPCombinerRoutes(ctx context.Context, apirouter *mux.Router) {
+	registerMPRouteRoles()
 	hdb := NewHsyncDB(conf.Config.Internal.KeyDB)
 	sr := apirouter.PathPrefix("/api/v1").Subrouter()
 	sr.HandleFunc("/combiner", APIcombiner(&tdns.Globals.App, conf.Config.Internal.RefreshZoneCh, hdb)).Methods("POST")
