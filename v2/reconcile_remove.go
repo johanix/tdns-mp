@@ -450,7 +450,10 @@ func (one parentSeen) toldDS() bool { return !one.noDS }
 // for it. It asks every address of the parent's servers, found again at every
 // look (parentServersNow). A server whose address could not be looked up has
 // not told, as one that does not answer: the look has not heard every server
-// tell of its DS (dsTold), so it ends no step at once.
+// tell of its DS (dsTold), so it ends no step at once. Nor has a server whose
+// DS reply the reader of #437 did not read (askParent): it is named in a
+// warning, once, with the reader's reason, as the joiner's look names a server
+// it did not hear, since the step's status says only that one has not told.
 var parentLook = func(conf *Config, zone string) (parentSeen, error) {
 	mpzd, ok := Zones.Get(zone)
 	if !ok || mpzd == nil || mpzd.ZoneData == nil {
@@ -466,11 +469,20 @@ var parentLook = func(conf *Config, zone string) (parentSeen, error) {
 	if len(ps.Failed) > 0 && conf.InternalMp.reconciles.sayOnce(canonicalName(name), "parent servers not found "+strings.Join(ps.Failed, " ")) {
 		lg.Warn("the address of a server of the parent could not be looked up; a removal's look has not heard every server", "zone", name, "parent", ps.Parent, "servers", ps.Failed)
 	}
+	var dsUnread []string // the servers whose DS reply was not read
+	var dsWhy error
 	seen, err := parentAtEveryServer(ps.hostPorts(), func(server string, rrtype uint16) ([]dns.RR, error) {
-		return parentAsk(name, ps.Parent, server, rrtype)
+		rrs, err := parentAsk(name, ps.Parent, server, rrtype)
+		if err != nil && rrtype == dns.TypeDS {
+			dsUnread, dsWhy = append(dsUnread, server), err
+		}
+		return rrs, err
 	})
 	if len(ps.Failed) > 0 {
 		seen.dsTold = false
+	}
+	if len(dsUnread) > 0 && conf.InternalMp.reconciles.sayOnce(canonicalName(name), "parent DS not read "+strings.Join(dsUnread, " ")) {
+		lg.Warn("a server of the parent told nothing of the zone's DS; a removal's look has not heard every server", "zone", name, "parent", ps.Parent, "servers", dsUnread, "err", dsWhy)
 	}
 	if err != nil {
 		return seen, fmt.Errorf("zone %s: %w", name, err)
@@ -483,10 +495,25 @@ var parentLook = func(conf *Config, zone string) (parentSeen, error) {
 var parentAsk = askParent
 
 // askParent asks one parent server for the zone's RRset of rrtype, as a look
-// asks it. The DS goes by askParentDS, over TCP when the reply is truncated:
-// what a truncated reply leaves out says nothing of the DS, and a server whose
-// reply is truncated there as well has not told it. So does the NS RRset, by
-// askParentNS.
+// asks it. The DS goes by the reader of #437, askParentDS (parent_ds_look.go),
+// as the joiner's look asks it: over TCP alone with DNSSEC OK, so no reply is
+// truncated, and the reply validated on its own against the keys of parent, the
+// parent as the look's resolver found it (ParentServers.Parent). What it gives
+// is read so (parentAtEveryServer):
+//   - DS records, of a DS RRset that validates Secure, or Insecure at a
+//     provably insecure parent: the server serves them, with the TTLs it
+//     served;
+//   - none and no error, a denial by the parent's own SOA that validates: the
+//     server tells that it serves no DS, if its NS RRset says it holds the
+//     zone;
+//   - an error, for a reply that is Bogus or Indeterminate, a referral, a
+//     denial by another zone's SOA (the child's own among them), a reply
+//     truncated over TCP, no validator, or no answer: the server has not told
+//     its DS (noDS), as one that does not answer, so the look has not heard
+//     every server (dsTold).
+//
+// The NS RRset goes by askParentNS, unvalidated: the parent's NS records for a
+// child are not signed.
 func askParent(zone, parent, server string, rrtype uint16) ([]dns.RR, error) {
 	switch rrtype {
 	case dns.TypeDS:
@@ -497,6 +524,10 @@ func askParent(zone, parent, server string, rrtype uint16) ([]dns.RR, error) {
 	return tdns.AuthQuery(zone, server, rrtype)
 }
 
+// parentNSAskBound bounds one parent server's NS query, a retry over TCP
+// included.
+const parentNSAskBound = 2 * servingAskTimeout
+
 // askParentNS asks one parent server for the zone's NS RRset, read as
 // tdns.AuthQuery reads it, over TCP when the reply is truncated: tdns.AuthQuery
 // reads a truncated reply as whole, and one that holds none of the NS RRset, or
@@ -506,7 +537,7 @@ func askParent(zone, parent, server string, rrtype uint16) ([]dns.RR, error) {
 func askParentNS(zone, server string) ([]dns.RR, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(zone, dns.TypeNS)
-	ctx, cancel := context.WithTimeout(context.Background(), parentDSAskBound) // the DS query's bound, a retry over TCP included
+	ctx, cancel := context.WithTimeout(context.Background(), parentNSAskBound)
 	defer cancel()
 	res, err := exchangeServing(ctx, m, server)
 	if err != nil {

@@ -1087,9 +1087,11 @@ func TestALeaversDSOfAKeyWithoutItsRecordHoldsTheStep(t *testing.T) {
 // Every server told, at a real look as a look asks (askParent): an address that
 // gives no NS RRset, or whose query fails, has not told, nor has one whose DS
 // reply holds no DS and no SOA (parentDSIn). Other providers' DS do not take it
-// back (CodeRabbit 4872521797 on #373).
+// back (CodeRabbit 4872521797 on #373). The replies are unsigned, read through
+// a parent held insecure.
 func TestOnlyEveryServerAnsweringTellsOfTheDS(t *testing.T) {
 	const zone = "told.remove.example."
+	insecureParent(t, zone)
 	const ds = "1 15 2 " + "aa00000000000000000000000000000000000000000000000000000000000000"
 	ask := func(server string, rrtype uint16) ([]dns.RR, error) {
 		return askParent(zone, "remove.example.", server, rrtype)
@@ -1288,7 +1290,9 @@ func TestTheDSWatchWaitsForEveryServerAndNamesTheOneBehind(t *testing.T) {
 
 // parentServer answers as a parent's server does: the delegation in the
 // authority section, the DS in the answer, with no DS a NODATA with the
-// parent's SOA, and its address is what it returns.
+// parent's SOA, and its address is what it returns. It serves them unsigned,
+// so a DS look reads them as they stand only through a parent the validator
+// holds insecure (insecureParent).
 func parentServer(t *testing.T, zone string, ns []string, nsTTL uint32, ds []string, dsTTL uint32) string {
 	t.Helper()
 	return parentServerSOA(t, zone, ns, nsTTL, ds, dsTTL, true)
@@ -1297,10 +1301,6 @@ func parentServer(t *testing.T, zone string, ns []string, nsTTL uint32, ds []str
 // parentServerSOA is parentServer, its NODATA with no SOA unless soa.
 func parentServerSOA(t *testing.T, zone string, ns []string, nsTTL uint32, ds []string, dsTTL uint32, soa bool) string {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	rr := func(s string) dns.RR {
 		got, err := dns.NewRR(s)
 		if err != nil {
@@ -1308,9 +1308,7 @@ func parentServerSOA(t *testing.T, zone string, ns []string, nsTTL uint32, ds []
 		}
 		return got
 	}
-	srv := &dns.Server{PacketConn: pc, Net: "udp", Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
-		m := new(dns.Msg)
-		m.SetReply(q)
+	addr, _ := parentAt(t, func(q, m *dns.Msg) {
 		switch q.Question[0].Qtype {
 		case dns.TypeNS:
 			for _, name := range ns {
@@ -1325,13 +1323,74 @@ func parentServerSOA(t *testing.T, zone string, ns []string, nsTTL uint32, ds []
 				m.Ns = []dns.RR{rr("remove.example. 300 IN SOA ns. hostmaster. 1 1 1 1 1")}
 			}
 		}
-		if err := w.WriteMsg(m); err != nil {
-			t.Error(err)
+	})
+	return addr
+}
+
+// dsAskedOver counts the DS questions a parent's server was asked over each
+// transport.
+type dsAskedOver struct {
+	mu       sync.Mutex
+	udp, tcp int
+}
+
+func (a *dsAskedOver) get() (udp, tcp int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.udp, a.tcp
+}
+
+// parentAt is a parent's server over UDP and TCP at one port, as a look asks
+// it: the NS over UDP, and again over TCP when truncated (askParentNS), the DS
+// over TCP alone (askParentDS). answer makes the reply m to the question q.
+// Its address is what it returns, with the DS questions it was asked.
+func parentAt(t *testing.T, answer func(q, m *dns.Msg)) (string, *dsAskedOver) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	pc, err := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", port))
+	if err != nil {
+		ln.Close()
+		t.Fatalf("listen udp on the tcp port: %v", err)
+	}
+	asked := &dsAskedOver{}
+	serve := func(overTCP bool) dns.HandlerFunc {
+		return func(w dns.ResponseWriter, q *dns.Msg) {
+			if q.Question[0].Qtype == dns.TypeDS {
+				asked.mu.Lock()
+				if overTCP {
+					asked.tcp++
+				} else {
+					asked.udp++
+				}
+				asked.mu.Unlock()
+			}
+			m := new(dns.Msg)
+			m.SetReply(q)
+			answer(q, m)
+			_ = w.WriteMsg(m)
 		}
-	})}
-	go func() { _ = srv.ActivateAndServe() }()
-	t.Cleanup(func() { _ = srv.Shutdown() })
-	return pc.LocalAddr().String()
+	}
+	var started sync.WaitGroup
+	started.Add(2)
+	tcpSrv := &dns.Server{Listener: ln, Handler: serve(true), NotifyStartedFunc: started.Done}
+	udpSrv := &dns.Server{PacketConn: pc, Handler: serve(false), NotifyStartedFunc: started.Done}
+	go func() { _ = tcpSrv.ActivateAndServe() }()
+	go func() { _ = udpSrv.ActivateAndServe() }()
+	started.Wait()
+	t.Cleanup(func() { _ = tcpSrv.Shutdown(); _ = udpSrv.Shutdown() })
+	return ln.Addr().String(), asked
+}
+
+// insecureParent has the DS looks validate through a parent, remove.example.,
+// that the validator holds provably insecure: an unsigned reply is read as it
+// stands, a denial only by the parent's own SOA (#437).
+func insecureParent(t *testing.T, zone string) {
+	t.Helper()
+	newDSParent(t, "remove.example.", zone).insecure()
 }
 
 // goneServer is an address nothing answers at.
@@ -1348,6 +1407,7 @@ func goneServer(t *testing.T) string {
 // A real look at the wire, as parentLook asks it (askParent).
 func TestALookReadsEveryServerThatAnswers(t *testing.T) {
 	const zone = "wire.remove.example."
+	insecureParent(t, zone)
 	const (
 		dsKept = "1 15 2 " + "aa00000000000000000000000000000000000000000000000000000000000000"
 		dsGone = "2 15 2 " + "bb00000000000000000000000000000000000000000000000000000000000000"
@@ -1402,96 +1462,78 @@ func TestALookReadsEveryServerThatAnswers(t *testing.T) {
 	}
 }
 
-// truncatingParent serves zone's NS RRset over UDP, and its DS RRset truncated
-// with no DS over UDP. Over TCP the DS reply is ds, a NODATA with the parent's
-// SOA when ds is empty, or truncated again when tcpTruncated.
-func truncatingParent(t *testing.T, zone string, ds []string, tcpTruncated bool) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	pc, err := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", port))
-	if err != nil {
-		ln.Close()
-		t.Fatalf("listen udp on the tcp port: %v", err)
-	}
-	rr := func(s string) dns.RR {
-		got, err := dns.NewRR(s)
-		if err != nil {
-			t.Error(err)
-		}
-		return got
-	}
-	serve := func(overTCP bool) dns.HandlerFunc {
-		return func(w dns.ResponseWriter, q *dns.Msg) {
-			m := new(dns.Msg)
-			m.SetReply(q)
-			switch {
-			case q.Question[0].Qtype == dns.TypeNS:
-				m.Ns = []dns.RR{rr(zone + " 300 IN NS ns1.a.example.")}
-			case !overTCP || tcpTruncated:
-				m.Authoritative, m.Truncated = true, true
-			default:
-				m.Authoritative = true
-				for _, one := range ds {
-					m.Answer = append(m.Answer, rr(zone+" 600 IN DS "+one))
-				}
-				if len(ds) == 0 {
-					m.Ns = []dns.RR{rr("remove.example. 300 IN SOA ns. hostmaster. 1 1 1 1 1")}
-				}
+// A removal's look asks each server for the DS through the reader of #437,
+// askParentDS, as the joiner's look does: over TCP alone with DNSSEC OK, so no
+// reply is truncated and none is asked again, and each reply validated on its
+// own against the parent's keys. It replaces asking over UDP and again over
+// TCP when the reply was truncated (CodeRabbit 4851615313 on #373). A DS RRset
+// that validates is served, with the TTL served; the parent's own denial that
+// validates tells that none is. A reply truncated over TCP, a DS RRset whose
+// signature is over another, and the child's own denial from a server that
+// hosts both have not told the DS: the look has not heard every server, and
+// what they hold is not read. The NS is asked as before.
+func TestARemovalsLookAsksTheDSOverTCPAloneAndValidatesIt(t *testing.T) {
+	const parent, zone = "remove.example.", "tcp.remove.example."
+	p := newDSParent(t, parent, zone)
+	childKey, childPriv := signingKey(t, zone)
+	p.holdKey(zone, childKey) // the child is signed, its key chained through the parent's DS
+	leaver := p.ds(t, 2)
+	childSOA := dsTestRR(t, zone+" 3600 IN SOA ns1."+zone+" hostmaster."+zone+" 1 7200 1800 604800 300")
+	childNSEC := dsTestRR(t, zone+" 3600 IN NSEC www."+zone+" SOA NS RRSIG NSEC DNSKEY")
+	nsecCut := dsTestRR(t, zone+" 3600 IN NSEC zzz."+parent+" NS RRSIG NSEC")
+	server := func(ds func(m *dns.Msg)) (string, *dsAskedOver) {
+		return parentAt(t, func(q, m *dns.Msg) {
+			if q.Question[0].Qtype == dns.TypeNS {
+				m.Ns = []dns.RR{dsTestRR(t, zone+" 300 IN NS ns1.a.example.")}
+				return
 			}
-			_ = w.WriteMsg(m)
-		}
+			m.Authoritative = true
+			ds(m)
+		})
 	}
-	var started sync.WaitGroup
-	started.Add(2)
-	tcpSrv := &dns.Server{Listener: ln, Handler: serve(true), NotifyStartedFunc: started.Done}
-	udpSrv := &dns.Server{PacketConn: pc, Handler: serve(false), NotifyStartedFunc: started.Done}
-	go func() { _ = tcpSrv.ActivateAndServe() }()
-	go func() { _ = udpSrv.ActivateAndServe() }()
-	started.Wait()
-	t.Cleanup(func() { _ = tcpSrv.Shutdown(); _ = udpSrv.Shutdown() })
-	return ln.Addr().String()
-}
-
-// A DS reply truncated over UDP is asked again over TCP: the truncated reply
-// holds no DS, and read as one it told the leaver's DS was not served. Truncated
-// over TCP as well, the server has not told its DS; a whole reply with none
-// still tells it (CodeRabbit on #373).
-func TestATruncatedDSReplyIsNotReadAsNoDS(t *testing.T) {
-	const zone = "tc.remove.example."
-	const leaver = "2 15 2 " + "bb00000000000000000000000000000000000000000000000000000000000000"
 	ask := func(server string, rrtype uint16) ([]dns.RR, error) {
-		return askParent(zone, "remove.example.", server, rrtype)
+		return askParent(zone, parent, server, rrtype)
 	}
 
-	holds := truncatingParent(t, zone, []string{leaver}, false)
+	holds, asked := server(func(m *dns.Msg) { m.Answer = p.sign(t, leaver) })
 	seen, err := parentAtEveryServer([]string{holds}, ask)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(seen.ds, 2) || !seen.dsTold {
-		t.Errorf("the DS over TCP: %v, told %v; want the leaver's DS, told", seen.ds, seen.dsTold)
+	if !slices.Contains(seen.ds, 2) || !seen.dsTold || seen.dsTTL != 3600 {
+		t.Errorf("a DS RRset that validates: %v, told %v, TTL %d; want the leaver's DS, told, its TTL as served", seen.ds, seen.dsTold, seen.dsTTL)
+	}
+	if udp, tcp := asked.get(); udp != 0 || tcp != 1 {
+		t.Errorf("the DS asked over UDP %d times and over TCP %d; want over TCP once", udp, tcp)
 	}
 
-	silent := truncatingParent(t, zone, []string{leaver}, true)
-	seen, err = parentAtEveryServer([]string{holds, silent}, ask)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if seen.dsTold || len(seen.each) != 2 || !seen.each[1].noDS {
-		t.Errorf("truncated over TCP as well: told %v, each %+v; want that server's DS not told", seen.dsTold, seen.each)
-	}
-
-	none := truncatingParent(t, zone, nil, false)
+	none, _ := server(func(m *dns.Msg) { m.Ns = slices.Concat(p.sign(t, p.soa(t)), p.sign(t, nsecCut)) })
 	seen, err = parentAtEveryServer([]string{none}, ask)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(seen.ds) != 0 || !seen.dsTold {
-		t.Errorf("a whole reply with no DS: %v, told %v; want none, told", seen.ds, seen.dsTold)
+		t.Errorf("the parent's own denial that validates: %v, told %v; want none, told", seen.ds, seen.dsTold)
+	}
+
+	for _, c := range []struct {
+		name string
+		ds   func(m *dns.Msg)
+	}{
+		{"a reply truncated over TCP", func(m *dns.Msg) { m.Truncated = true }},
+		{"a DS RRset whose signature is over another", func(m *dns.Msg) { m.Answer = []dns.RR{leaver, p.sign(t, p.ds(t, 3))[1]} }},
+		{"the child's own denial, from a server that hosts both", func(m *dns.Msg) {
+			m.Ns = slices.Concat(signedBy(t, zone, childKey, childPriv, childSOA), signedBy(t, zone, childKey, childPriv, childNSEC))
+		}},
+	} {
+		silent, _ := server(c.ds)
+		seen, err := parentAtEveryServer([]string{none, silent}, ask)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if seen.dsTold || len(seen.each) != 2 || !seen.each[1].noDS || len(seen.ds) != 0 {
+			t.Errorf("%s: told %v, each %+v, DS %v; want that server's DS not told, and none read", c.name, seen.dsTold, seen.each, seen.ds)
+		}
 	}
 }
 
@@ -1558,6 +1600,7 @@ func nsTruncatingParent(t *testing.T, zone string, ns, ds []string, tcpTruncated
 // (CodeRabbit 4872521818 on #373).
 func TestATruncatedNSReplyIsNotReadAsNoNS(t *testing.T) {
 	const zone = "nstc.remove.example."
+	insecureParent(t, zone)
 	const leaver = "2 15 2 " + "bb00000000000000000000000000000000000000000000000000000000000000"
 	ask := func(server string, rrtype uint16) ([]dns.RR, error) {
 		return askParent(zone, "remove.example.", server, rrtype)

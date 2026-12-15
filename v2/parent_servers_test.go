@@ -238,13 +238,14 @@ func TestEveryFailedAddressLookupIsFailed(t *testing.T) {
 	}
 }
 
-// askedParent records the servers a look asks and answers for the parent: the
-// NS RRset ns, and a DS of each of tags.
+// askedParent records the servers a look asks, and the parent each DS is asked
+// of, and answers for the parent: the NS RRset ns, and a DS of each of tags.
 type askedParent struct {
-	zone  string
-	ns    []string
-	tags  []uint16
-	asked []string
+	zone    string
+	ns      []string
+	tags    []uint16
+	asked   []string
+	parents []string // the parent each DS ask was handed, as the reader takes it
 }
 
 func (p *askedParent) answer(server string, rrtype uint16) []dns.RR {
@@ -272,6 +273,9 @@ func (p *askedParent) standIn(t *testing.T) {
 	parentAsk = func(zone, parent, server string, rrtype uint16) ([]dns.RR, error) {
 		if canonicalName(zone) != canonicalName(p.zone) {
 			return nil, errors.New("another zone asked of")
+		}
+		if rrtype == dns.TypeDS {
+			p.parents = append(p.parents, parent)
 		}
 		return p.answer(server, rrtype), nil
 	}
@@ -443,10 +447,103 @@ func TestTheParentIsTheResolversAtTheLook(t *testing.T) {
 	if err != nil || ps.Parent != "example." || !slices.Equal(serverAddrs(ps), []string{"192.0.2.53"}) {
 		t.Fatalf("the parent once the cut moved: %v, %+v", err, ps)
 	}
+	p.parents = nil
 	if _, err := parentLook(conf, zone); err != nil || !slices.Equal(p.asked, []string{"192.0.2.53:53"}) {
 		t.Errorf("the removal's look: %v, asked %v", err, p.asked)
 	}
+	// and the DS reader is handed that parent, by both looks: a denial counts
+	// only by that parent's SOA (#437)
+	if _, err := parentDSLook(conf, zone); err != nil {
+		t.Errorf("the joiner's look: %v", err)
+	}
+	if !slices.Equal(p.parents, []string{"example.", "example."}) {
+		t.Errorf("the parent each look handed the DS reader: %v, want the resolver's, example., at both", p.parents)
+	}
 	if got := mpzd.GetParent(); got != "stale.example." {
 		t.Errorf("the zone's stored parent changed: %q", got)
+	}
+}
+
+// A removal's look reads each server's DS through the reader of #437, handed
+// the parent its resolver found. A server whose reply the reader does not
+// read, here a DS RRset under a signature over another, has not told its DS,
+// as one that does not answer: the step keeps the hour (server-silent), and
+// its status does not say which server, nor why. So the look names that
+// server in a warning, once, with the reader's reason, as the joiner's look
+// names a server it did not hear.
+func TestARemovalsLookNamesTheServerWhoseDSReplyItDidNotRead(t *testing.T) {
+	logs := captureLog(t)
+	const parent, zone = "remove.example.", "dsbogus.remove.example."
+	c := newCachedImr(t)
+	c.zoneCut(parent, parent)
+	c.parentNS(parent, 3600, "ns1.remove.example.", "ns2.remove.example.")
+	c.addrs("ns1.remove.example.", dns.TypeA, 3600, "192.0.2.1")
+	c.nodata("ns1.remove.example.", dns.TypeAAAA)
+	c.addrs("ns2.remove.example.", dns.TypeA, 3600, "192.0.2.2")
+	c.nodata("ns2.remove.example.", dns.TypeAAAA)
+	conf := lookConf(t, zone, c)
+	p := newDSParent(t, parent, zone)
+	serving := func(ds []dns.RR) string {
+		addr, _ := parentAt(t, func(q, m *dns.Msg) {
+			if q.Question[0].Qtype == dns.TypeNS {
+				m.Ns = []dns.RR{dsTestRR(t, zone+" 300 IN NS ns1.a.example.")}
+				return
+			}
+			m.Authoritative, m.Answer = true, ds
+		})
+		return addr
+	}
+	at := map[string]string{
+		"192.0.2.1:53": serving(p.sign(t, p.ds(t, 1))),
+		"192.0.2.2:53": serving([]dns.RR{p.ds(t, 1), p.sign(t, p.ds(t, 2))[1]}),
+	}
+	var parents []string
+	prev := parentAsk
+	t.Cleanup(func() { parentAsk = prev })
+	parentAsk = func(zone, parent, server string, rrtype uint16) ([]dns.RR, error) {
+		if rrtype == dns.TypeDS {
+			parents = append(parents, parent)
+		}
+		return askParent(zone, parent, at[server], rrtype)
+	}
+
+	seen, err := parentLook(conf, zone)
+	switch {
+	case err != nil:
+		t.Fatal(err)
+	case seen.dsTold || len(seen.each) != 2 || seen.each[0].noDS || !seen.each[1].noDS:
+		t.Errorf("told %v, each %+v; want the second server's DS not told", seen.dsTold, seen.each)
+	case !slices.Equal(seen.ds, []uint16{1}):
+		t.Errorf("the DS read %v, want the first server's alone", seen.ds)
+	}
+	if !slices.Equal(parents, []string{parent, parent}) {
+		t.Errorf("the parent handed the reader %v, want the resolver's, %s, at each server", parents, parent)
+	}
+	warned := func() []string {
+		var lines []string
+		for line := range strings.Lines(logs.String()) {
+			if strings.Contains(line, "level=WARN") && strings.Contains(line, "told nothing of the zone's DS") {
+				lines = append(lines, line)
+			}
+		}
+		return lines
+	}
+	lines := warned()
+	if len(lines) != 1 {
+		t.Fatalf("the warnings naming a server whose DS was not read: %q, want one\n%s", lines, logs)
+	}
+	for _, term := range []string{"zone=" + zone, "parent=" + parent, "192.0.2.2:53", "its DS RRset"} {
+		if !strings.Contains(lines[0], term) {
+			t.Errorf("no %s in %q", term, lines[0])
+		}
+	}
+	if strings.Contains(lines[0], "192.0.2.1:53") {
+		t.Errorf("the server whose DS was read is named: %q", lines[0])
+	}
+	if _, err := parentLook(conf, zone); err != nil {
+		t.Fatal(err)
+	}
+	if lines := warned(); len(lines) != 1 {
+		t.Errorf("said again at the next look: %q", lines)
 	}
 }
