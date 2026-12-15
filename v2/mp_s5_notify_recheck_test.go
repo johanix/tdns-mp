@@ -102,8 +102,10 @@ func (p *fakeParent) answersAt53(t *testing.T) {
 		}
 		return server
 	}
-	parentAsk = func(zone, server string, rrtype uint16) ([]dns.RR, error) { return askParent(zone, at(server), rrtype) }
-	parentDSAsk = func(zone, server string) ([]dns.RR, error) { return askParentDS(zone, at(server)) }
+	parentAsk = func(zone, parent, server string, rrtype uint16) ([]dns.RR, error) {
+		return askParent(zone, parent, at(server), rrtype)
+	}
+	parentDSAsk = func(zone, parent, server string) ([]dns.RR, error) { return askParentDS(zone, parent, at(server)) }
 }
 
 func (p *fakeParent) serve(w dns.ResponseWriter, r *dns.Msg) {

@@ -1091,7 +1091,9 @@ func TestALeaversDSOfAKeyWithoutItsRecordHoldsTheStep(t *testing.T) {
 func TestOnlyEveryServerAnsweringTellsOfTheDS(t *testing.T) {
 	const zone = "told.remove.example."
 	const ds = "1 15 2 " + "aa00000000000000000000000000000000000000000000000000000000000000"
-	ask := func(server string, rrtype uint16) ([]dns.RR, error) { return askParent(zone, server, rrtype) }
+	ask := func(server string, rrtype uint16) ([]dns.RR, error) {
+		return askParent(zone, "remove.example.", server, rrtype)
+	}
 	names := []string{"ns1.a.example."}
 	none := parentServer(t, zone, names, 300, nil, 0)
 	other := parentServer(t, zone, names, 300, nil, 0)
@@ -1350,7 +1352,9 @@ func TestALookReadsEveryServerThatAnswers(t *testing.T) {
 		dsKept = "1 15 2 " + "aa00000000000000000000000000000000000000000000000000000000000000"
 		dsGone = "2 15 2 " + "bb00000000000000000000000000000000000000000000000000000000000000"
 	)
-	ask := func(server string, rrtype uint16) ([]dns.RR, error) { return askParent(zone, server, rrtype) }
+	ask := func(server string, rrtype uint16) ([]dns.RR, error) {
+		return askParent(zone, "remove.example.", server, rrtype)
+	}
 
 	dropped := parentServer(t, zone, []string{"ns1.a.example."}, 300, []string{dsKept}, 120)
 	stale := parentServer(t, zone, []string{"ns1.a.example.", "NS1.N.example."}, 600, []string{dsKept, dsGone}, 900)
@@ -1459,7 +1463,9 @@ func truncatingParent(t *testing.T, zone string, ds []string, tcpTruncated bool)
 func TestATruncatedDSReplyIsNotReadAsNoDS(t *testing.T) {
 	const zone = "tc.remove.example."
 	const leaver = "2 15 2 " + "bb00000000000000000000000000000000000000000000000000000000000000"
-	ask := func(server string, rrtype uint16) ([]dns.RR, error) { return askParent(zone, server, rrtype) }
+	ask := func(server string, rrtype uint16) ([]dns.RR, error) {
+		return askParent(zone, "remove.example.", server, rrtype)
+	}
 
 	holds := truncatingParent(t, zone, []string{leaver}, false)
 	seen, err := parentAtEveryServer([]string{holds}, ask)
@@ -1553,7 +1559,9 @@ func nsTruncatingParent(t *testing.T, zone string, ns, ds []string, tcpTruncated
 func TestATruncatedNSReplyIsNotReadAsNoNS(t *testing.T) {
 	const zone = "nstc.remove.example."
 	const leaver = "2 15 2 " + "bb00000000000000000000000000000000000000000000000000000000000000"
-	ask := func(server string, rrtype uint16) ([]dns.RR, error) { return askParent(zone, server, rrtype) }
+	ask := func(server string, rrtype uint16) ([]dns.RR, error) {
+		return askParent(zone, "remove.example.", server, rrtype)
+	}
 
 	dropped := nsTruncatingParent(t, zone, []string{"ns1.a.example."}, nil, false)
 	names := nsTruncatingParent(t, zone, []string{"ns1.a.example.", "ns1.n.example."}, nil, false)

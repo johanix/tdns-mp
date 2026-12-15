@@ -269,13 +269,15 @@ func (p *askedParent) answer(server string, rrtype uint16) []dns.RR {
 func (p *askedParent) standIn(t *testing.T) {
 	prevAsk, prevDSAsk := parentAsk, parentDSAsk
 	t.Cleanup(func() { parentAsk, parentDSAsk = prevAsk, prevDSAsk })
-	parentAsk = func(zone, server string, rrtype uint16) ([]dns.RR, error) {
+	parentAsk = func(zone, parent, server string, rrtype uint16) ([]dns.RR, error) {
 		if canonicalName(zone) != canonicalName(p.zone) {
 			return nil, errors.New("another zone asked of")
 		}
 		return p.answer(server, rrtype), nil
 	}
-	parentDSAsk = func(zone, server string) ([]dns.RR, error) { return parentAsk(zone, server, dns.TypeDS) }
+	parentDSAsk = func(zone, parent, server string) ([]dns.RR, error) {
+		return parentAsk(zone, parent, server, dns.TypeDS)
+	}
 }
 
 // (a) for the removal. A name of the parent's whose address lookup fails is a

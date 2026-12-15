@@ -467,7 +467,7 @@ var parentLook = func(conf *Config, zone string) (parentSeen, error) {
 		lg.Warn("the address of a server of the parent could not be looked up; a removal's look has not heard every server", "zone", name, "parent", ps.Parent, "servers", ps.Failed)
 	}
 	seen, err := parentAtEveryServer(ps.hostPorts(), func(server string, rrtype uint16) ([]dns.RR, error) {
-		return parentAsk(name, server, rrtype)
+		return parentAsk(name, ps.Parent, server, rrtype)
 	})
 	if len(ps.Failed) > 0 {
 		seen.dsTold = false
@@ -487,10 +487,10 @@ var parentAsk = askParent
 // what a truncated reply leaves out says nothing of the DS, and a server whose
 // reply is truncated there as well has not told it. So does the NS RRset, by
 // askParentNS.
-func askParent(zone, server string, rrtype uint16) ([]dns.RR, error) {
+func askParent(zone, parent, server string, rrtype uint16) ([]dns.RR, error) {
 	switch rrtype {
 	case dns.TypeDS:
-		return askParentDS(zone, server)
+		return askParentDS(zone, parent, server)
 	case dns.TypeNS:
 		return askParentNS(zone, server)
 	}
