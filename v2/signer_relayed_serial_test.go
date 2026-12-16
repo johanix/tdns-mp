@@ -179,6 +179,9 @@ func startMPUpstream(t *testing.T, zone, signers string, signed bool, serial uin
 		}
 		m := new(dns.Msg)
 		m.SetReply(r)
+		// The upstream is authoritative for the zone; a secondary takes an
+		// SOA answer without AA as no answer.
+		m.Authoritative = true
 		if soa, err := pzd.GetSOA(); err == nil && soa != nil {
 			m.Answer = append(m.Answer, soa)
 		}
