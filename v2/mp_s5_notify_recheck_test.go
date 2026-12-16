@@ -90,6 +90,33 @@ func newFakeParent(t *testing.T, child string) *fakeParent {
 	return p
 }
 
+// answersAt53 has the parent answer a look's questions until the test ends: a
+// look asks the address the resolver gave, 127.0.0.1, at port 53, and the parent
+// listens at ports of its own. The questions still go over the wire: the NS
+// over UDP, the DS over TCP alone, as the reader of #437 asks it, and read
+// through a validator that holds the parent, which signs nothing, provably
+// insecure, so its replies are read as they stand.
+func (p *fakeParent) answersAt53(t *testing.T) {
+	prevAsk, prevDSAsk := parentAsk, parentDSAsk
+	t.Cleanup(func() { parentAsk, parentDSAsk = prevAsk, prevDSAsk })
+	newDSParent(t, dns.Fqdn(strings.Join(dns.SplitDomainName(p.child)[1:], ".")), p.child).insecure()
+	at := func(server string, rrtype uint16) string {
+		switch {
+		case server != "127.0.0.1:53":
+			return server
+		case rrtype == dns.TypeDS:
+			return net.JoinHostPort("127.0.0.1", strconv.Itoa(int(p.port)))
+		}
+		return p.udp
+	}
+	parentAsk = func(zone, parent, server string, rrtype uint16) ([]dns.RR, error) {
+		return askParent(zone, parent, at(server, rrtype), rrtype)
+	}
+	parentDSAsk = func(zone, parent, server string) ([]dns.RR, error) {
+		return askParentDS(zone, parent, at(server, dns.TypeDS))
+	}
+}
+
 func (p *fakeParent) serve(w dns.ResponseWriter, r *dns.Msg) {
 	m := new(dns.Msg)
 	m.SetReply(r)
@@ -372,6 +399,16 @@ func newNotifyRigWith(t *testing.T, zone, scheme string, signed bool, setup func
 	cached(dsyncName, core.TypeDSYNC, dsync...)
 	cached(target, dns.TypeA, &dns.A{Hdr: dns.RR_Header{Name: target, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 3600}, A: net.ParseIP("127.0.0.1")})
 	cached(target, dns.TypeAAAA)
+	// where a removal's or a joiner's look finds the parent's server, through
+	// the resolver at every look (parentServersNow): the parent's name, its NS
+	// RRset and its server's address
+	parentNS := "ns." + parentZone
+	cached(parentZone, dns.TypeSOA, &dns.SOA{Hdr: dns.RR_Header{Name: parentZone, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 3600},
+		Ns: parentNS, Mbox: "hostmaster." + parentZone, Serial: 1, Refresh: 3600, Retry: 600, Expire: 86400, Minttl: 300})
+	cached(parentZone, dns.TypeNS, &dns.NS{Hdr: dns.RR_Header{Name: parentZone, Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 3600}, Ns: parentNS})
+	cached(parentNS, dns.TypeA, &dns.A{Hdr: dns.RR_Header{Name: parentNS, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 3600}, A: net.ParseIP("127.0.0.1")})
+	cached(parentNS, dns.TypeAAAA)
+	r.parent.answersAt53(t)
 	r.conf.Config.Internal.ImrEngine = imr
 
 	if setup != nil {
