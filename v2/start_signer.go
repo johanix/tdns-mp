@@ -13,6 +13,7 @@ import (
 
 	"github.com/gorilla/mux"
 	tdns "github.com/johanix/tdns/v2"
+	"github.com/johanix/tdns/v2/keylifecycle"
 )
 
 // StartMPSigner starts the MP signer. It starts only the tdns
@@ -111,7 +112,7 @@ func (conf *Config) StartMPSigner(ctx context.Context, apirouter *mux.Router) er
 		e.TakeConfiguredZones()
 	}
 	tdns.StartEngine(&tdns.Globals.App, "KeyStateWorker", func() error {
-		return tdns.KeyStateWorker(ctx, conf.Config)
+		return keylifecycle.KeyStateWorker(ctx, conf.Config)
 	})
 	if e := conf.InternalMp.KeyLifecycle; e != nil {
 		tdns.StartEngineNoError(&tdns.Globals.App, "KeyLifecycleEngine", func() {

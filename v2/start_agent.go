@@ -19,6 +19,7 @@ import (
 
 	tdns "github.com/johanix/tdns/v2"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/keylifecycle"
 )
 
 // The leader's lease when delegationsync.leader-election-ttl is not set, and
@@ -142,7 +143,7 @@ func (conf *Config) StartMPAgent(ctx context.Context, apirouter *mux.Router) err
 		return tdns.Notifier(ctx, conf.Config, conf.Config.Internal.NotifyQ)
 	})
 	tdns.StartEngine(&tdns.Globals.App, "KeyStateWorker", func() error {
-		return tdns.KeyStateWorker(ctx, conf.Config)
+		return keylifecycle.KeyStateWorker(ctx, conf.Config)
 	})
 	// The resigner. SetupAgentAutoZone puts the agent's own zone on its
 	// watchlist; without the engine running, the zone was never renewed.
