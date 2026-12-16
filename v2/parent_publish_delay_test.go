@@ -961,6 +961,31 @@ func TestTheWordAtTheLookWithTheParentReadOnlyAfterKeepsTheHour(t *testing.T) {
 	}
 }
 
+// The word given at the DS step's look starts no wait: the leader's turn can take
+// the step by the word, and forget its wait, before the word's own call is done,
+// and a wait the word started then would count from before the CDS withdrawal
+// (CodeRabbit 4932085313 on #373).
+func TestTheWordAtTheLookStartsNoWait(t *testing.T) {
+	r := newLeaverRigAt(t, "lookwordwait.remove.example.", removalAt(t, 41, "agent", "a,b", "a,n"), removalAt(t, 42, "agent", "a,b", "a"),
+		parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 60, ds: []uint16{1, 2}, dsTTL: 120, dsTold: true})
+	r.newLook()
+	r.parentErr = errors.New("no answer")
+	for range 3 {
+		r.next()
+		r.served(r.parent)
+	}
+	if _, err := r.conf.goOnPastParent(r.zone); err != nil {
+		t.Fatal(err)
+	}
+	rb := &r.conf.InternalMp.reconciles
+	rb.mu.Lock()
+	since, started := rb.zone(canonicalName(r.zone)).since[waitOf(removalKey("n", "ds"), sd(r.v))]
+	rb.mu.Unlock()
+	if started {
+		t.Errorf("the word at the look started the DS step's wait at %s", since)
+	}
+}
+
 // A status read runs the DS step's look as the turn does. One that ran it before
 // the leader took the step by the word, the parent not read, and ends after the
 // first read past the CDS withdrawal, does not change how the step's look passed:

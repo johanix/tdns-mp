@@ -1464,9 +1464,14 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 	}
 	rb.unwatch(key, step, active)
 	// what follows the watch counts from the word (decision 110): the step's
-	// wait is next read only once every voting member holds the step
-	rb.forgetWait(key, waitOf(step, active))
-	rb.sinceFirst(key, waitOf(step, active), time.Now())
+	// wait is next read only once every voting member holds the step. Not at
+	// a look: the leader's turn may have taken the step by the word already,
+	// and its wait counts from its first read past its CDS withdrawal
+	// (removalDSLookTaken; CodeRabbit 4932085313 on #373)
+	if !look {
+		rb.forgetWait(key, waitOf(step, active))
+		rb.sinceFirst(key, waitOf(step, active), time.Now())
+	}
 	seen, _ := conf.parentNow(zone)
 	lg.Warn("the leader's operator gave the word: a removal's step no longer watches the parent", "zone", zone, "step", step, "parent_ns", seen.ns, "parent_ds", seen.ds)
 	conf.askThaw(zone)
