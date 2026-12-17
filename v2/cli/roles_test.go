@@ -192,26 +192,19 @@ func TestEachRoleHasItsDaemonRecord(t *testing.T) {
 	}
 }
 
-// Each role's daemon record names its daemon's binary where make install
-// and the package put it (cmd/mp<role>/Makefile, utils/Makefile.common):
-// daemon start and restart run it for an entry with no command:. No other
-// program runs an mp daemon. config add's entries, with no command:, and
-// their start are tested through the binary (cmd/mpcli,
-// TestConfigAddEntryStartsTheRoleBinary).
-func TestEachRoleHasItsDefaultBinary(t *testing.T) {
-	want := map[string]string{
-		"signer":   "/usr/local/libexec/tdns-mpsigner",
-		"combiner": "/usr/local/libexec/tdns-mpcombiner",
-		"agent":    "/usr/local/libexec/tdns-mpagent",
-		"auditor":  "/usr/local/libexec/tdns-mpauditor",
-	}
-	if len(mpDaemons) != len(want) {
-		t.Fatalf("%d daemons, want %d", len(mpDaemons), len(want))
+// Each role's daemon record names its daemon's default config, and no
+// binary: an entry's command: is its daemon config's service.binary, or
+// config add's --command (cmd/mpcli,
+// TestConfigAddTakesTheCommandFromServiceBinary).
+func TestEachRoleHasItsDefaultConfig(t *testing.T) {
+	if len(mpDaemons) != len(mpRoleFiles) {
+		t.Fatalf("%d daemons, want %d", len(mpDaemons), len(mpRoleFiles))
 	}
 	for _, d := range mpDaemons {
 		rec := mpDaemonRecord(d.program)
-		if rec.Binary != want[d.role] {
-			t.Errorf("%s: binary %q, want %q", d.role, rec.Binary, want[d.role])
+		//lint:ignore SA1019 tdns ignores the field; tdns-mp must not set it
+		if rec.Binary != "" {
+			t.Errorf("%s: binary %q, want none", d.role, rec.Binary)
 		}
 		if rec.DefaultConfig != mpRoleFiles[d.role] {
 			t.Errorf("%s: default config %q, want %q", d.role, rec.DefaultConfig, mpRoleFiles[d.role])
