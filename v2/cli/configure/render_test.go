@@ -51,15 +51,6 @@ var mpcliRoleNames = map[string]string{
 	"auditor":  "tdns-mpauditor.yaml",
 }
 
-// mpcliDaemonRoles are the daemon types of those entries, as
-// tdnscli.ReadDaemonApi is told them.
-var mpcliDaemonRoles = map[string]string{
-	"agent":    "mpagent",
-	"signer":   "mpsigner",
-	"combiner": "mpcombiner",
-	"auditor":  "mpauditor",
-}
-
 func testLayout(root string) fsLayout {
 	return fsLayout{
 		ConfigDir: filepath.Join(root, "etc"),
@@ -366,40 +357,6 @@ func checkExampleZone(t *testing.T, cv CoordinatedValues, l fsLayout) {
 	}
 }
 
-func checkMpcli(t *testing.T, l fsLayout, out map[string]string, cv CoordinatedValues) {
-	t.Helper()
-	cli := decodeMpcli(t, "tdns-mpcli.yaml", []byte(out[l.mpcli()]))
-	seen := map[string]bool{}
-	for _, e := range cli.Apiservers {
-		file := mpcliRoleNames[e.Name]
-		seen[e.Name] = true
-		if filepath.Base(e.ConfigFile) != file {
-			t.Errorf("mpcli %s: config-file %q, want .../%s", e.Name, e.ConfigFile, file)
-		}
-		daemon, rendered := out[e.ConfigFile]
-		if !rendered {
-			t.Errorf("mpcli %s: config-file %q was not generated", e.Name, e.ConfigFile)
-			continue
-		}
-		// tdns-mpcli finds the daemon's local admin socket in its config,
-		// as tdns does: the config must serve one.
-		info, err := tdnscli.ReadDaemonApi(e.ConfigFile, mpcliDaemonRoles[e.Name])
-		if err != nil {
-			t.Errorf("mpcli %s: daemon config %s: %v", e.Name, e.ConfigFile, err)
-			continue
-		}
-		if info.Socket == "" || info.SocketError != "" {
-			t.Errorf("mpcli %s: daemon config %s serves no local admin socket (%s)", e.Name, e.ConfigFile, info.SocketError)
-		}
-		if strings.Contains(daemon, "apikey") {
-			t.Errorf("mpcli %s: daemon config %s still has an API key", e.Name, e.ConfigFile)
-		}
-	}
-	if seen["auditor"] != (cv.Auditor.Identity != "") {
-		t.Errorf("mpcli auditor entry present=%v, auditor configured=%v", seen["auditor"], cv.Auditor.Identity != "")
-	}
-}
-
 func TestRenderedConfigsLoad(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -511,7 +468,6 @@ func TestRenderedConfigsLoad(t *testing.T) {
 			}
 
 			checkExampleZone(t, cv, l)
-			checkMpcli(t, l, out, cv)
 		})
 	}
 }

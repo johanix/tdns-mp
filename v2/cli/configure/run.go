@@ -11,8 +11,8 @@
  *   4. diff preview + top-level confirmation
  *   5. live-server gate (Spec.LiveTargets)
  *   6. generation of missing material (Spec.GenerateMaterial)
- *   7. atomic write + backup of every changed file (a CreateOnly
- *      file is created atomically, never replaced)
+ *   7. atomic write + backup of every changed file
+ *   8. what comes after (Spec.AfterApply), also when no file changed
  *
  * State is passed opaquely as `any` — the app owns the shape.
  * The library never inspects it.
@@ -21,10 +21,8 @@ package configure
 
 import (
 	"bufio"
-	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"slices"
 )
@@ -59,12 +57,12 @@ type Spec struct {
 	// certs, etc. Existing files must be left untouched.
 	GenerateMaterial func(state any) error
 
-	// CreateOnly are paths of Paths the flow writes only when they do
-	// not exist: an existing one is left as it is, whatever RenderAll
-	// gives for it, and so is one that appears while the flow runs
-	// (the write checks again, atomically). For a file other tools
-	// maintain once it is there.
-	CreateOnly []string
+	// AfterApply runs once the files are as the operator confirmed
+	// them: after the write, or with nothing to write when no file
+	// changes. Not when the operator declines, or a step before
+	// fails. configure adds the CLI entries here, which are made from
+	// the files on disk.
+	AfterApply func(state any) error
 }
 
 // Run drives the full bootstrap flow.
@@ -80,24 +78,13 @@ func run(spec Spec, w io.Writer, in *bufio.Reader) error {
 
 	fmt.Fprintln(w, "Reading any existing configuration…")
 	existing := make(map[string]string, len(spec.Paths))
-	keep := map[string]bool{} // CreateOnly paths that exist
 	for _, p := range spec.Paths {
 		content, err := ReadFileIfExists(p)
 		if err != nil {
 			return err
 		}
 		existing[p] = content
-		if slices.Contains(spec.CreateOnly, p) {
-			// An empty file is there too: Lstat, not the content.
-			if _, err := os.Lstat(p); err == nil {
-				keep[p] = true
-			} else if !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
-		}
 		switch {
-		case keep[p]:
-			fmt.Fprintf(w, "  %s: %d bytes, left as it is\n", p, len(content))
 		case content == "":
 			fmt.Fprintf(w, "  %s: (not present)\n", p)
 		default:
@@ -127,40 +114,44 @@ func run(spec Spec, w io.Writer, in *bufio.Reader) error {
 		if !ok {
 			return fmt.Errorf("RenderAll did not produce content for %s; a missing-key here would silently clobber the existing file with empty YAML", path)
 		}
-		if keep[path] {
-			continue
-		}
 		changes = append(changes, FileChange{
 			Path:   path,
 			OldTxt: existing[path],
 			NewTxt: newTxt,
-			// Absent when read, but another tool may create it
-			// before the write (config add, while the interview
-			// runs): the write replaces no file.
-			CreateOnly: slices.Contains(spec.CreateOnly, path),
 		})
 	}
 
-	if !confirmApply(w, in, changes) {
-		fmt.Fprintln(w, "\nAborted. No files changed.")
-		return nil
-	}
-
-	if spec.LiveTargets != nil {
-		if err := gateLiveServers(w, in, spec.LiveTargets(state), changes); err != nil {
-			fmt.Fprintln(w, "\n"+err.Error())
+	if !slices.ContainsFunc(changes, FileChange.Changed) {
+		// Nothing to write; what comes after still runs (an entry that
+		// a previous run could not add, say).
+		fmt.Fprintln(w, "\nNo changes to apply.")
+	} else {
+		if !confirmApply(w, in, changes) {
+			fmt.Fprintln(w, "\nAborted. No files changed.")
 			return nil
 		}
-	}
 
-	if spec.GenerateMaterial != nil {
-		if err := spec.GenerateMaterial(state); err != nil {
-			return fmt.Errorf("generate material: %w", err)
+		if spec.LiveTargets != nil {
+			if err := gateLiveServers(w, in, spec.LiveTargets(state), changes); err != nil {
+				fmt.Fprintln(w, "\n"+err.Error())
+				return nil
+			}
+		}
+
+		if spec.GenerateMaterial != nil {
+			if err := spec.GenerateMaterial(state); err != nil {
+				return fmt.Errorf("generate material: %w", err)
+			}
+		}
+
+		if _, err := applyChanges(w, changes); err != nil {
+			return fmt.Errorf("apply: %w", err)
 		}
 	}
-
-	if _, err := applyChanges(w, changes); err != nil {
-		return fmt.Errorf("apply: %w", err)
+	if spec.AfterApply != nil {
+		if err := spec.AfterApply(state); err != nil {
+			return err
+		}
 	}
 	fmt.Fprintln(w, "\nDone.")
 	return nil

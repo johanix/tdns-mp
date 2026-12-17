@@ -15,8 +15,12 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
+	"syscall"
 
 	"github.com/spf13/cobra"
+
+	tdnscli "github.com/johanix/tdns/v2/cli"
 )
 
 // Cmd is the `tdns-mpcli configure` cobra command.
@@ -24,34 +28,40 @@ var Cmd = &cobra.Command{
 	Use:   "configure",
 	Short: "Interactive bootstrap for tdns-mp config files",
 	Long: `Interview the user and emit coordinated configs for
-tdns-mpagent, tdns-mpsigner, tdns-mpcombiner, tdns-mpcli and,
-optionally, tdns-mpauditor under /etc/tdns/, plus the example
-zone mptest.example. that the generated stack loads, signs
-and serves.
+tdns-mpagent, tdns-mpsigner, tdns-mpcombiner and, optionally,
+tdns-mpauditor under /etc/tdns/, plus the example zone
+mptest.example. that the generated stack loads, signs and
+serves. Each config names its daemon's binary (service.binary),
+in the directory asked for.
 
-tdns-mpcli reaches each daemon, as root on this host, over the
-local admin socket its config names: the generated CLI config
-has one entry per daemon (signer, combiner, agent, auditor),
-naming the daemon's config. No API keys, no certificate pins.
+Then each daemon gets its access file, when it has none, and a
+complete entry in the CLI config, made by "config add": named
+after its role (signer, combiner, agent, auditor), with its
+command: from service.binary. An entry that is already there is
+left alone. As root on this host, tdns-mpcli reaches each daemon
+over its local admin socket; for the TCP API, enrol your client
+certificate once the daemon runs ("config update <role> --cert").
 
 Safe to re-run: existing values become the prompt defaults,
-and existing keys, certificates and the example zone file
-are left alone. Live servers (those that answer a ping on
-their local admin socket) must be explicitly confirmed before
-their config is replaced.
+and existing keys, certificates, access files and the example
+zone file are left alone. Live servers (those that answer a
+ping on their local admin socket) must be explicitly confirmed
+before their config is replaced.
 
-tdns-mpcli.yaml is written only when it does not exist yet.
-Once it does, "tdns-mpcli config add" and "config update"
-maintain it, and configure leaves it alone.`,
+It writes under /etc/tdns, so it runs as root.`,
 	RunE: runConfigureCmd,
 }
 
 func runConfigureCmd(cmd *cobra.Command, args []string) error {
+	cliConfig := tdnscli.DefaultCliConfigFile
+	if f := cmd.Flag("config"); f != nil && f.Changed {
+		cliConfig = f.Value.String()
+	}
+	if err := checkWritable(defaultLayout.ConfigDir, filepath.Dir(cliConfig)); err != nil {
+		return err
+	}
 	return Run(Spec{
 		Paths: allConfigPaths(),
-		// config add and config update maintain it once it exists:
-		// replacing it would undo what they wrote.
-		CreateOnly: []string{pathMpcli},
 
 		ReadExisting: func() (any, error) {
 			return readExistingCoordinated()
@@ -72,11 +82,35 @@ func runConfigureCmd(cmd *cobra.Command, args []string) error {
 		GenerateMaterial: func(state any) error {
 			return generateMissingMaterial(state.(CoordinatedValues), defaultLayout)
 		},
+
+		AfterApply: func(state any) error {
+			return addEntries(os.Stdout, state.(CoordinatedValues), defaultLayout,
+				entryOptions{Ctx: cmd.Context(), CliConfig: cliConfig, Root: cmd.Root()})
+		},
 	})
 }
 
+// checkWritable refuses, before any question, a run that could not write
+// its files: the daemon configs, keys and certificates under dirs[0], and
+// the CLI config in dirs[1]. A directory that is not there yet is judged
+// by the nearest one above it that is, where it would be made.
+func checkWritable(dirs ...string) error {
+	for _, d := range dirs {
+		for {
+			if _, err := os.Stat(d); err == nil || filepath.Dir(d) == d {
+				break
+			}
+			d = filepath.Dir(d)
+		}
+		if err := syscall.Access(d, 0x2); err != nil { // W_OK
+			return fmt.Errorf("cannot write in %s (%v); this writes the daemon configs and the CLI config there, so run it as root. Nothing was asked or written", d, err)
+		}
+	}
+	return nil
+}
+
 // liveTargetsFor lists the daemons whose configs the flow may
-// replace, for the live-server gate. mpcli itself is not a server.
+// replace, for the live-server gate.
 // Each is probed on the local admin socket its config on disk names
 // (the running daemon's), so the paths are the configs themselves.
 func liveTargetsFor(cv CoordinatedValues) []LiveTarget {

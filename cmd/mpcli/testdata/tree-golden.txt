@@ -8451,25 +8451,27 @@ use: configure
 short: Interactive bootstrap for tdns-mp config files
 long: |
   Interview the user and emit coordinated configs for
-  tdns-mpagent, tdns-mpsigner, tdns-mpcombiner, tdns-mpcli and,
-  optionally, tdns-mpauditor under /etc/tdns/, plus the example
-  zone mptest.example. that the generated stack loads, signs
-  and serves.
+  tdns-mpagent, tdns-mpsigner, tdns-mpcombiner and, optionally,
+  tdns-mpauditor under /etc/tdns/, plus the example zone
+  mptest.example. that the generated stack loads, signs and
+  serves. Each config names its daemon's binary (service.binary),
+  in the directory asked for.
   
-  tdns-mpcli reaches each daemon, as root on this host, over the
-  local admin socket its config names: the generated CLI config
-  has one entry per daemon (signer, combiner, agent, auditor),
-  naming the daemon's config. No API keys, no certificate pins.
+  Then each daemon gets its access file, when it has none, and a
+  complete entry in the CLI config, made by "config add": named
+  after its role (signer, combiner, agent, auditor), with its
+  command: from service.binary. An entry that is already there is
+  left alone. As root on this host, tdns-mpcli reaches each daemon
+  over its local admin socket; for the TCP API, enrol your client
+  certificate once the daemon runs ("config update <role> --cert").
   
   Safe to re-run: existing values become the prompt defaults,
-  and existing keys, certificates and the example zone file
-  are left alone. Live servers (those that answer a ping on
-  their local admin socket) must be explicitly confirmed before
-  their config is replaced.
+  and existing keys, certificates, access files and the example
+  zone file are left alone. Live servers (those that answer a
+  ping on their local admin socket) must be explicitly confirmed
+  before their config is replaced.
   
-  tdns-mpcli.yaml is written only when it does not exist yet.
-  Once it does, "tdns-mpcli config add" and "config update"
-  maintain it, and configure leaves it alone.
+  It writes under /etc/tdns, so it runs as root.
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output

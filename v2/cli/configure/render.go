@@ -283,7 +283,6 @@ func renderAllIn(cv CoordinatedValues, l fsLayout) (map[string]string, error) {
 		{l.mpagent(), "templates/mpagent.yaml.tmpl"},
 		{l.mpsigner(), "templates/mpsigner.yaml.tmpl"},
 		{l.mpcombiner(), "templates/mpcombiner.yaml.tmpl"},
-		{l.mpcli(), "templates/mpcli.yaml.tmpl"},
 	}
 	// Auditor is optional. Add its template only when the operator
 	// opted in via the interview (signalled by a non-empty

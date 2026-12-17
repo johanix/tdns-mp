@@ -11,7 +11,7 @@ import "path/filepath"
 // generated configs name. `configure` always uses defaultLayout; tests
 // render into a temporary tree.
 type fsLayout struct {
-	ConfigDir string // daemon and CLI configs
+	ConfigDir string // daemon configs
 	ZoneDir   string // the example zone's zone file
 	DbDir     string // daemon databases
 	LogDir    string // daemon and CLI logs
@@ -30,7 +30,6 @@ func (l fsLayout) mpagent() string    { return l.configFile("tdns-mpagent.yaml")
 func (l fsLayout) mpsigner() string   { return l.configFile("tdns-mpsigner.yaml") }
 func (l fsLayout) mpcombiner() string { return l.configFile("tdns-mpcombiner.yaml") }
 func (l fsLayout) mpauditor() string  { return l.configFile("tdns-mpauditor.yaml") }
-func (l fsLayout) mpcli() string      { return l.configFile("tdns-mpcli.yaml") }
 
 // exampleZoneFile is the zone file the combiner loads the example zone from.
 func (l fsLayout) exampleZoneFile() string {
@@ -42,14 +41,14 @@ var (
 	pathMpsigner   = defaultLayout.mpsigner()
 	pathMpcombiner = defaultLayout.mpcombiner()
 	pathMpauditor  = defaultLayout.mpauditor()
-	pathMpcli      = defaultLayout.mpcli()
 )
 
 // allConfigPaths returns the config file paths in a stable order
-// (agent, signer, combiner, auditor, mpcli). Iteration order
+// (agent, signer, combiner, auditor). The CLI config is not among them:
+// config add writes its entries (entries.go). Iteration order
 // matters for deterministic diff output. The auditor file is
 // always listed; whether content is rendered for it depends on
 // whether the operator opted in (AuditorValues.Identity != "").
 func allConfigPaths() []string {
-	return []string{pathMpagent, pathMpsigner, pathMpcombiner, pathMpauditor, pathMpcli}
+	return []string{pathMpagent, pathMpsigner, pathMpcombiner, pathMpauditor}
 }

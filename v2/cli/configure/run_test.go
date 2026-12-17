@@ -11,98 +11,51 @@ import (
 	"testing"
 )
 
-// A CreateOnly file is written when it is not there, and left as it is
-// when it is, empty or not: tdns-mpcli.yaml, which config add and config
-// update maintain once it exists. The other files are written as before.
-func TestCreateOnlyFileIsWrittenOnlyWhenAbsent(t *testing.T) {
+// AfterApply runs once the files are as confirmed: after the write, and
+// also when nothing changed (it adds what an earlier run could not). Not
+// when the operator declines.
+func TestAfterApplyRunsOnceTheFilesAreThere(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		existing *string // the CreateOnly file's content; nil: not there
-		want     string  // its content afterwards
+		name    string
+		old     string // the daemon config before
+		answer  string // to the confirmation
+		wantRun bool
 	}{
-		{name: "absent", existing: nil, want: "cli: new\n"},
-		{name: "present", existing: ptr("cli: kept\n"), want: "cli: kept\n"},
-		{name: "empty", existing: ptr(""), want: ""},
+		{name: "written", old: "agent: old\n", answer: "yes\n", wantRun: true},
+		{name: "unchanged", old: "agent: new\n", answer: "", wantRun: true},
+		{name: "declined", old: "agent: old\n", answer: "no\n", wantRun: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			daemon := filepath.Join(dir, "tdns-mpagent.yaml")
-			cli := filepath.Join(dir, "tdns-mpcli.yaml")
-			if err := os.WriteFile(daemon, []byte("agent: old\n"), 0o600); err != nil {
+			if err := os.WriteFile(daemon, []byte(tc.old), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if tc.existing != nil {
-				if err := os.WriteFile(cli, []byte(*tc.existing), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
+			var ran string // the daemon config as AfterApply saw it
 			spec := Spec{
-				Paths:        []string{daemon, cli},
-				CreateOnly:   []string{cli},
+				Paths:        []string{daemon},
 				ReadExisting: func() (any, error) { return nil, nil },
 				RunInterview: func(*Prompter, any) (any, error) { return nil, nil },
 				RenderAll: func(any) (map[string]string, error) {
-					return map[string]string{daemon: "agent: new\n", cli: "cli: new\n"}, nil
+					return map[string]string{daemon: "agent: new\n"}, nil
+				},
+				AfterApply: func(any) error {
+					b, err := os.ReadFile(daemon)
+					ran = string(b)
+					return err
 				},
 			}
 			var out strings.Builder
-			if err := run(spec, &out, bufio.NewReader(strings.NewReader("yes\n"))); err != nil {
+			if err := run(spec, &out, bufio.NewReader(strings.NewReader(tc.answer))); err != nil {
 				t.Fatalf("run: %v\n%s", err, out.String())
 			}
-			if got, _ := os.ReadFile(daemon); string(got) != "agent: new\n" {
-				t.Errorf("the daemon config is %q, want it written", got)
-			}
-			got, err := os.ReadFile(cli)
-			if err != nil || string(got) != tc.want {
-				t.Errorf("the CLI config is %q (%v), want %q", got, err, tc.want)
-			}
-			if kept := strings.Contains(out.String(), cli+": "); tc.existing != nil &&
-				(!kept || !strings.Contains(out.String(), "left as it is")) {
-				t.Errorf("output does not say the CLI config is left as it is:\n%s", out.String())
-			}
-			if tc.existing != nil && strings.Contains(out.String(), "wrote "+cli) {
-				t.Errorf("the CLI config was written:\n%s", out.String())
+			switch {
+			case tc.wantRun && ran != "agent: new\n":
+				t.Errorf("AfterApply saw %q, want the confirmed file\n%s", ran, out.String())
+			case !tc.wantRun && ran != "":
+				t.Errorf("AfterApply ran after the operator declined\n%s", out.String())
 			}
 		})
-	}
-}
-
-// A CreateOnly file that another tool creates while configure runs
-// (config add, during the interview) is left as it is: configure
-// looked before it prompted, but the write checks again. Nothing is
-// backed up, and no tempfile is left behind.
-func TestCreateOnlyFileCreatedMeanwhileIsLeftAlone(t *testing.T) {
-	dir := t.TempDir()
-	daemon := filepath.Join(dir, "tdns-mpagent.yaml")
-	cli := filepath.Join(dir, "tdns-mpcli.yaml")
-	const added = "apiservers:\n  - name: agent\n"
-	spec := Spec{
-		Paths:        []string{daemon, cli},
-		CreateOnly:   []string{cli},
-		ReadExisting: func() (any, error) { return nil, nil },
-		RunInterview: func(*Prompter, any) (any, error) {
-			return nil, os.WriteFile(cli, []byte(added), 0o600)
-		},
-		RenderAll: func(any) (map[string]string, error) {
-			return map[string]string{daemon: "agent: new\n", cli: "cli: new\n"}, nil
-		},
-	}
-	var out strings.Builder
-	if err := run(spec, &out, bufio.NewReader(strings.NewReader("yes\n"))); err != nil {
-		t.Fatalf("run: %v\n%s", err, out.String())
-	}
-	if got, _ := os.ReadFile(daemon); string(got) != "agent: new\n" {
-		t.Errorf("the daemon config is %q, want it written", got)
-	}
-	if got, err := os.ReadFile(cli); err != nil || string(got) != added {
-		t.Errorf("the CLI config is %q (%v), want %q", got, err, added)
-	}
-	if !strings.Contains(out.String(), cli+": created meanwhile, left as it is") {
-		t.Errorf("output does not say the CLI config is left as it is:\n%s", out.String())
-	}
-	left, err := filepath.Glob(filepath.Join(dir, "tdns-mpcli.yaml.*"))
-	if err != nil || len(left) > 0 {
-		t.Errorf("backups or tempfiles left: %v (%v)", left, err)
 	}
 }
 
@@ -132,5 +85,3 @@ func TestCreateFileNeverReplaces(t *testing.T) {
 		t.Errorf("tempfiles left: %v", left)
 	}
 }
-
-func ptr(s string) *string { return &s }
