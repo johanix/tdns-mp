@@ -183,3 +183,21 @@ func TestConfigureChecksAnOldEntry(t *testing.T) {
 		t.Errorf("the old entry was changed:\n%s", b)
 	}
 }
+
+// Each JOSE keypair gets a KeyID of its own: one that names the key, not
+// its serialization's opening, which every key shares.
+func TestJoseKeyIDsDiffer(t *testing.T) {
+	dir := t.TempDir()
+	seen := map[string]string{}
+	for _, role := range []string{"agent", "signer", "combiner"} {
+		priv := filepath.Join(dir, role+".jose.priv.json")
+		_, id, gen, err := EnsureJoseKeypair(priv)
+		if err != nil || !gen {
+			t.Fatalf("%s: generated %v, %v", role, gen, err)
+		}
+		if other, dup := seen[id]; dup {
+			t.Errorf("%s and %s have the same KeyID %s", other, role, id)
+		}
+		seen[id] = role
+	}
+}
