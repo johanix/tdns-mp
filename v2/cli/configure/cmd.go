@@ -25,32 +25,25 @@ import (
 	tdnscli "github.com/johanix/tdns/v2/cli"
 )
 
+// quickstartURL is the guide config mwe takes as read: what must be in
+// place first, what it asks and writes, and what comes after. The guide
+// is kept in step with the interview (TestQuickstartHasTheInterview).
+const quickstartURL = "https://github.com/johanix/tdns-mp/blob/main/guide/quickstart.md"
+
 // NewMweCmd is tdns-mpcli's "config mwe", mounted under the config
 // command tdns makes (NewCliConfigCmd): a complete provider on this host.
 func NewMweCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "mwe",
 		Short: "Write a complete provider configuration on this host",
-		Long: `Writes a complete provider configuration on this host, under
-/etc/tdns: the configs of tdns-mpsigner, tdns-mpcombiner, tdns-mpagent
-and, if you want one, tdns-mpauditor; their keys and certificates; the
-example zone mptest.example., which the provider loads, signs and
-serves; each daemon's access file; and an entry for each daemon in the
-CLI config. It says so first, and asks before it does anything.
+		Long: `Writes a complete tdns-mp provider configuration on this host:
+the configs of tdns-mpsigner, tdns-mpcombiner, tdns-mpagent and, if you
+want one, tdns-mpauditor, under /etc/tdns, and an entry for each in the
+CLI config. Safe to run again: existing values are the defaults.
 
-Each daemon config names its binary (service.binary), in the directory
-you give; the binaries must be there. Each entry is made by "config
-add": named after its role (signer, combiner, agent, auditor), with
-its command: from service.binary. As root on this host, tdns-mpcli
-reaches each daemon over its local admin socket; for the TCP API,
-enrol your client certificate once the daemon runs:
-
-   tdns-mpcli config update <role> --cert
-
-Safe to run again: existing values are the defaults, and existing
-keys, certificates, access files, the example zone and entries are
-left as they are. A running daemon's config is replaced only when you
-confirm it.
+The quickstart guide is a prerequisite. It says what must be in place
+first, what config mwe asks and writes, and what to do after:
+   ` + quickstartURL + `
 
 There is no --role: a tdns-mp daemon does not run alone, so config
 mwe makes all of them. It writes under /etc/tdns, so it runs as root.`,
@@ -76,20 +69,14 @@ alone. config mwe makes the whole provider, every daemon at once:
 
 // mweIntro is what config mwe will do, said before it asks anything.
 func mweIntro(cliConfig string) string {
-	return `config mwe writes a complete provider configuration on this host:
+	return `config mwe writes a complete tdns-mp provider configuration on this
+host, and an entry for each daemon in the CLI config
+   ` + cliConfig + `
 
-  - in /etc/tdns, the configs of tdns-mpsigner, tdns-mpcombiner,
-    tdns-mpagent and, if you want one, tdns-mpauditor
-  - their keys and certificates, where missing
-  - each daemon's access file, where missing
-  - the example zone mptest.example., where missing
-  - an entry for each daemon in the CLI config
-       ` + cliConfig + `
-
-It asks some questions first, and shows each change to a file before
-it writes any. Existing values are the defaults; existing keys,
-certificates, access files, the example zone and entries stay as they
-are.`
+Read the quickstart guide before you go on: it is a prerequisite. It
+says what must be in place first, what config mwe asks and writes,
+and what to do after:
+   ` + quickstartURL
 }
 
 func runConfigureCmd(cmd *cobra.Command, args []string) error {

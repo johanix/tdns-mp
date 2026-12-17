@@ -31,6 +31,16 @@ type Validator func(string) error
 type Prompter struct {
 	In  *bufio.Reader
 	Out io.Writer
+
+	// asked, when set, is told each question as it is asked: a test
+	// holds the quickstart guide to the interview with it.
+	asked func(label string)
+}
+
+func (p *Prompter) tell(label string) {
+	if p.asked != nil {
+		p.asked(strings.TrimSpace(label))
+	}
 }
 
 // NewPrompter returns a Prompter bound to os.Stdin / os.Stdout.
@@ -42,6 +52,7 @@ func NewPrompter() *Prompter {
 // the default. The validator runs on the effective value;
 // failure re-prompts.
 func (p *Prompter) Ask(label, dflt string, v Validator) string {
+	p.tell(label)
 	for {
 		if dflt != "" {
 			fmt.Fprintf(p.Out, "%s [%s]: ", label, dflt)
@@ -80,6 +91,7 @@ func (p *Prompter) AskIdentity(label, dflt string) string {
 // AskYesNo prompts [Y/n] / [y/N]. Empty input returns
 // `defaultYes`. Any non-"n"-starting answer counts as yes.
 func (p *Prompter) AskYesNo(label string, defaultYes bool) bool {
+	p.tell(label)
 	tag := "[Y/n]"
 	if !defaultYes {
 		tag = "[y/N]"

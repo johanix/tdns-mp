@@ -77,7 +77,11 @@ The audit identity (`audit.example.`) follows the same
 DNS-discovery model as any agent identity: URI, SVCB and
 JWK records published under that name. If the auditor
 was generated via `tdns-mpcli config mwe`, those records
-are already being served by the auditor's auto-zone.
+are already being served by the auditor's auto-zone. That
+zone must be published like the agent zone: see
+[Quickstart §4](quickstart.md#4-publish-the-agent-zone).
+`config mwe` does not ask for its secondaries: set
+`multi-provider.local` in `tdns-mpauditor.yaml` by hand.
 
 ## 3. Configuring an Auditor
 
