@@ -38,10 +38,11 @@ Have all of this in place, or decided on, before you run
    and `tdns-mpcli` on the PATH, for example
    `/usr/local/bin/tdns-mpcli`, and `openssl` (for the
    TLS certificates).
-2. **A public IPv4 address that the host listens on.**
-   You give it as the public IP. Other providers' agents
-   reach yours at that address on port 8054, UDP and TCP:
-   that port must be open to them.
+2. **A public IPv4 address that the host listens on,
+   with an available port for the agent** (default:
+   port 8054). You give the address as the public IP.
+   Other providers' agents reach yours at that address
+   and port, UDP and TCP: the port must be open to them.
 3. **A provider zone.** An existing zone that you control,
    delegated in the public DNS and signed, for example
    `alpha.example.`. You will add a signed delegation to
@@ -229,8 +230,8 @@ and the same for `signer` and `agent`.
 ## 4. Publish the Agent Zone
 
 The agent serves its zone, `agent.alpha.example.`, on its
-DNS port, `192.0.2.10:8054`, and signs it with keys of its
-own. The zone holds the URI, SVCB and JWK records that
+DNS port (default 8054; `192.0.2.10:8054` here), and signs
+it with keys of its own. The zone holds the URI, SVCB and JWK records that
 other providers' agents (and an auditor) look up to find
 this agent and to check what it signs. They take only
 data that validates. So the agent zone must be reachable
