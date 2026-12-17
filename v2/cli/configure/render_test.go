@@ -243,12 +243,10 @@ func decodeMpcli(t *testing.T, name string, body []byte) mpcliFile {
 		if _, known := mpcliRoleNames[e.Name]; !known && e.Role == "" {
 			t.Errorf("%s: apiserver %q is neither a name tdns-mpcli looks up nor an instance with role:", name, e.Name)
 		}
-		// The socket model: the daemon is reached over the local admin
-		// socket its config names. A TCP entry would need pins and a
-		// client certificate, and the tdns-mp commands are served to the
-		// socket only.
-		if e.ConfigFile == "" || e.BaseURL != "" || len(e.Pins) != 0 {
-			t.Errorf("%s: apiserver %q: config-file %q, baseurl %q, pins %v; want a config-file: and no TCP address", name, e.Name, e.ConfigFile, e.BaseURL, e.Pins)
+		// As config add writes it: complete (config-file: and command:),
+		// and a TCP address only with its pins.
+		if e.ConfigFile == "" || e.Command == "" || (e.BaseURL == "") != (len(e.Pins) == 0) {
+			t.Errorf("%s: apiserver %q: config-file %q, command %q, baseurl %q, pins %v; want a config-file:, a command:, and pins with a baseurl:", name, e.Name, e.ConfigFile, e.Command, e.BaseURL, e.Pins)
 		}
 	}
 	return f
