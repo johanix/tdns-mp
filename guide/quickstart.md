@@ -2,7 +2,7 @@
 
 This guide brings up a complete tdns-mp deployment for a
 single provider — combiner, signer and agent on one host,
-optionally with an auditor — using `tdns-mpcli configure`
+optionally with an auditor — using `tdns-mpcli config mwe`
 to generate the configuration files. The generated stack
 carries an example zone, `mptest.example.`, from the
 combiner through the signer to the agent, so you can see
@@ -20,13 +20,17 @@ instead.
 
 You need:
 
-1. A host with the tdns-mp binaries installed:
-   - `/usr/local/libexec/tdns-mpagent`
-   - `/usr/local/libexec/tdns-mpcombiner`
-   - `/usr/local/libexec/tdns-mpsigner`
-   - `/usr/local/libexec/tdns-mpauditor` (optional)
-   - `/usr/local/bin/tdns-mpcli`
-   - `openssl` on the PATH (for the TLS certificates)
+1. A host with the tdns-mp binaries installed. The daemons
+   go in one directory of your choice, for example
+   `/usr/local/libexec`; `config mwe` asks for it:
+   - `tdns-mpagent`
+   - `tdns-mpcombiner`
+   - `tdns-mpsigner`
+   - `tdns-mpauditor` (optional)
+
+   and `tdns-mpcli` on the PATH, for example
+   `/usr/local/bin/tdns-mpcli`, and `openssl` (for the
+   TLS certificates).
 2. A public IP address from which to serve DNS and accept
    peer connections.
 3. A DNS identity per role under a zone you control —
@@ -48,19 +52,27 @@ runs without the delegation.
 Optionally:
 
 4. An auditor identity (e.g. `auditor.alpha.example.`)
-   if you want to run a tdns-mpauditor in parallel. The
-   `configure` command will ask.
+   if you want to run a tdns-mpauditor in parallel.
+   `config mwe` will ask.
 
 ## 2. Generate Configuration
 
 ```sh
-sudo tdns-mpcli configure
+sudo tdns-mpcli config mwe
 ```
 
-The interview asks for:
+It runs as root: it writes under `/etc/tdns`. First it
+says what it will write, and goes on only if you answer
+yes. The interview then asks for:
 
 - **Keys directory** (default `/etc/tdns/keys`).
 - **Certs directory** (default `/etc/tdns/certs`).
+- **Directory of the daemon binaries**, with no default
+  the first time. It must hold `tdns-mpsigner`,
+  `tdns-mpcombiner` and `tdns-mpagent` as executable
+  files, and `tdns-mpauditor` if you want an auditor.
+  Each daemon config names its binary there
+  (`service.binary`).
 - **Public IP** — advertised to peers, in the TLS certs
   and in the example zone.
 - **Internal IP** — the bind address of the management
@@ -89,54 +101,82 @@ and, once you confirm:
    used to secure the CHUNK transport).
 2. Generates any missing TLS certs and keys (one per
    role, used by the management API).
-3. Generates API keys.
-4. Writes YAML configs under `/etc/tdns/`:
+3. Writes YAML configs under `/etc/tdns/`:
    `tdns-mpagent.yaml`, `tdns-mpcombiner.yaml`,
-   `tdns-mpsigner.yaml`, `tdns-mpcli.yaml` and, with an
-   auditor, `tdns-mpauditor.yaml`. `tdns-mpcli.yaml` is
-   written only when it does not exist yet; after that,
-   `tdns-mpcli config add` and `config update` maintain
-   it.
-5. Writes the example zone file
+   `tdns-mpsigner.yaml` and, with an auditor,
+   `tdns-mpauditor.yaml`. It shows each change and asks
+   before it writes.
+4. Writes the example zone file
    `/etc/tdns/zones/mptest.example.zone` if it does not
    exist. Its HSYNC3 records name your agent (and
    auditor); its HSYNCPARAM makes this provider the only
    server and signer. The provider label is derived from
    the agent identity: `alpha` for
    `agent.alpha.example.`.
-6. Pings any already-running daemons before overwriting
+5. Pings any already-running daemons before overwriting
    their config, so you do not get blindsided by a
    restart-on-edit.
+6. Writes each daemon's access file
+   (`/etc/tdns/tdns-mpsigner-access.yaml` and so on) if
+   it has none. It lists no client yet: as root on this
+   host, `tdns-mpcli` reaches each daemon over its local
+   admin socket, which needs no entry there.
+7. Adds an entry for each daemon to the CLI config,
+   `/etc/tdns/tdns-mpcli.yaml`, with `tdns-mpcli config
+   add`: named after its role (`signer`, `combiner`,
+   `agent`, `auditor`), with its `command:` (what
+   `daemon start` runs) taken from `service.binary`. An
+   entry that is already there is left as it is; if
+   `config check` finds a problem with it, `config mwe`
+   says so, with the fix.
+
+It ends with a verdict per daemon, then the commands to
+run next.
 
 Re-runs are safe: existing values become the prompt
-defaults, existing key material and the example zone
-file are left alone, and you are asked before any live
-server's config is replaced.
+defaults, existing key material, access files, entries
+and the example zone file are left alone, and you are
+asked before any live server's config is replaced.
 
 ## 3. Start the Daemons
 
 ```sh
-sudo /usr/local/libexec/tdns-mpcombiner --config /etc/tdns/tdns-mpcombiner.yaml &
-sudo /usr/local/libexec/tdns-mpsigner   --config /etc/tdns/tdns-mpsigner.yaml &
-sudo /usr/local/libexec/tdns-mpagent    --config /etc/tdns/tdns-mpagent.yaml &
-sudo /usr/local/libexec/tdns-mpauditor  --config /etc/tdns/tdns-mpauditor.yaml &   # if configured
+sudo tdns-mpcli combiner daemon start
+sudo tdns-mpcli signer daemon start
+sudo tdns-mpcli agent daemon start
+sudo tdns-mpcli auditor daemon start   # if configured
 ```
 
-The signer binds port 53, which needs root. In
+`daemon start` runs the entry's `command:` with its
+config. The signer binds port 53, which needs root. In
 production these would be unit files or rc.d scripts.
 Order does not matter: each service retries until its
 peers are reachable.
 
-## 4. Verify
+To reach a daemon over TCP as well (from another host,
+or with `--tcp`), enrol your client certificate with it
+once it runs; it is made if you have none:
 
-The management APIs respond:
-
-```
-$ tdns-mpcli combiner ping
-TLS pong from tdns-mpcombiner @ <hostname>: pings: 1, pongs: 1, uptime: 0m16s, ...
+```sh
+sudo tdns-mpcli config update combiner --cert
 ```
 
 and the same for `signer`, `agent` and `auditor`.
+
+## 4. Verify
+
+The CLI config is ok, and the management APIs respond,
+over the local admin socket as root:
+
+```
+$ sudo tdns-mpcli config list
+$ sudo tdns-mpcli combiner ping
+pong (<its local admin socket>) from tdns-mpcombiner @ <hostname>: pings: 1, pongs: 1, uptime: 0m16s, ...
+```
+
+and the same for `signer`, `agent` and `auditor`. With
+`--tcp`, once your certificate is enrolled, the pong
+says `TLS, read-write, certificate <your name>`.
 
 Every role has loaded the example zone and read its
 HSYNCPARAM:
@@ -206,4 +246,4 @@ bump its SOA serial and run
   how data actually moves through the system.
 - [Initial Provider Configuration](initial-provider-configuration.md)
   — when you need to write configs by hand instead of
-  using `configure`.
+  using `config mwe`.
