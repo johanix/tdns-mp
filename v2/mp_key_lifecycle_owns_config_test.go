@@ -7,6 +7,7 @@ import (
 	"time"
 
 	tdns "github.com/johanix/tdns/v2"
+	"github.com/johanix/tdns/v2/keylifecycle"
 	"github.com/miekg/dns"
 )
 
@@ -116,7 +117,7 @@ func TestNoStandbyMintedOnANamedZoneBeforeTheTake(t *testing.T) {
 	conf.Config.Dnssec.Kasp.CheckInterval = "20ms"
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- tdns.KeyStateWorker(ctx, conf.Config) }()
+	go func() { done <- keylifecycle.KeyStateWorker(ctx, conf.Config) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for keyCount(t, kdb, other.ZoneName) < 3 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)

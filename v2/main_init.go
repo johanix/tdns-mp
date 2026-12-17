@@ -17,6 +17,7 @@ import (
 	"github.com/johanix/tdns-transport/v2/transport"
 	tdns "github.com/johanix/tdns/v2"
 	core "github.com/johanix/tdns/v2/core"
+	"github.com/johanix/tdns/v2/keylifecycle"
 	"github.com/miekg/dns"
 )
 
@@ -24,6 +25,11 @@ import (
 // DNS infrastructure setup to tdns.MainInit, then adds MP components
 // (TransportManager, crypto, CHUNK handler, peer registration).
 func (conf *Config) MainInit(ctx context.Context, defaultcfg string) error {
+	// tdns's own key lifecycle, for every zone the owner below does not
+	// claim. Before tdns's MainInit, since a zone's first load already asks
+	// it; the signer's and the agent's start run its worker.
+	keylifecycle.Register()
+
 	// The key lifecycle owner, before tdns's MainInit so it is in place
 	// before any zone's first refresh: it owns nothing until the signer's
 	// start names the zones its config hands to the machine

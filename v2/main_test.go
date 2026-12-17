@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	tdns "github.com/johanix/tdns/v2"
+	"github.com/johanix/tdns/v2/keylifecycle"
 )
 
 // The package's tests stage a change and read the served zone back as if
@@ -21,6 +22,8 @@ import (
 // runs, and not written after that (logTo, #276).
 func TestMain(m *testing.M) {
 	tdns.DefaultPublishCadence = 0
+	// tdns's key lifecycle, as MainInit registers it.
+	keylifecycle.Register()
 	lg, lgAgent, lgEngine, lgSigner = swappable(lg), swappable(lgAgent), swappable(lgEngine), swappable(lgSigner)
 	os.Exit(m.Run())
 }
