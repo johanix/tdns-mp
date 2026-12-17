@@ -3,7 +3,8 @@
  *
  * mpcli configure subpackage: cobra command + wiring.
  *
- * Cmd is exported for registration from cmd/mpcli/shared_cmds.go.
+ * NewMweCmd is exported for cmd/mpcli/shared_cmds.go, which mounts it
+ * as "config mwe".
  * Both the role-specific logic (types, YAML parsers, interview
  * flow, templates) and the generic plumbing (prompts, diff,
  * atomic write, live-ping over the local admin socket, generation
@@ -12,6 +13,7 @@
 package configure
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -23,33 +25,71 @@ import (
 	tdnscli "github.com/johanix/tdns/v2/cli"
 )
 
-// Cmd is the `tdns-mpcli configure` cobra command.
-var Cmd = &cobra.Command{
-	Use:   "configure",
-	Short: "Interactive bootstrap for tdns-mp config files",
-	Long: `Interview the user and emit coordinated configs for
-tdns-mpagent, tdns-mpsigner, tdns-mpcombiner and, optionally,
-tdns-mpauditor under /etc/tdns/, plus the example zone
-mptest.example. that the generated stack loads, signs and
-serves. Each config names its daemon's binary (service.binary),
-in the directory asked for.
+// NewMweCmd is tdns-mpcli's "config mwe", mounted under the config
+// command tdns makes (NewCliConfigCmd): a complete provider on this host.
+func NewMweCmd() *cobra.Command {
+	c := &cobra.Command{
+		Use:   "mwe",
+		Short: "Write a complete provider configuration on this host",
+		Long: `Writes a complete provider configuration on this host, under
+/etc/tdns: the configs of tdns-mpsigner, tdns-mpcombiner, tdns-mpagent
+and, if you want one, tdns-mpauditor; their keys and certificates; the
+example zone mptest.example., which the provider loads, signs and
+serves; each daemon's access file; and an entry for each daemon in the
+CLI config. It says so first, and asks before it does anything.
 
-Then each daemon gets its access file, when it has none, and a
-complete entry in the CLI config, made by "config add": named
-after its role (signer, combiner, agent, auditor), with its
-command: from service.binary. An entry that is already there is
-left alone. As root on this host, tdns-mpcli reaches each daemon
-over its local admin socket; for the TCP API, enrol your client
-certificate once the daemon runs ("config update <role> --cert").
+Each daemon config names its binary (service.binary), in the directory
+you give; the binaries must be there. Each entry is made by "config
+add": named after its role (signer, combiner, agent, auditor), with
+its command: from service.binary. As root on this host, tdns-mpcli
+reaches each daemon over its local admin socket; for the TCP API,
+enrol your client certificate once the daemon runs:
 
-Safe to re-run: existing values become the prompt defaults,
-and existing keys, certificates, access files and the example
-zone file are left alone. Live servers (those that answer a
-ping on their local admin socket) must be explicitly confirmed
-before their config is replaced.
+   tdns-mpcli config update <role> --cert
 
-It writes under /etc/tdns, so it runs as root.`,
-	RunE: runConfigureCmd,
+Safe to run again: existing values are the defaults, and existing
+keys, certificates, access files, the example zone and entries are
+left as they are. A running daemon's config is replaced only when you
+confirm it.
+
+There is no --role: a tdns-mp daemon does not run alone, so config
+mwe makes all of them. It writes under /etc/tdns, so it runs as root.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("role") {
+				cmd.SilenceUsage = true // the refusal says what to run
+				return errors.New(roleRefusal)
+			}
+			return runConfigureCmd(cmd, args)
+		},
+	}
+	// Taken only to refuse it, saying why: tdns-cli's config mwe has one.
+	c.Flags().String("role", "", "not taken: config mwe makes every daemon")
+	_ = c.Flags().MarkHidden("role")
+	return c
+}
+
+// roleRefusal is config mwe's answer to --role.
+const roleRefusal = `config mwe takes no --role: a tdns-mp daemon does not run
+alone. config mwe makes the whole provider, every daemon at once:
+   tdns-mpcli config mwe`
+
+// mweIntro is what config mwe will do, said before it asks anything.
+func mweIntro(cliConfig string) string {
+	return `config mwe writes a complete provider configuration on this host:
+
+  - in /etc/tdns, the configs of tdns-mpsigner, tdns-mpcombiner,
+    tdns-mpagent and, if you want one, tdns-mpauditor
+  - their keys and certificates, where missing
+  - each daemon's access file, where missing
+  - the example zone mptest.example., where missing
+  - an entry for each daemon in the CLI config
+       ` + cliConfig + `
+
+It asks some questions first, and shows each change to a file before
+it writes any. Existing values are the defaults; existing keys,
+certificates, access files, the example zone and entries stay as they
+are.`
 }
 
 func runConfigureCmd(cmd *cobra.Command, args []string) error {
@@ -62,6 +102,7 @@ func runConfigureCmd(cmd *cobra.Command, args []string) error {
 	}
 	return Run(Spec{
 		Paths: allConfigPaths(),
+		Intro: mweIntro(cliConfig),
 
 		ReadExisting: func() (any, error) {
 			return readExistingCoordinated()

@@ -5,6 +5,7 @@
  *
  * Apps populate a Spec and call Run. The library handles:
  *
+ *   0. what it will do (Spec.Intro), and the operator's go-ahead
  *   1. read existing configs (Spec.ReadExisting)
  *   2. interview (Spec.RunInterview, using the Prompter)
  *   3. render templates (Spec.RenderAll)
@@ -25,11 +26,17 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 )
 
 // Spec describes one app's configure flow. All callbacks receive
 // the app-owned state (from ReadExisting, then through Interview).
 type Spec struct {
+	// Intro says what the flow will do. When set, it is said first, and
+	// the flow goes on only on a yes: a no, or the end of the input,
+	// writes nothing.
+	Intro string
+
 	// Paths is the ordered list of files the flow owns. Iteration
 	// order is deterministic for diff output; the first entry
 	// usually matches the "primary" role.
@@ -74,6 +81,17 @@ func Run(spec Spec) error {
 func run(spec Spec, w io.Writer, in *bufio.Reader) error {
 	if err := validateSpec(spec); err != nil {
 		return err
+	}
+
+	if spec.Intro != "" {
+		fmt.Fprintf(w, "%s\n\nGo on? [y/N]: ", spec.Intro)
+		line, _ := in.ReadString('\n')
+		// Only a yes: the end of the input, or anything else, is a no.
+		if a := strings.TrimSpace(line); a != "y" && a != "yes" {
+			fmt.Fprintln(w, "\nNothing written.")
+			return nil
+		}
+		fmt.Fprintln(w)
 	}
 
 	fmt.Fprintln(w, "Reading any existing configuration…")

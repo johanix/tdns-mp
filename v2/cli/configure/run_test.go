@@ -85,3 +85,51 @@ func TestCreateFileNeverReplaces(t *testing.T) {
 		t.Errorf("tempfiles left: %v", left)
 	}
 }
+
+// With an Intro, the flow says what it will do and goes on only on a yes:
+// a no, or the end of the input, reads nothing and writes nothing.
+func TestIntroNeedsAYes(t *testing.T) {
+	for _, tc := range []struct {
+		answer string
+		goOn   bool
+	}{
+		{"y\n", true},
+		{"yes\n", true},
+		{"n\n", false},
+		{"\n", false},
+		{"", false}, // the end of the input
+		{"ok\n", false},
+	} {
+		dir := t.TempDir()
+		daemon := filepath.Join(dir, "tdns-mpagent.yaml")
+		read := false
+		spec := Spec{
+			Intro:        "config mwe writes things.",
+			Paths:        []string{daemon},
+			ReadExisting: func() (any, error) { read = true; return nil, nil },
+			RunInterview: func(*Prompter, any) (any, error) { return nil, nil },
+			RenderAll: func(any) (map[string]string, error) {
+				return map[string]string{daemon: "agent: new\n"}, nil
+			},
+		}
+		input := tc.answer
+		if tc.goOn {
+			input += "yes\n" // and to the change preview
+		}
+		var out strings.Builder
+		if err := run(spec, &out, bufio.NewReader(strings.NewReader(input))); err != nil {
+			t.Fatalf("%q: run: %v", tc.answer, err)
+		}
+		said := out.String()
+		if !strings.HasPrefix(said, "config mwe writes things.\n\nGo on? [y/N]: ") {
+			t.Errorf("%q: does not start with the intro:\n%s", tc.answer, said)
+		}
+		_, err := os.Stat(daemon)
+		if wrote := err == nil; read != tc.goOn || wrote != tc.goOn {
+			t.Errorf("%q: read %v, wrote %v; want both %v\n%s", tc.answer, read, wrote, tc.goOn, said)
+		}
+		if !tc.goOn && !strings.Contains(said, "Nothing written.") {
+			t.Errorf("%q: does not say nothing was written:\n%s", tc.answer, said)
+		}
+	}
+}

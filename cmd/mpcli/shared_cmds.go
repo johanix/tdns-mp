@@ -26,14 +26,16 @@ import (
 func init() {
 	// Global commands (not role-specific)
 	rootCmd.AddCommand(cli.VersionCmd)
-	rootCmd.AddCommand(mpconfigure.Cmd)
 
-	// "config add|update|list|check": maintain the CLI config's
+	// "config add|update|list|check|remote": maintain the CLI config's
 	// apiservers: list. "client init": the operator's own certificate.
 	// Both are tdns's, for the roles mpcli's package registered. Attached
 	// here, before wireInstances runs, so an instance named "config" or
 	// "client" is refused as the collision it is.
-	rootCmd.AddCommand(cli.NewCliConfigCmd())
+	// "config mwe" is tdns-mp's own: a whole provider on this host.
+	config := cli.NewCliConfigCmd()
+	config.AddCommand(mpconfigure.NewMweCmd())
+	rootCmd.AddCommand(config)
 	rootCmd.AddCommand(cli.NewClientTopCmd())
 
 	// Signer. The canonical tree also carries three package-level commands
