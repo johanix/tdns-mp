@@ -119,7 +119,8 @@ func TestConfigureAddsCompleteEntries(t *testing.T) {
 		t.Fatalf("second addEntries: %v\n%s", err, out.String())
 	}
 	said = out.String()
-	if strings.Contains(said, "entry added") || strings.Contains(said, "wrote its access file") || !strings.Contains(said, "  signer: ok, its entry is there already (signer)\n") {
+	if strings.Contains(said, "entry added") || strings.Contains(said, "wrote its access file") || strings.Contains(said, "to change it") ||
+		!strings.Contains(said, "  signer: ok, its entry is there already (signer)\n") {
 		t.Errorf("second run:\n%s", said)
 	}
 	if b, _ := os.ReadFile(access); string(b) != "clients: []\n# mine\n" {

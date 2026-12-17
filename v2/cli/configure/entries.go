@@ -238,9 +238,6 @@ func reportEntries(w io.Writer, cliConfig string, outs []entryOutcome) error {
 		if o.AccessMade {
 			fmt.Fprintf(w, "    wrote its access file %s\n", o.Access)
 		}
-		if o.Res != nil && o.Res.AlreadyKnown != "" && o.Res.Update != "" && o.Check == "" {
-			fmt.Fprintf(w, "    to change it:\n      %s\n", o.Res.Update)
-		}
 		if o.Res != nil {
 			for _, n := range o.Res.Notes {
 				fmt.Fprintf(w, "%s\n", indent("Note: "+n, 4))

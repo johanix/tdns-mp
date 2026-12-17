@@ -8,7 +8,7 @@ package configure
 import "path/filepath"
 
 // fsLayout says where the generated files go and which paths the
-// generated configs name. `configure` always uses defaultLayout; tests
+// generated configs name. `config mwe` always uses defaultLayout; tests
 // render into a temporary tree.
 type fsLayout struct {
 	ConfigDir string // daemon configs
