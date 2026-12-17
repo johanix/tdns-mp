@@ -19,6 +19,7 @@ import (
 	"net"
 	"path/filepath"
 	"slices"
+	"strconv"
 
 	"gopkg.in/yaml.v3"
 )
@@ -55,6 +56,9 @@ type mpsignerYAML struct {
 	Service struct {
 		Binary string `yaml:"binary"`
 	} `yaml:"service"`
+	Listeners struct {
+		Addresses []string `yaml:"addresses"`
+	} `yaml:"listeners"`
 	MultiProvider struct {
 		Identity            string `yaml:"identity"`
 		LongTermJosePrivKey string `yaml:"long_term_jose_priv_key"`
@@ -205,6 +209,8 @@ func parseSignerFile(path string, out *SignerValues, bin *string) error {
 		return err
 	}
 	if content == "" {
+		// No signer yet: the interview offers port 53, as it always did.
+		out.Port53 = true
 		return nil
 	}
 	var y mpsignerYAML
@@ -213,6 +219,11 @@ func parseSignerFile(path string, out *SignerValues, bin *string) error {
 	}
 	out.Identity = y.MultiProvider.Identity
 	*bin = y.Service.Binary
+	for _, a := range y.Listeners.Addresses {
+		if _, port, err := net.SplitHostPort(a); err == nil && port == strconv.Itoa(signerDns53Port) {
+			out.Port53 = true
+		}
+	}
 	return nil
 }
 

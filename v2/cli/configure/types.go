@@ -69,6 +69,11 @@ type AgentValues struct {
 // SignerValues is the coordinated config for tdns-mpsigner.
 type SignerValues struct {
 	Identity string
+	// Port53: the signer also serves DNS on port 53, besides its own
+	// port. Without it the signer is a hidden master: the agent (and
+	// any secondary) transfers from it on its own port, and port 53
+	// is left to whatever else serves on this host.
+	Port53 bool
 }
 
 // CombinerValues is the coordinated config for tdns-mpcombiner.

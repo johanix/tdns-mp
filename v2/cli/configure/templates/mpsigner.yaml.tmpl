@@ -45,7 +45,7 @@ service:
 # Where the signer's DNS service listens: its high port for the
 # local roles, and 53 for everyone else.
 listeners:
-   addresses:      [ '{{.SignerDnsListen}}', '{{.SignerDnsListen53}}' ]
+   addresses:      [ '{{.SignerDnsListen}}'{{if .Signer.Port53}}, '{{.SignerDnsListen53}}'{{end}} ]
    transports:     [ do53 ]
 
 authengine:

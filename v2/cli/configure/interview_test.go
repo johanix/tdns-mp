@@ -5,6 +5,7 @@ package configure
 
 import (
 	"bufio"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -90,6 +91,7 @@ func TestInterviewAsksForTheBinaries(t *testing.T) {
 		"", empty, dir, // binaries: no default, then one without them, then the right one
 		"", "", // public and internal IP
 		"agent.alpha.example", "signer.alpha.example", "combiner.alpha.example",
+		"",         // port 53: the seed's answer (none here: no)
 		"y",        // an auditor: its binary is missing
 		"n",        // then no
 		"", "", "", // agent zone NS and notify, accept
@@ -113,7 +115,7 @@ func TestInterviewAsksForTheBinaries(t *testing.T) {
 
 	// A re-run offers the existing directory: an empty answer takes it.
 	seed := CoordinatedValues{Global: GlobalValues{BinDir: dir, binDirs: []string{dir, "/elsewhere"}}}
-	cv, said = interviewWith(seed, "", "", "", "", "", "agent.alpha.example", "signer.alpha.example", "combiner.alpha.example", "n", "", "", "")
+	cv, said = interviewWith(seed, "", "", "", "", "", "agent.alpha.example", "signer.alpha.example", "combiner.alpha.example", "", "n", "", "", "")
 	if cv.Global.BinDir != dir || !strings.Contains(said, "binaries (tdns-mpsigner, tdns-mpcombiner, tdns-mpagent) ["+dir+"]: ") ||
 		!strings.Contains(said, "the existing configs name binaries in "+dir+", /elsewhere") {
 		t.Errorf("re-run: BinDir %q\n%s", cv.Global.BinDir, said)
@@ -128,5 +130,45 @@ func TestRenderRefusesNoBinDir(t *testing.T) {
 	cv.Global.BinDir = ""
 	if _, err := renderAllIn(cv, testLayout(root)); err == nil || !strings.Contains(err.Error(), "no directory for the daemon binaries") {
 		t.Errorf("render without BinDir: %v", err)
+	}
+}
+
+// The signer serves on port 53 only when asked to: on a host where
+// another nameserver has port 53, it is a hidden master on its own port.
+// A re-run offers what the signer config on disk has.
+func TestSignerPort53IsAsked(t *testing.T) {
+	for _, port53 := range []bool{true, false} {
+		root := t.TempDir()
+		l := testLayout(root)
+		cv := testValues(root, "127.0.0.1", "203.0.113.5", false)
+		cv.Signer.Port53 = port53
+		renderToDisk(t, cv, l)
+		signer, _ := loadDaemonConfig(t, l.mpsigner())
+		on53 := false
+		for _, a := range signer.Listeners.Addresses {
+			if _, port, _ := net.SplitHostPort(a); port == "53" {
+				on53 = true
+			}
+		}
+		if on53 != port53 {
+			t.Errorf("Port53 %v: the signer listens on %v", port53, signer.Listeners.Addresses)
+		}
+		var seeded SignerValues
+		var bin string
+		if err := parseSignerFile(l.mpsigner(), &seeded, &bin); err != nil || seeded.Port53 != port53 {
+			t.Errorf("Port53 %v: a re-run offers %v (%v)", port53, seeded.Port53, err)
+		}
+	}
+	// No signer config yet: port 53 is offered.
+	var first SignerValues
+	var bin string
+	if err := parseSignerFile(filepath.Join(t.TempDir(), "absent.yaml"), &first, &bin); err != nil || !first.Port53 {
+		t.Errorf("first run: Port53 %v (%v), want it offered", first.Port53, err)
+	}
+	// The port table says what the signer binds.
+	var b strings.Builder
+	showPortTable(&b, false, false)
+	if strings.Contains(b.String(), "8053, 53") || !strings.Contains(b.String(), "tdns-mpsigner     8053 ") {
+		t.Errorf("hidden master's port table:\n%s", b.String())
 	}
 }

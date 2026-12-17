@@ -81,6 +81,10 @@ yes. The interview then asks for:
   use the local interface address.
 - **Agent identity**, **signer identity**, **combiner
   identity** — the FQDNs from the prerequisites.
+- **Signer on port 53?** — yes, unless another nameserver
+  on this host has port 53. Then answer no: the signer
+  is a hidden master on port 8053 only, where the agent
+  transfers the signed zones from it.
 - **Auditor?** — yes/no; if yes, auditor identity.
 - **Agent identity zone NS records** and **NOTIFY
   targets** for the secondaries that will hold it. Both
@@ -90,7 +94,7 @@ It then shows the port layout:
 
 | Role            | DNS      | Mgmt API | Sync API |
 |-----------------|----------|----------|----------|
-| tdns-mpsigner   | 8053, 53 | 7053     | —        |
+| tdns-mpsigner   | 8053 (and 53) | 7053 | —        |
 | tdns-mpcombiner | 8055     | 7055     | —        |
 | tdns-mpagent    | 8054     | 7054     | 9054     |
 | tdns-mpauditor  | 8056     | 7056     | 9056     |

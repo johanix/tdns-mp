@@ -20,6 +20,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/miekg/dns"
@@ -79,6 +80,10 @@ func runInterview(p *Prompter, current CoordinatedValues) CoordinatedValues {
 	out.Signer.Identity = p.AskIdentity("signer identity", current.Signer.Identity)
 	out.Combiner.Identity = p.AskIdentity("combiner identity", current.Combiner.Identity)
 
+	// Port 53 may be another nameserver's: then the signer is a hidden
+	// master, on its own port only.
+	out.Signer.Port53 = p.AskYesNo(fmt.Sprintf("\nsigner also serves DNS on port %d? (no: a hidden master, on port %d only)", signerDns53Port, signerDnsPort), current.Signer.Port53)
+
 	// Optional auditor role. The auditor is a read-only MP
 	// participant — it joins gossip and observes signaling but
 	// never contributes zone data. Default to yes on re-runs where
@@ -110,7 +115,7 @@ func runInterview(p *Prompter, current CoordinatedValues) CoordinatedValues {
 	notifyAns := p.Ask("notify addresses for agent zone (host:port of downstream secondaries; whitespace-separated, blank ok)", notifySeed, hostPortList)
 	out.Agent.LocalNotify = parseHostPortList(notifyAns)
 
-	showPortTable(p.Out, out.Auditor.Identity != "")
+	showPortTable(p.Out, out.Auditor.Identity != "", out.Signer.Port53)
 	fmt.Fprintf(p.Out, "\nExample zone: %s, this provider's label %q\n  (zone file %s, written only if absent)\n",
 		exampleZone, providerLabel(out.Agent.Identity), defaultLayout.exampleZoneFile())
 	if !p.AskYesNo("\nAccept these defaults?", true) {
@@ -209,11 +214,16 @@ func ipLiteral(s string) error {
 
 // showPortTable prints the fixed port layout so the user knows
 // what is about to be baked in. The auditor row is included only
-// when the auditor role was opted into in the interview.
-func showPortTable(w io.Writer, withAuditor bool) {
+// when the auditor role was opted into in the interview, and the
+// signer's port 53 only when it serves there.
+func showPortTable(w io.Writer, withAuditor, port53 bool) {
+	signerDns := strconv.Itoa(signerDnsPort)
+	if port53 {
+		signerDns += ", " + strconv.Itoa(signerDns53Port)
+	}
 	fmt.Fprintln(w, "\nPort layout (same-box defaults):")
 	fmt.Fprintf(w, "   %-17s %-12s %-10s %s\n", "role", "DNS", "mgmt API", "sync API")
-	fmt.Fprintf(w, "   %-17s %-12s %-10d %s\n", "tdns-mpsigner", fmt.Sprintf("%d, %d", signerDnsPort, signerDns53Port), signerApiPort, "-")
+	fmt.Fprintf(w, "   %-17s %-12s %-10d %s\n", "tdns-mpsigner", signerDns, signerApiPort, "-")
 	fmt.Fprintf(w, "   %-17s %-12d %-10d %s\n", "tdns-mpcombiner", combinerDnsPort, combinerApiPort, "-")
 	fmt.Fprintf(w, "   %-17s %-12d %-10d %d\n", "tdns-mpagent", agentDnsPort, agentApiPort, agentSyncApiPort)
 	if withAuditor {

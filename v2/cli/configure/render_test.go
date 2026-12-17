@@ -74,7 +74,7 @@ func testValues(root, internalIP, publicIP string, withAuditor bool) Coordinated
 			LocalNameservers: []string{"ns1.alpha.example."},
 			LocalNotify:      []string{net.JoinHostPort(publicIP, "53")},
 		},
-		Signer:   SignerValues{Identity: "signer.alpha.example."},
+		Signer:   SignerValues{Identity: "signer.alpha.example.", Port53: true},
 		Combiner: CombinerValues{Identity: "combiner.alpha.example."},
 	}
 	if withAuditor {
