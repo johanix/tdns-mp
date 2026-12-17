@@ -18,6 +18,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -61,6 +63,38 @@ type entryOutcome struct {
 	Check string
 }
 
+// entryName is the name of the daemon's entry: the one config add kept,
+// or the one it added, named after the role.
+func (o entryOutcome) entryName() string {
+	switch {
+	case o.Res != nil && o.Res.AlreadyKnown != "":
+		return o.Res.AlreadyKnown
+	case o.Res != nil && o.Res.Entry.Name != "":
+		return o.Res.Entry.Name
+	}
+	return o.Target.Role
+}
+
+// enrolStep is the command that enrols the operator's client certificate
+// with the daemon, when that is still to do; "" when it is not. A new
+// entry's is config add's. A kept entry's is config add's when that is
+// --cert (the entry has no pins), and otherwise the enrolment when the
+// daemon's access file lists no client: an earlier run's enrolment never
+// done. config add's --repin, for a kept entry, is a change, not a step.
+func (o entryOutcome) enrolStep(cliConfig string) string {
+	switch {
+	case o.Res.AlreadyKnown == "":
+		return o.Res.Update
+	case slices.Contains(strings.Fields(o.Res.Update), "--cert"):
+		return o.Res.Update
+	}
+	af, err := tdns.LoadAccessFile(o.Access)
+	if err != nil || len(af.Clients) > 0 {
+		return ""
+	}
+	return enrolCommand(cliConfig, o.entryName())
+}
+
 // entryOptions say where the entries go and how config add is run.
 type entryOptions struct {
 	Ctx       context.Context
@@ -86,6 +120,13 @@ func addEntries(w io.Writer, cv CoordinatedValues, l fsLayout, o entryOptions) e
 			add := tdnscli.AddOptions{Ctx: o.Ctx, CliConfig: o.CliConfig, DaemonConfig: t.Config, Name: t.Role}
 			add.CommandWordTaken, add.CommandExists = treeLookups(o.Root)
 			out.Res, out.Err = tdnscli.AddDaemonConfig(add)
+			// The access file comes first (a running daemon enrols
+			// into its access file, and never creates one), so it
+			// names the role; config add may keep an entry by
+			// another name.
+			if out.AccessMade && out.Err == nil {
+				out.AccessError = nameInAccessFile(out.Access, t, out.entryName(), o.CliConfig)
+			}
 		}
 		outs = append(outs, out)
 	}
@@ -156,12 +197,31 @@ func ensureAccessFile(t entryTarget, cliConfig string) (path string, made bool, 
 	case !errors.Is(err, fs.ErrNotExist):
 		return path, false, err
 	}
-	made, err = createFile(path, accessFileText(t, cliConfig))
+	made, err = createFile(path, accessFileText(t, t.Role, cliConfig))
 	return path, made, err
 }
 
-// accessFileText is the access file configure writes for the daemon of t.
-func accessFileText(t entryTarget, cliConfig string) string {
+// nameInAccessFile makes the access file at path, which configure has
+// just written naming the entry after the role of t, name the entry
+// called name instead. A file that is no longer what configure wrote
+// (the daemon wrote it since, with an enrolment) is left as it is.
+func nameInAccessFile(path string, t entryTarget, name, cliConfig string) error {
+	if name == t.Role {
+		return nil
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if string(body) != accessFileText(t, t.Role, cliConfig) {
+		return nil
+	}
+	return os.WriteFile(path, []byte(accessFileText(t, name, cliConfig)), 0)
+}
+
+// accessFileText is the access file configure writes for the daemon of t,
+// whose entry is called entry.
+func accessFileText(t entryTarget, entry, cliConfig string) string {
 	return "# The network clients of the daemon whose config is\n" +
 		"#    " + t.Config + "\n" +
 		"# Each is a client certificate, known by its SPKI pin, with a role:\n" +
@@ -171,8 +231,14 @@ func accessFileText(t entryTarget, cliConfig string) string {
 		"#\n" +
 		"# Once the daemon runs, this enrols your client certificate (the\n" +
 		"# daemon writes this file again, with your entry):\n" +
-		"#    " + cliFor(cliConfig) + " config update " + t.Role + " --cert\n" +
+		"#    " + enrolCommand(cliConfig, entry) + "\n" +
 		"clients: []\n"
+}
+
+// enrolCommand is the command that enrols the operator's client
+// certificate with the daemon whose entry is called entry.
+func enrolCommand(cliConfig, entry string) string {
+	return cliFor(cliConfig) + " config update " + shellQuote(entry) + " --cert"
 }
 
 // cliFor is the tdns-mpcli command line for the CLI config cfg: with
@@ -181,7 +247,21 @@ func cliFor(cfg string) string {
 	if cfg == "" || cfg == tdnscli.DefaultCliConfigFile {
 		return tdnscli.ToolName
 	}
-	return tdnscli.ToolName + " --config " + cfg
+	return tdnscli.ToolName + " --config " + shellQuote(cfg)
+}
+
+// reShellSafe matches a word a POSIX shell takes as it stands: no
+// expansion, no splitting, no operator. As tdns's config add has it.
+var reShellSafe = regexp.MustCompile(`^[A-Za-z0-9_./:@%+=,-]+$`)
+
+// shellQuote is s as one shell word: as it stands when that is safe,
+// single-quoted otherwise, so that a command pasted into a shell runs as
+// printed.
+func shellQuote(s string) string {
+	if reShellSafe.MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // treeLookups are config add's checks against the command tree under
@@ -250,11 +330,13 @@ func reportEntries(w io.Writer, cliConfig string, outs []entryOutcome) error {
 		if o.Res == nil || o.Err != nil || o.Check != "" {
 			continue
 		}
+		// The entry's name is its command word, also when config add
+		// kept one by another name than the role's.
 		if !o.Res.Running {
-			start = append(start, cliFor(cliConfig)+" "+o.Target.Role+" daemon start")
+			start = append(start, cliFor(cliConfig)+" "+shellQuote(o.entryName())+" daemon start")
 		}
-		if o.Res.AlreadyKnown == "" && o.Res.Update != "" {
-			enrol = append(enrol, o.Res.Update)
+		if c := o.enrolStep(cliConfig); c != "" {
+			enrol = append(enrol, c)
 		}
 	}
 	if len(start) > 0 {

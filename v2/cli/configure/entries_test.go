@@ -6,6 +6,8 @@ package configure
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -123,6 +125,10 @@ func TestConfigureAddsCompleteEntries(t *testing.T) {
 		!strings.Contains(said, "  signer: ok, its entry is there already (signer)\n") {
 		t.Errorf("second run:\n%s", said)
 	}
+	// No client is enrolled yet, so the enrolment is still to do.
+	if !strings.Contains(said, " config update signer --cert\n") {
+		t.Errorf("second run: no enrolment for the signer, which has no client:\n%s", said)
+	}
 	if b, _ := os.ReadFile(access); string(b) != "clients: []\n# mine\n" {
 		t.Errorf("an existing access file was rewritten: %q", b)
 	}
@@ -200,5 +206,111 @@ func TestJoseKeyIDsDiffer(t *testing.T) {
 			t.Errorf("%s and %s have the same KeyID %s", other, role, id)
 		}
 		seen[id] = role
+	}
+}
+
+// The --config of a printed command is one shell word, also for a path
+// with a space (CodeRabbit on #445).
+func TestCliForQuotesTheConfigPath(t *testing.T) {
+	if got, want := cliFor("/tmp/my configs/cli.yaml"), tdnscli.ToolName+" --config '/tmp/my configs/cli.yaml'"; got != want {
+		t.Errorf("cliFor = %q, want %q", got, want)
+	}
+	if got, want := cliFor("/etc/tdns/other.yaml"), tdnscli.ToolName+" --config /etc/tdns/other.yaml"; got != want {
+		t.Errorf("cliFor = %q, want %q", got, want)
+	}
+}
+
+// accessWith writes an access file with the given clients and returns its
+// path.
+func accessWith(t *testing.T, clients string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "access.yaml")
+	if err := os.WriteFile(path, []byte(clients), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tdns.LoadAccessFile(path); err != nil {
+		t.Fatalf("the test's access file does not load: %v", err)
+	}
+	return path
+}
+
+// An entry config add kept, by another name than the role's, is started
+// and enrolled by its own name; a kept entry whose daemon lists no client
+// still gets the enrolment step, which an earlier run left to do
+// (CodeRabbit on #445).
+func TestReportNamesTheKeptEntryAndItsEnrolment(t *testing.T) {
+	cli := "/etc/tdns/tdns-mpcli.yaml"
+	sum := sha256.Sum256([]byte("operator"))
+	pin := base64.StdEncoding.EncodeToString(sum[:])
+	none := accessWith(t, "clients: []\n")
+	one := accessWith(t, "clients:\n   - {name: operator, pin: "+pin+", role: read-write}\n")
+	tool := tdnscli.ToolName
+	for _, c := range []struct {
+		name   string
+		out    entryOutcome
+		want   []string
+		unwant []string
+	}{
+		{"kept, another name, not enrolled",
+			entryOutcome{Target: entryTarget{Role: "signer"}, Access: none, Res: &tdnscli.AddResult{AlreadyKnown: "local-signer", Update: tool + " config update local-signer --repin"}},
+			[]string{tool + " local-signer daemon start", tool + " config update local-signer --cert"},
+			[]string{tool + " signer daemon start", "--repin"}},
+		{"kept, enrolled",
+			entryOutcome{Target: entryTarget{Role: "signer"}, Access: one, Res: &tdnscli.AddResult{AlreadyKnown: "signer", Update: tool + " config update signer --repin"}},
+			[]string{tool + " signer daemon start"},
+			[]string{"enrol", "--repin"}},
+		{"kept, no pins",
+			entryOutcome{Target: entryTarget{Role: "signer"}, Access: one, Res: &tdnscli.AddResult{AlreadyKnown: "signer", Update: tool + " config update signer --cert --daemon-config /etc/tdns/tdns-mpsigner.yaml"}},
+			[]string{tool + " config update signer --cert --daemon-config /etc/tdns/tdns-mpsigner.yaml"},
+			nil},
+		{"new",
+			entryOutcome{Target: entryTarget{Role: "signer"}, Access: none, Res: &tdnscli.AddResult{Entry: tdnscli.ApiDetails{Name: "signer"}, Update: tool + " config update signer --cert"}},
+			[]string{tool + " signer daemon start", tool + " config update signer --cert"},
+			nil},
+	} {
+		var buf bytes.Buffer
+		if err := reportEntries(&buf, cli, []entryOutcome{c.out}); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		said := buf.String()
+		for _, w := range c.want {
+			if !strings.Contains(said, "   "+w+"\n") {
+				t.Errorf("%s: no %q in:\n%s", c.name, w, said)
+			}
+		}
+		for _, u := range c.unwant {
+			if strings.Contains(said, u) {
+				t.Errorf("%s: %q in:\n%s", c.name, u, said)
+			}
+		}
+	}
+}
+
+// The access file configure writes before config add runs names the
+// role's entry; when config add keeps one by another name, the file names
+// that one, unless the daemon has written the file since (CodeRabbit on
+// #445).
+func TestAccessFileNamesTheKeptEntry(t *testing.T) {
+	cli := "/etc/tdns/tdns-mpcli.yaml"
+	tgt := entryTarget{Role: "signer", Config: "/etc/tdns/tdns-mpsigner.yaml"}
+	path := filepath.Join(t.TempDir(), "access.yaml")
+	if err := os.WriteFile(path, []byte(accessFileText(tgt, "signer", cli)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := nameInAccessFile(path, tgt, "local-signer", cli); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); !strings.Contains(string(b), " config update local-signer --cert\n") {
+		t.Errorf("the access file does not name local-signer:\n%s", b)
+	}
+	daemons := "clients: []\n# the daemon's\n"
+	if err := os.WriteFile(path, []byte(daemons), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := nameInAccessFile(path, tgt, "local-signer", cli); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != daemons {
+		t.Errorf("a file the daemon wrote was changed: %q", b)
 	}
 }

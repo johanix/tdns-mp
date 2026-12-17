@@ -187,3 +187,18 @@ func TestNotifyAddressesAreIPs(t *testing.T) {
 		}
 	}
 }
+
+// A directory the configs name unquoted may hold nothing YAML reads
+// otherwise: it is refused, not quoted (CodeRabbit on #445).
+func TestAbsDirRefusesWhatYAMLReadsOtherwise(t *testing.T) {
+	for _, d := range []string{"/opt/mp # staging", "/opt/my dir", "/opt/a: b", "/opt/'q'"} {
+		if AbsDir(d) == nil {
+			t.Errorf("AbsDir(%q) accepted", d)
+		}
+	}
+	for _, d := range []string{"/usr/local/libexec", "/opt/tdns-mp_1.2+x/bin", "/"} {
+		if err := AbsDir(d); err != nil {
+			t.Errorf("AbsDir(%q): %v", d, err)
+		}
+	}
+}

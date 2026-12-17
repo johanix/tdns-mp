@@ -131,6 +131,9 @@ The answers:
   `tdns-mpcombiner` and `tdns-mpagent` as executable
   files, and `tdns-mpauditor` for an auditor. Each daemon
   config names its binary there (`service.binary`).
+- The three directories may hold only letters, digits
+  and `_ . / + -`: the configs name them unquoted, so any
+  other character is refused.
 - **Public IP:** the host's public IPv4 address
   (prerequisite 2). The default, `127.0.0.1`, only suits
   a stack that no other provider reaches.
@@ -192,12 +195,15 @@ Once you confirm, it:
    add`: named after its role (`signer`, `combiner`,
    `agent`, `auditor`), with its `command:` (what
    `daemon start` runs) taken from `service.binary`. An
-   entry that is already there is left as it is; if
-   `config check` finds a problem with it, `config mwe`
-   says so, with the fix.
+   entry that is already there is left as it is, also
+   when it has another name, and the commands printed use
+   its name; if `config check` finds a problem with it,
+   `config mwe` says so, with the fix.
 
 It ends with a verdict per daemon, then the commands to
-run next.
+run next: `daemon start` for each daemon that is not
+running, and `config update <entry> --cert` for each
+daemon that has no client enrolled yet, on a re-run too.
 
 Re-runs are safe: existing values become the prompt
 defaults, existing key material, access files, entries
