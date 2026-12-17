@@ -8,6 +8,7 @@
 package cli
 
 import (
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -88,27 +89,46 @@ func TestToolRegistration(t *testing.T) {
 }
 
 // The daemons' program names are the old names of the roles' entries, and
-// config list says to rename such an entry. tdns-agent is not: tdns's old
+// config list says to rename such an entry. The entries are complete
+// (command:), so the name is what is judged; an incomplete one is told to
+// be added again, which names it anew. tdns-agent is not: tdns's old
 // name for its agent's entry is cancelled, as tdns-mpcli's agent is
 // tdns-mpagent; an entry named tdns-agent is no entry of tdns-mpcli's.
 func TestOldEntryNames(t *testing.T) {
 	root := &cobra.Command{Use: ToolName}
 	for name, want := range map[string]string{
-		"tdns-mpsigner":   "ignored: rename it to signer",
-		"tdns-mpcombiner": "ignored: rename it to combiner",
-		"tdns-mpagent":    "ignored: rename it to agent",
-		"tdns-mpauditor":  "ignored: rename it to auditor",
-		"tdns-auth":       "ignored: tdns-mpcli does not drive auth",
+		"tdns-mpsigner":   "config update tdns-mpsigner --rename signer",
+		"tdns-mpcombiner": "config update tdns-mpcombiner --rename combiner",
+		"tdns-mpagent":    "config update tdns-mpagent --rename agent",
+		"tdns-mpauditor":  "config update tdns-mpauditor --rename auditor",
+		"tdns-auth":       "an entry for auth, which tdns-mpcli does not drive",
 	} {
-		rows := tdnscli.BuildListRows(root, []tdnscli.ApiDetails{{Name: name, ConfigFile: "/etc/tdns/" + name + ".yaml"}})
-		if len(rows) != 1 || rows[0].Status != want {
-			t.Errorf("%s: config list %+v, want %q", name, rows, want)
+		if out, _ := checkEntry(root, tdnscli.ApiDetails{Name: name, ConfigFile: "/etc/tdns/" + name + ".yaml", Command: testCommand}); !strings.Contains(oneLine(out), want) {
+			t.Errorf("%s: config check:\n%s\nwant %q", name, out, want)
 		}
 	}
-	rows := tdnscli.BuildListRows(root, []tdnscli.ApiDetails{{Name: "tdns-agent", ConfigFile: "/etc/tdns/tdns-agent.yaml"}})
-	if len(rows) != 1 || strings.Contains(rows[0].Status, "rename") || rows[0].Kind == "old name" {
-		t.Errorf("tdns-agent: config list %+v, want no old name", rows)
+	if out, _ := checkEntry(root, tdnscli.ApiDetails{Name: "tdns-agent", ConfigFile: "/etc/tdns/tdns-agent.yaml", Command: testCommand}); strings.Contains(out, "rename") {
+		t.Errorf("tdns-agent: config check:\n%s\nwant no old name", out)
 	}
+}
+
+// testCommand is an entry's command: that exists and runs, for tests of
+// what config check says about something else.
+const testCommand = "/bin/sh"
+
+// checkEntry is config check's report on the one entry e, and the number
+// of problems it finds: the check config list's verdicts and config check
+// --name come from, so all three agree.
+func checkEntry(root *cobra.Command, e tdnscli.ApiDetails) (string, int) {
+	var out strings.Builder
+	n := tdnscli.CheckCliConfig(&out, root, DefaultConfigFile, []tdnscli.ApiDetails{e}, nil)
+	return out.String(), n
+}
+
+// oneLine is s with its line breaks as spaces, for a phrase that a report
+// may wrap.
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 // An entry named tdns-agent is refused, whatever its role: with role:
@@ -122,23 +142,16 @@ func TestTdnsAgentEntryIsRefused(t *testing.T) {
 	good := tdnscli.ApiDetails{Name: "p2-agent", Role: "agent", ConfigFile: "/etc/tdns/p2/tdns-mpagent.yaml"}
 	root := &cobra.Command{Use: ToolName}
 	for _, role := range []string{"agent", "signer"} {
-		e := tdnscli.ApiDetails{Name: "tdns-agent", Role: role, ConfigFile: agentCfg}
-		rows := tdnscli.BuildListRows(root, []tdnscli.ApiDetails{e})
-		if len(rows) != 1 || rows[0].Command != "-" || !strings.HasPrefix(rows[0].Status, "ignored") {
-			t.Errorf("role %s: config list %+v, want it ignored", role, rows)
-		}
-		var out strings.Builder
-		if n := tdnscli.CheckCliConfig(&out, root, DefaultConfigFile, []tdnscli.ApiDetails{e}, nil); n == 0 {
-			t.Errorf("role %s: config check finds no problem:\n%s", role, out.String())
+		e := tdnscli.ApiDetails{Name: "tdns-agent", Role: role, ConfigFile: agentCfg, Command: testCommand}
+		if out, n := checkEntry(root, e); n == 0 || !strings.Contains(out, "ignored") {
+			t.Errorf("role %s: config check (%d problems):\n%s\nwant it ignored", role, n, out)
 		}
 	}
-	rows := tdnscli.BuildListRows(root, []tdnscli.ApiDetails{{Name: "tdns-agent", ConfigFile: agentCfg}})
-	if len(rows) != 1 || rows[0].Status != "ignored: tdns-mpcli does not drive tdns-agent" {
-		t.Errorf("no role: config list %+v, want it ignored as not driven", rows)
+	if out, _ := checkEntry(root, tdnscli.ApiDetails{Name: "tdns-agent", ConfigFile: agentCfg, Command: testCommand}); !strings.Contains(oneLine(out), "an entry for tdns-agent, which tdns-mpcli does not drive") {
+		t.Errorf("no role: config check:\n%s\nwant it ignored as not driven", out)
 	}
-	rows = tdnscli.BuildListRows(root, []tdnscli.ApiDetails{good})
-	if len(rows) != 1 || rows[0].Command != good.Name || rows[0].Status != "ok" {
-		t.Errorf("p2-agent: config list %+v, want an instance", rows)
+	if out, _ := checkEntry(root, good); strings.Contains(out, "ignored") || strings.Contains(out, "does not drive") {
+		t.Errorf("p2-agent: config check:\n%s\nwant an instance, not ignored", out)
 	}
 
 	// The wiring registers what it wires, which cannot be undone.
@@ -160,27 +173,21 @@ func TestTdnsAgentEntryIsRefused(t *testing.T) {
 	}
 }
 
-// Each role's daemon record names the daemon's default config: the advice
-// for a missing CLI config adds that daemon, agent's is tdns-mpagent's (the
-// record replaces tdns's), and no role falls back to a tdns daemon. A
-// command of no role, or of tdns's auth (not driven), gets the first
-// role's.
+// The advice for a missing CLI config is config add with the daemon's
+// config to be named, under every role and outside them: no config is
+// guessed, and none of a tdns daemon is named. Each role has its daemon
+// record, or the advice would be the record error.
 func TestEachRoleHasItsDaemonRecord(t *testing.T) {
 	cfg := DefaultConfigFile
-	for role, file := range mpRoleFiles {
-		msg := tdnscli.MissingCliConfig(leafUnder(role), cfg)
-		if !strings.Contains(msg, ToolName+" config add "+file) {
-			t.Errorf("%s: advice %q, want config add %s", role, msg, file)
+	for _, top := range append(slices.Sorted(maps.Keys(mpRoleFiles)), "version", "auth") {
+		msg := tdnscli.MissingCliConfig(leafUnder(top), cfg)
+		if !strings.Contains(msg, ToolName+" config add <daemon-config.yaml>") {
+			t.Errorf("%s: advice %q, want config add <daemon-config.yaml>", top, msg)
 		}
-		for _, bad := range []string{"no daemon record", "tdns-auth", "tdns-agent.yaml"} {
+		for _, bad := range append([]string{"no daemon record", "tdns-auth", "tdns-agent.yaml"}, slices.Collect(maps.Values(mpRoleFiles))...) {
 			if strings.Contains(msg, bad) {
-				t.Errorf("%s: advice names %q:\n%s", role, bad, msg)
+				t.Errorf("%s: advice names %q:\n%s", top, bad, msg)
 			}
-		}
-	}
-	for _, top := range []string{"version", "auth"} {
-		if msg := tdnscli.MissingCliConfig(leafUnder(top), cfg); !strings.Contains(msg, "config add "+mpRoleFiles["signer"]) {
-			t.Errorf("%s: advice %q, want the signer's config", top, msg)
 		}
 	}
 }
@@ -206,9 +213,6 @@ func TestEachRoleHasItsDefaultBinary(t *testing.T) {
 		if rec.Binary != want[d.role] {
 			t.Errorf("%s: binary %q, want %q", d.role, rec.Binary, want[d.role])
 		}
-		if len(rec.AltBinaries) != 0 {
-			t.Errorf("%s: other binaries %v, want none", d.role, rec.AltBinaries)
-		}
 		if rec.DefaultConfig != mpRoleFiles[d.role] {
 			t.Errorf("%s: default config %q, want %q", d.role, rec.DefaultConfig, mpRoleFiles[d.role])
 		}
@@ -233,7 +237,13 @@ func daemonConfigs(t *testing.T, files map[string]string) string {
 			body = "imrengine:\n   active: true\n"
 		case "":
 		default:
-			body = "service:\n   name: " + service + "\n"
+			// service.binary, a stub that exists and runs: config add
+			// takes the entry's command: from it.
+			bin := filepath.Join(dir, strings.ToLower(service))
+			if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			body = "service:\n   name: " + service + "\n   binary: " + bin + "\n"
 		}
 		body += "apiserver:\n   socket: " + filepath.Join(dir, name+".sock") + "\n"
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
@@ -276,10 +286,12 @@ func TestDetectionKnowsTheMpDaemons(t *testing.T) {
 	}
 }
 
-// config add makes each mp daemon's config the entry of its role (signer,
-// not mpsigner), and a second daemon of a role an instance named after its
-// file. A tdns daemon's config, or --role of a role tdns-mpcli does not
-// drive, is refused and the CLI config is left as it is.
+// config add, given the entry's name (off a terminal it asks for none),
+// makes an mp daemon's config, named after its role, the entry of that role
+// (signer), and a second daemon of a role, named otherwise, an instance of
+// it. Each entry's command: is its config's service.binary. A tdns
+// daemon's config, or --role of a role tdns-mpcli does not drive, is
+// refused and the CLI config is left as it is.
 func TestConfigAddNamesTheRolesEntry(t *testing.T) {
 	dir := daemonConfigs(t, map[string]string{
 		"tdns-mpsigner.yaml": "TDNS-MPSIGNER", "tdns-mpcombiner.yaml": "TDNS-MPCOMBINER",
@@ -288,21 +300,24 @@ func TestConfigAddNamesTheRolesEntry(t *testing.T) {
 		"tdns-auth.yaml":      "TDNS-AUTH", "tdns-agent.yaml": "TDNS-AGENT",
 	})
 	cli := filepath.Join(dir, "tdns-mpcli.yaml")
-	add := func(file, role string) (*tdnscli.AddResult, error) {
+	add := func(file, role, name string) (*tdnscli.AddResult, error) {
 		return tdnscli.AddDaemonConfig(tdnscli.AddOptions{
-			CliConfig: cli, DaemonConfig: filepath.Join(dir, file), Role: role,
+			CliConfig: cli, DaemonConfig: filepath.Join(dir, file), Role: role, Name: name,
 		})
 	}
 	for _, role := range []string{"signer", "combiner", "agent", "auditor"} {
-		res, err := add("tdns-mp"+role+".yaml", "")
+		res, err := add("tdns-mp"+role+".yaml", "", role)
 		if err != nil {
 			t.Fatalf("config add tdns-mp%s.yaml: %v", role, err)
 		}
 		if res.Entry.Name != role || !res.Canonical || res.Running {
 			t.Errorf("tdns-mp%s.yaml: entry %q (canonical %v, running %v), want %s's own", role, res.Entry.Name, res.Canonical, res.Running, role)
 		}
+		if want := filepath.Join(dir, "tdns-mp"+role); res.Entry.Command != want {
+			t.Errorf("tdns-mp%s.yaml: command: %q, want its service.binary %s", role, res.Entry.Command, want)
+		}
 	}
-	res, err := add("tdns-mpsigner2.yaml", "")
+	res, err := add("tdns-mpsigner2.yaml", "", "mpsigner2")
 	if err != nil || res.Entry.Name != "mpsigner2" || res.Entry.Role != "signer" || res.Canonical {
 		t.Errorf("tdns-mpsigner2.yaml: %+v, %v; want the instance mpsigner2 of signer", res, err)
 	}
@@ -315,7 +330,7 @@ func TestConfigAddNamesTheRolesEntry(t *testing.T) {
 		{"tdns-agent.yaml", "", "names tdns-agent"},
 		{"tdns-auth.yaml", "auth", "--role must be one of signer, combiner, agent, auditor"},
 	} {
-		if _, err := add(tc.file, tc.role); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if _, err := add(tc.file, tc.role, "x"); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("config add %s (--role %q): err %v, want one with %q", tc.file, tc.role, err, tc.want)
 		}
 	}
@@ -377,11 +392,8 @@ func TestRoleWithoutRecordIsAHardError(t *testing.T) {
 		t.Errorf("a refused config add wrote %s", cli)
 	}
 
-	rows := tdnscli.BuildListRows(&cobra.Command{Use: ToolName}, []tdnscli.ApiDetails{{Name: "watcher"}})
-	if len(rows) != 1 {
-		t.Fatalf("config list: %d rows", len(rows))
-	}
-	isRecordError("config list", rows[0].Status)
+	out, _ := checkEntry(&cobra.Command{Use: ToolName}, tdnscli.ApiDetails{Name: "watcher"})
+	isRecordError("config check", oneLine(out))
 }
 
 func errText(err error) string {
