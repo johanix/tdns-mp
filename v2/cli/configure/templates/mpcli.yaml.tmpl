@@ -16,19 +16,19 @@
 apiservers:
    - name:         signer
      config-file:  {{.Layout.ConfigDir}}/tdns-mpsigner.yaml
-     command:      {{.Layout.LibexecDir}}/tdns-mpsigner
+     command:      {{.Global.BinDir}}/tdns-mpsigner
 
    - name:         combiner
      config-file:  {{.Layout.ConfigDir}}/tdns-mpcombiner.yaml
-     command:      {{.Layout.LibexecDir}}/tdns-mpcombiner
+     command:      {{.Global.BinDir}}/tdns-mpcombiner
 
    - name:         agent
      config-file:  {{.Layout.ConfigDir}}/tdns-mpagent.yaml
-     command:      {{.Layout.LibexecDir}}/tdns-mpagent
+     command:      {{.Global.BinDir}}/tdns-mpagent
 {{if .Auditor.Identity}}
    - name:         auditor
      config-file:  {{.Layout.ConfigDir}}/tdns-mpauditor.yaml
-     command:      {{.Layout.LibexecDir}}/tdns-mpauditor
+     command:      {{.Global.BinDir}}/tdns-mpauditor
 {{end}}
 log:
    file:   {{.Layout.LogDir}}/tdns-mpcli.log

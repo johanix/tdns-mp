@@ -62,11 +62,10 @@ var mpcliDaemonRoles = map[string]string{
 
 func testLayout(root string) fsLayout {
 	return fsLayout{
-		ConfigDir:  filepath.Join(root, "etc"),
-		ZoneDir:    filepath.Join(root, "etc", "zones"),
-		DbDir:      filepath.Join(root, "db"),
-		LogDir:     filepath.Join(root, "log"),
-		LibexecDir: filepath.Join(root, "libexec"),
+		ConfigDir: filepath.Join(root, "etc"),
+		ZoneDir:   filepath.Join(root, "etc", "zones"),
+		DbDir:     filepath.Join(root, "db"),
+		LogDir:    filepath.Join(root, "log"),
 	}
 }
 
@@ -77,6 +76,7 @@ func testValues(root, internalIP, publicIP string, withAuditor bool) Coordinated
 			CertsDir:   filepath.Join(root, "certs"),
 			PublicIP:   publicIP,
 			InternalIP: internalIP,
+			BinDir:     filepath.Join(root, "libexec"),
 		},
 		Agent: AgentValues{
 			Identity:         "agent.alpha.example.",
@@ -425,6 +425,18 @@ func TestRenderedConfigsLoad(t *testing.T) {
 			signer, _ := loadDaemonConfig(t, l.mpsigner())
 			combiner, combinerMP := loadDaemonConfig(t, l.mpcombiner())
 
+			// Each config names its binary in the directory asked for, as
+			// the daemon reads it and as tdns's CLI does (config add takes
+			// the entry's command: from it).
+			for prog, c := range map[string]*tdns.Config{"tdns-mpagent": agent, "tdns-mpsigner": signer, "tdns-mpcombiner": combiner} {
+				if want := filepath.Join(cv.Global.BinDir, prog); c.Service.Binary != want {
+					t.Errorf("%s: service.binary %q, want %q", prog, c.Service.Binary, want)
+				}
+			}
+			if v, err := tdns.ReadDaemonConfigView(l.mpsigner(), false); err != nil || v.Service.Binary != filepath.Join(cv.Global.BinDir, "tdns-mpsigner") {
+				t.Errorf("the CLI's view of the signer config: %+v, %v", v, err)
+			}
+
 			// Where one role dials another, the other listens.
 			if !listensOn(t, combiner, agentMP.Combiner.Address) {
 				t.Errorf("agent dials the combiner at %s; combiner listens on %v", agentMP.Combiner.Address, combiner.Listeners.Addresses)
@@ -470,6 +482,9 @@ func TestRenderedConfigsLoad(t *testing.T) {
 
 			if tc.withAuditor {
 				auditor, auditorMP := loadDaemonConfig(t, l.mpauditor())
+				if want := filepath.Join(cv.Global.BinDir, "tdns-mpauditor"); auditor.Service.Binary != want {
+					t.Errorf("tdns-mpauditor: service.binary %q, want %q", auditor.Service.Binary, want)
+				}
 				auditorPrim, _ := zonePeers(t, auditor, exampleZone)
 				if len(auditorPrim) == 0 {
 					t.Errorf("auditor has no primaries for %s", exampleZone)

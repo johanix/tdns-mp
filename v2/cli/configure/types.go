@@ -41,6 +41,15 @@ type GlobalValues struct {
 	CertsDir   string
 	PublicIP   string
 	InternalIP string
+	// BinDir is the directory of the daemon binaries, asked for once:
+	// each daemon config's service.binary is BinDir/tdns-mp<role>.
+	// There is no default (Johan, 2026-12-17: nothing in a config is a
+	// default); a re-run offers the existing configs' directory.
+	BinDir string
+	// binDirs are the directories the existing configs' service.binary
+	// name, the first offered as BinDir: more than one is said at the
+	// question.
+	binDirs []string
 }
 
 // AgentValues is the coordinated config for tdns-mpagent.

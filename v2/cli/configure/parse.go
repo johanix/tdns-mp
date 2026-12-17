@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 
 	"gopkg.in/yaml.v3"
 )
@@ -25,6 +26,9 @@ import (
 // --- YAML shapes matching the coordinated subset ---
 
 type mpagentYAML struct {
+	Service struct {
+		Binary string `yaml:"binary"`
+	} `yaml:"service"`
 	MultiProvider struct {
 		Identity            string `yaml:"identity"`
 		LongTermJosePrivKey string `yaml:"long_term_jose_priv_key"`
@@ -48,6 +52,9 @@ type mpagentYAML struct {
 }
 
 type mpsignerYAML struct {
+	Service struct {
+		Binary string `yaml:"binary"`
+	} `yaml:"service"`
 	MultiProvider struct {
 		Identity            string `yaml:"identity"`
 		LongTermJosePrivKey string `yaml:"long_term_jose_priv_key"`
@@ -58,6 +65,9 @@ type mpsignerYAML struct {
 }
 
 type mpcombinerYAML struct {
+	Service struct {
+		Binary string `yaml:"binary"`
+	} `yaml:"service"`
 	MultiProvider struct {
 		Identity            string `yaml:"identity"`
 		LongTermJosePrivKey string `yaml:"long_term_jose_priv_key"`
@@ -68,6 +78,9 @@ type mpcombinerYAML struct {
 }
 
 type mpauditorYAML struct {
+	Service struct {
+		Binary string `yaml:"binary"`
+	} `yaml:"service"`
 	MultiProvider struct {
 		Identity            string `yaml:"identity"`
 		LongTermJosePrivKey string `yaml:"long_term_jose_priv_key"`
@@ -93,18 +106,20 @@ func readExistingCoordinated() (CoordinatedValues, error) {
 	var cv CoordinatedValues
 
 	var seeds agentSeeds
-	if err := parseAgentFile(pathMpagent, &cv.Agent, &seeds); err != nil {
+	var bins [4]string // signer, combiner, agent, auditor
+	if err := parseAgentFile(pathMpagent, &cv.Agent, &seeds, &bins[2]); err != nil {
 		return cv, err
 	}
-	if err := parseSignerFile(pathMpsigner, &cv.Signer); err != nil {
+	if err := parseSignerFile(pathMpsigner, &cv.Signer, &bins[0]); err != nil {
 		return cv, err
 	}
-	if err := parseCombinerFile(pathMpcombiner, &cv.Combiner); err != nil {
+	if err := parseCombinerFile(pathMpcombiner, &cv.Combiner, &bins[1]); err != nil {
 		return cv, err
 	}
-	if err := parseAuditorFile(pathMpauditor, &cv.Auditor); err != nil {
+	if err := parseAuditorFile(pathMpauditor, &cv.Auditor, &bins[3]); err != nil {
 		return cv, err
 	}
+	cv.Global.BinDir, cv.Global.binDirs = binDirOf(bins[:])
 
 	if seeds.josePriv != "" {
 		cv.Global.KeysDir = filepath.Dir(seeds.josePriv)
@@ -123,6 +138,26 @@ func readExistingCoordinated() (CoordinatedValues, error) {
 	return cv, nil
 }
 
+// binDirOf is the directory the existing configs' service.binary values
+// (bins, the signer's first) name, offered as the binaries' directory:
+// the first one's, with every directory they name. A value that is not an
+// absolute path names none.
+func binDirOf(bins []string) (string, []string) {
+	var dirs []string
+	for _, b := range bins {
+		if !filepath.IsAbs(b) {
+			continue
+		}
+		if d := filepath.Dir(b); !slices.Contains(dirs, d) {
+			dirs = append(dirs, d)
+		}
+	}
+	if len(dirs) == 0 {
+		return "", nil
+	}
+	return dirs[0], dirs
+}
+
 // hostOnly returns just the host portion of a host:port string.
 // Uses net.SplitHostPort so bracketed IPv6 ("[::1]:8053") is
 // handled correctly and yields the unbracketed host literal
@@ -134,7 +169,7 @@ func hostOnly(hostPort string) string {
 	return hostPort
 }
 
-func parseAgentFile(path string, out *AgentValues, seeds *agentSeeds) error {
+func parseAgentFile(path string, out *AgentValues, seeds *agentSeeds, bin *string) error {
 	content, err := ReadFileIfExists(path)
 	if err != nil {
 		return err
@@ -147,6 +182,7 @@ func parseAgentFile(path string, out *AgentValues, seeds *agentSeeds) error {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
 	out.Identity = y.MultiProvider.Identity
+	*bin = y.Service.Binary
 	out.LocalNameservers = y.MultiProvider.Local.Nameservers
 	out.LocalNotify = y.MultiProvider.Local.Notify
 	seeds.josePriv = y.MultiProvider.LongTermJosePrivKey
@@ -163,7 +199,7 @@ func parseAgentFile(path string, out *AgentValues, seeds *agentSeeds) error {
 	return nil
 }
 
-func parseSignerFile(path string, out *SignerValues) error {
+func parseSignerFile(path string, out *SignerValues, bin *string) error {
 	content, err := ReadFileIfExists(path)
 	if err != nil {
 		return err
@@ -176,10 +212,11 @@ func parseSignerFile(path string, out *SignerValues) error {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
 	out.Identity = y.MultiProvider.Identity
+	*bin = y.Service.Binary
 	return nil
 }
 
-func parseCombinerFile(path string, out *CombinerValues) error {
+func parseCombinerFile(path string, out *CombinerValues, bin *string) error {
 	content, err := ReadFileIfExists(path)
 	if err != nil {
 		return err
@@ -192,10 +229,11 @@ func parseCombinerFile(path string, out *CombinerValues) error {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
 	out.Identity = y.MultiProvider.Identity
+	*bin = y.Service.Binary
 	return nil
 }
 
-func parseAuditorFile(path string, out *AuditorValues) error {
+func parseAuditorFile(path string, out *AuditorValues, bin *string) error {
 	content, err := ReadFileIfExists(path)
 	if err != nil {
 		return err
@@ -208,5 +246,6 @@ func parseAuditorFile(path string, out *AuditorValues) error {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
 	out.Identity = y.MultiProvider.Identity
+	*bin = y.Service.Binary
 	return nil
 }

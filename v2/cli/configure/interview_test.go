@@ -1,0 +1,132 @@
+/*
+ * Copyright (c) 2026 Johan Stenstam, johani@johani.org
+ */
+package configure
+
+import (
+	"bufio"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// binDir makes a directory with an executable stub for each of programs.
+func binDir(t *testing.T, programs ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, p := range programs {
+		if err := os.WriteFile(filepath.Join(dir, p), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// The binaries' directory is accepted only with each daemon's program in
+// it, as an executable file: service.binary names it, and daemon start
+// runs it.
+func TestBinDirWithChecksEachProgram(t *testing.T) {
+	good := binDir(t, coreDaemons...)
+	if err := binDirWith(coreDaemons...)(good); err != nil {
+		t.Errorf("a directory with the three binaries: %v", err)
+	}
+	notExec := binDir(t, "tdns-mpsigner", "tdns-mpcombiner")
+	if err := os.WriteFile(filepath.Join(notExec, "tdns-mpagent"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ dir, want string }{
+		{"", "directory is required"},
+		{"relative/bin", "absolute"},
+		{filepath.Join(good, "nonexistent"), "is not a directory"},
+		{binDir(t, "tdns-mpsigner"), "tdns-mpcombiner does not exist"},
+		{notExec, "tdns-mpagent is not executable"},
+	} {
+		err := binDirWith(coreDaemons...)(tc.dir)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%q: %v, want an error with %q", tc.dir, err, tc.want)
+		}
+	}
+}
+
+// A re-run offers the directory the existing configs' service.binary
+// names, the signer's first, and knows every directory they name.
+func TestBinDirOfTheExistingConfigs(t *testing.T) {
+	for _, tc := range []struct {
+		bins []string
+		want string
+		dirs []string
+	}{
+		{[]string{"", "", "", ""}, "", nil},
+		{[]string{"/opt/mp/tdns-mpsigner", "/opt/mp/tdns-mpcombiner", "", ""}, "/opt/mp", []string{"/opt/mp"}},
+		{[]string{"", "/a/tdns-mpcombiner", "/b/tdns-mpagent", ""}, "/a", []string{"/a", "/b"}},
+		{[]string{"tdns-mpsigner", "/b/tdns-mpcombiner", "", ""}, "/b", []string{"/b"}},
+	} {
+		dir, dirs := binDirOf(tc.bins)
+		if dir != tc.want || !slices.Equal(dirs, tc.dirs) {
+			t.Errorf("%q: %q %q, want %q %q", tc.bins, dir, dirs, tc.want, tc.dirs)
+		}
+	}
+}
+
+// interviewWith runs the interview from seed with the answers, one a line,
+// and returns the values and what it said.
+func interviewWith(seed CoordinatedValues, answers ...string) (CoordinatedValues, string) {
+	var out strings.Builder
+	p := &Prompter{In: bufio.NewReader(strings.NewReader(strings.Join(answers, "\n") + "\n")), Out: &out}
+	return runInterview(p, seed), out.String()
+}
+
+// The interview asks for the binaries' directory with no default on a
+// first run, and asks again until it has the binaries. The auditor's
+// binary is checked when an auditor is asked for, and without it there is
+// no auditor.
+func TestInterviewAsksForTheBinaries(t *testing.T) {
+	dir := binDir(t, coreDaemons...)
+	empty := t.TempDir()
+	cv, said := interviewWith(CoordinatedValues{},
+		"", "", // keys and certs directories: their defaults
+		"", empty, dir, // binaries: no default, then one without them, then the right one
+		"", "", // public and internal IP
+		"agent.alpha.example", "signer.alpha.example", "combiner.alpha.example",
+		"y",        // an auditor: its binary is missing
+		"n",        // then no
+		"", "", "", // agent zone NS and notify, accept
+	)
+	if cv.Global.BinDir != dir {
+		t.Errorf("BinDir %q, want %q\n%s", cv.Global.BinDir, dir, said)
+	}
+	for _, want := range []string{
+		"directory of the daemon binaries (tdns-mpsigner, tdns-mpcombiner, tdns-mpagent): ",
+		"invalid: directory is required",
+		"invalid: " + filepath.Join(empty, "tdns-mpsigner") + " does not exist",
+		"cannot: " + filepath.Join(dir, "tdns-mpauditor") + " does not exist",
+	} {
+		if !strings.Contains(said, want) {
+			t.Errorf("the interview did not say %q:\n%s", want, said)
+		}
+	}
+	if cv.Auditor.Identity != "" {
+		t.Errorf("an auditor without its binary: %q", cv.Auditor.Identity)
+	}
+
+	// A re-run offers the existing directory: an empty answer takes it.
+	seed := CoordinatedValues{Global: GlobalValues{BinDir: dir, binDirs: []string{dir, "/elsewhere"}}}
+	cv, said = interviewWith(seed, "", "", "", "", "", "agent.alpha.example", "signer.alpha.example", "combiner.alpha.example", "n", "", "", "")
+	if cv.Global.BinDir != dir || !strings.Contains(said, "binaries (tdns-mpsigner, tdns-mpcombiner, tdns-mpagent) ["+dir+"]: ") ||
+		!strings.Contains(said, "the existing configs name binaries in "+dir+", /elsewhere") {
+		t.Errorf("re-run: BinDir %q\n%s", cv.Global.BinDir, said)
+	}
+}
+
+// Nothing is rendered without a binaries' directory: no daemon config
+// would name its binary.
+func TestRenderRefusesNoBinDir(t *testing.T) {
+	root := t.TempDir()
+	cv := testValues(root, "127.0.0.1", "203.0.113.5", false)
+	cv.Global.BinDir = ""
+	if _, err := renderAllIn(cv, testLayout(root)); err == nil || !strings.Contains(err.Error(), "no directory for the daemon binaries") {
+		t.Errorf("render without BinDir: %v", err)
+	}
+}

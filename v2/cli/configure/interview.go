@@ -4,7 +4,7 @@
  * mpcli configure subpackage: interview flow.
  *
  * Prompts:
- *   global:      keys dir, certs dir, public IP, internal IP
+ *   global:      keys dir, certs dir, binaries dir, public IP, internal IP
  *   identities:  agent, signer, combiner, and optionally auditor
  *   agent zone:  NS names and NOTIFY targets of the agent's identity zone
  *
@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/miekg/dns"
@@ -57,6 +59,12 @@ func runInterview(p *Prompter, current CoordinatedValues) CoordinatedValues {
 	fmt.Fprintln(p.Out, "\n=== Global ===")
 	out.Global.KeysDir = p.Ask("keys directory", OrDefault(current.Global.KeysDir, defaultKeysDir), AbsDir)
 	out.Global.CertsDir = p.Ask("certs directory", OrDefault(current.Global.CertsDir, defaultCertsDir), AbsDir)
+	// The daemon binaries: no default on a first run, as nothing in a
+	// config is a default. A re-run offers the existing configs' directory.
+	if len(current.Global.binDirs) > 1 {
+		fmt.Fprintf(p.Out, "  the existing configs name binaries in %s; offering the first\n", strings.Join(current.Global.binDirs, ", "))
+	}
+	out.Global.BinDir = p.Ask("directory of the daemon binaries (tdns-mpsigner, tdns-mpcombiner, tdns-mpagent)", current.Global.BinDir, binDirWith(coreDaemons...))
 	out.Global.PublicIP = p.Ask("public IP (advertised to peers, in TLS certs and in the example zone)", OrDefault(current.Global.PublicIP, defaultPublicIP), ipLiteral)
 
 	// InternalIP is what each role binds and what the roles dial each other on.
@@ -77,10 +85,17 @@ func runInterview(p *Prompter, current CoordinatedValues) CoordinatedValues {
 	// an auditor identity is already on disk; default to no on
 	// first run so the common three-role setup stays minimal.
 	auditorDefault := current.Auditor.Identity != ""
-	if p.AskYesNo("\nAlso generate a tdns-mpauditor config?", auditorDefault) {
+	out.Auditor.Identity = ""
+	for p.AskYesNo("\nAlso generate a tdns-mpauditor config?", auditorDefault) {
+		// Its binary is in the same directory, checked only now that it
+		// is asked for.
+		if err := binDirWith("tdns-mpauditor")(out.Global.BinDir); err != nil {
+			fmt.Fprintf(p.Out, "  cannot: %v\n", err)
+			auditorDefault = false
+			continue
+		}
 		out.Auditor.Identity = p.AskIdentity("auditor identity", current.Auditor.Identity)
-	} else {
-		out.Auditor.Identity = ""
+		break
 	}
 
 	// The agent has an auto-created zone (the agent identity itself, e.g.
@@ -102,6 +117,37 @@ func runInterview(p *Prompter, current CoordinatedValues) CoordinatedValues {
 		fmt.Fprintln(p.Out, "OK — these defaults will be used now; edit the generated configs afterwards to change them.")
 	}
 	return out
+}
+
+// coreDaemons are the daemons every provider runs; the auditor is asked
+// for apart.
+var coreDaemons = []string{"tdns-mpsigner", "tdns-mpcombiner", "tdns-mpagent"}
+
+// binDirWith accepts an absolute directory that holds each of programs as
+// an executable regular file: what each daemon config's service.binary
+// will name, and daemon start will run.
+func binDirWith(programs ...string) Validator {
+	return func(dir string) error {
+		if err := AbsDir(dir); err != nil {
+			return err
+		}
+		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+			return fmt.Errorf("%s is not a directory", dir)
+		}
+		for _, prog := range programs {
+			path := filepath.Join(dir, prog)
+			fi, err := os.Stat(path)
+			switch {
+			case err != nil:
+				return fmt.Errorf("%s does not exist", path)
+			case !fi.Mode().IsRegular():
+				return fmt.Errorf("%s is not a file", path)
+			case fi.Mode().Perm()&0o111 == 0:
+				return fmt.Errorf("%s is not executable", path)
+			}
+		}
+		return nil
+	}
 }
 
 // fqdnList accepts whitespace-separated FQDN-like tokens. Empty is

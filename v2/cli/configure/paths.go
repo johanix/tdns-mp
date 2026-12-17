@@ -11,19 +11,17 @@ import "path/filepath"
 // generated configs name. `configure` always uses defaultLayout; tests
 // render into a temporary tree.
 type fsLayout struct {
-	ConfigDir  string // daemon and CLI configs
-	ZoneDir    string // the example zone's zone file
-	DbDir      string // daemon databases
-	LogDir     string // daemon and CLI logs
-	LibexecDir string // daemon binaries, named by mpcli's command: entries
+	ConfigDir string // daemon and CLI configs
+	ZoneDir   string // the example zone's zone file
+	DbDir     string // daemon databases
+	LogDir    string // daemon and CLI logs
 }
 
 var defaultLayout = fsLayout{
-	ConfigDir:  "/etc/tdns",
-	ZoneDir:    "/etc/tdns/zones",
-	DbDir:      "/var/lib/tdns",
-	LogDir:     "/var/log/tdns",
-	LibexecDir: "/usr/local/libexec",
+	ConfigDir: "/etc/tdns",
+	ZoneDir:   "/etc/tdns/zones",
+	DbDir:     "/var/lib/tdns",
+	LogDir:    "/var/log/tdns",
 }
 
 func (l fsLayout) configFile(name string) string { return filepath.Join(l.ConfigDir, name) }
