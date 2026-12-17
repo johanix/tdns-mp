@@ -102,7 +102,9 @@ func runConfigureCmd(cmd *cobra.Command, args []string) error {
 	}
 	return Run(Spec{
 		Paths: allConfigPaths(),
-		Intro: mweIntro(cliConfig),
+		// The auditor's config is generated only when one is asked for.
+		Optional: []string{pathMpauditor},
+		Intro:    mweIntro(cliConfig),
 
 		ReadExisting: func() (any, error) {
 			return readExistingCoordinated()

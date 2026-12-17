@@ -133,3 +133,67 @@ func TestIntroNeedsAYes(t *testing.T) {
 		}
 	}
 }
+
+// A path RenderAll leaves out is left as it is when it is optional (the
+// auditor's config, when no auditor is asked for), there or not; any
+// other path RenderAll leaves out is an error, before anything is
+// written.
+func TestOptionalPathIsLeftAsItIs(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		optional bool
+		existing *string // the left-out path's content; nil: not there
+	}{
+		{"optional absent", true, nil},
+		{"optional present", true, ptr("auditor: kept\n")},
+		{"required", false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			daemon := filepath.Join(dir, "tdns-mpagent.yaml")
+			auditor := filepath.Join(dir, "tdns-mpauditor.yaml")
+			if tc.existing != nil {
+				if err := os.WriteFile(auditor, []byte(*tc.existing), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			spec := Spec{
+				Paths:        []string{daemon, auditor},
+				ReadExisting: func() (any, error) { return nil, nil },
+				RunInterview: func(*Prompter, any) (any, error) { return nil, nil },
+				RenderAll: func(any) (map[string]string, error) {
+					return map[string]string{daemon: "agent: new\n"}, nil
+				},
+			}
+			if tc.optional {
+				spec.Optional = []string{auditor}
+			}
+			var out strings.Builder
+			err := run(spec, &out, bufio.NewReader(strings.NewReader("yes\n")))
+			if !tc.optional {
+				if err == nil || !strings.Contains(err.Error(), "did not produce content for "+auditor) {
+					t.Errorf("a required path left out: %v", err)
+				}
+				if _, err := os.Stat(daemon); err == nil {
+					t.Errorf("a file was written before the refusal")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("run: %v\n%s", err, out.String())
+			}
+			if got, _ := os.ReadFile(daemon); string(got) != "agent: new\n" {
+				t.Errorf("the daemon config is %q, want it written", got)
+			}
+			got, err := os.ReadFile(auditor)
+			switch {
+			case tc.existing == nil && err == nil:
+				t.Errorf("the left-out path was created: %q", got)
+			case tc.existing != nil && string(got) != *tc.existing:
+				t.Errorf("the left-out path is %q, want it as it was", got)
+			}
+		})
+	}
+}
+
+func ptr(s string) *string { return &s }

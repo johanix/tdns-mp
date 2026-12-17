@@ -64,6 +64,11 @@ type Spec struct {
 	// certs, etc. Existing files must be left untouched.
 	GenerateMaterial func(state any) error
 
+	// Optional are paths of Paths that RenderAll may leave out: the
+	// config of a role the operator did not ask for. Such a path is
+	// left as it is. Every other path must be rendered.
+	Optional []string
+
 	// AfterApply runs once the files are as the operator confirmed
 	// them: after the write, or with nothing to write when no file
 	// changes. Not when the operator declines, or a step before
@@ -129,7 +134,15 @@ func run(spec Spec, w io.Writer, in *bufio.Reader) error {
 	changes := make([]FileChange, 0, len(spec.Paths))
 	for _, path := range spec.Paths {
 		newTxt, ok := rendered[path]
-		if !ok {
+		switch {
+		case !ok && slices.Contains(spec.Optional, path):
+			// Not generated this time (an optional role not asked
+			// for): left as it is, whether it is there or not.
+			if existing[path] != "" {
+				fmt.Fprintf(w, "\n%s: not generated this time, left as it is\n", path)
+			}
+			continue
+		case !ok:
 			return fmt.Errorf("RenderAll did not produce content for %s; a missing-key here would silently clobber the existing file with empty YAML", path)
 		}
 		changes = append(changes, FileChange{
