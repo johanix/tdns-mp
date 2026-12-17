@@ -88,7 +88,7 @@ func TestInterviewAsksForTheBinaries(t *testing.T) {
 	empty := t.TempDir()
 	cv, said := interviewWith(CoordinatedValues{},
 		"", "", // keys and certs directories: their defaults
-		"", empty, dir, // binaries: no default, then one without them, then the right one
+		"", empty, dir+"/", // binaries: no default, then one without them, then the right one, with a trailing slash
 		"", "", // public and internal IP
 		"agent.alpha.example", "signer.alpha.example", "combiner.alpha.example",
 		"",         // port 53: the seed's answer (none here: no)

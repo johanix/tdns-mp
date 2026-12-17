@@ -58,14 +58,16 @@ func runInterview(p *Prompter, current CoordinatedValues) CoordinatedValues {
 	out := current
 
 	fmt.Fprintln(p.Out, "\n=== Global ===")
-	out.Global.KeysDir = p.Ask("keys directory", OrDefault(current.Global.KeysDir, defaultKeysDir), AbsDir)
-	out.Global.CertsDir = p.Ask("certs directory", OrDefault(current.Global.CertsDir, defaultCertsDir), AbsDir)
+	// The directories are kept clean: "/usr/local/libexec/" would
+	// otherwise give service.binary a double slash.
+	out.Global.KeysDir = filepath.Clean(p.Ask("keys directory", OrDefault(current.Global.KeysDir, defaultKeysDir), AbsDir))
+	out.Global.CertsDir = filepath.Clean(p.Ask("certs directory", OrDefault(current.Global.CertsDir, defaultCertsDir), AbsDir))
 	// The daemon binaries: no default on a first run, as nothing in a
 	// config is a default. A re-run offers the existing configs' directory.
 	if len(current.Global.binDirs) > 1 {
 		fmt.Fprintf(p.Out, "  the existing configs name binaries in %s; offering the first\n", strings.Join(current.Global.binDirs, ", "))
 	}
-	out.Global.BinDir = p.Ask("directory of the daemon binaries (tdns-mpsigner, tdns-mpcombiner, tdns-mpagent)", current.Global.BinDir, binDirWith(coreDaemons...))
+	out.Global.BinDir = filepath.Clean(p.Ask("directory of the daemon binaries (tdns-mpsigner, tdns-mpcombiner, tdns-mpagent)", current.Global.BinDir, binDirWith(coreDaemons...)))
 	out.Global.PublicIP = p.Ask("public IP (advertised to peers, in TLS certs and in the example zone)", OrDefault(current.Global.PublicIP, defaultPublicIP), ipLiteral)
 
 	// InternalIP is what each role binds and what the roles dial each other on.
