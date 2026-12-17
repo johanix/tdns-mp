@@ -172,3 +172,18 @@ func TestSignerPort53IsAsked(t *testing.T) {
 		t.Errorf("hidden master's port table:\n%s", b.String())
 	}
 }
+
+// A notify address is an IP address and a port: the agent's transfer ACL
+// takes addresses, and the agent does not start with a hostname there.
+func TestNotifyAddressesAreIPs(t *testing.T) {
+	for _, ok := range []string{"", "192.0.2.53:53", "192.0.2.53:53 [2001:db8::53]:53"} {
+		if err := ipPortList(ok); err != nil {
+			t.Errorf("%q refused: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"ns1.alpha.example.:53", "192.0.2.53", "192.0.2.53:0", "192.0.2.53:53 ns1:53"} {
+		if err := ipPortList(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}

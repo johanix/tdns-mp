@@ -114,7 +114,7 @@ func runInterview(p *Prompter, current CoordinatedValues) CoordinatedValues {
 	nsAns := p.Ask("nameservers for agent zone (FQDNs published as NS records; whitespace-separated, blank ok)", nsSeed, fqdnList)
 	out.Agent.LocalNameservers = parseFqdnList(nsAns)
 	notifySeed := strings.Join(current.Agent.LocalNotify, " ")
-	notifyAns := p.Ask("notify addresses for agent zone (host:port of downstream secondaries; whitespace-separated, blank ok)", notifySeed, hostPortList)
+	notifyAns := p.Ask("notify addresses for agent zone (IP:port of each secondary, the only addresses allowed to transfer it; whitespace-separated, blank ok)", notifySeed, ipPortList)
 	out.Agent.LocalNotify = parseHostPortList(notifyAns)
 
 	showPortTable(p.Out, out.Auditor.Identity != "", out.Signer.Port53)
@@ -182,19 +182,25 @@ func parseFqdnList(s string) []string {
 	return out
 }
 
-// hostPortList accepts whitespace-separated host:port tokens. Empty
-// is allowed. Each token must split via net.SplitHostPort.
-func hostPortList(s string) error {
+// ipPortList accepts whitespace-separated IP:port tokens. Empty is
+// allowed. A hostname is refused: the agent grants the notify addresses
+// transfer of its zone, its transfer ACL takes addresses, and it refuses
+// to start with a notify entry that is not one.
+func ipPortList(s string) error {
 	for _, tok := range strings.Fields(s) {
-		if _, _, err := net.SplitHostPort(tok); err != nil {
-			return fmt.Errorf("%q is not a valid host:port: %v", tok, err)
+		if err := HostPort(tok); err != nil {
+			return fmt.Errorf("%q: %v", tok, err)
+		}
+		host, _, _ := net.SplitHostPort(tok)
+		if net.ParseIP(host) == nil {
+			return fmt.Errorf("%q: %s is not an IP address (the zone's transfer ACL takes addresses)", tok, host)
 		}
 	}
 	return nil
 }
 
-// parseHostPortList splits whitespace-separated input into host:port
-// strings, returning them as-is (already validated by hostPortList).
+// parseHostPortList splits whitespace-separated input into IP:port
+// strings, returning them as-is (already validated by ipPortList).
 func parseHostPortList(s string) []string {
 	return strings.Fields(s)
 }
