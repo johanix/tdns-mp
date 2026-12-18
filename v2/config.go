@@ -60,7 +60,7 @@ func (conf *Config) RegisterMPRefreshCallbacks() {
 	// has removed it from tdns's zones by now. What its turns kept of its
 	// reconciliation goes too, even if its serials could not be dropped: a
 	// zone added back starts afresh.
-	conf.InternalMp.Instructions.Prune(inMPConfig)
+	conf.pruneInstructions()
 	conf.InternalMp.reconciles.prune(inMPConfig)
 	// the zones this parse found (#401), and nothing of tdns-mp's keeps a
 	// removed or replaced ZoneData alive
@@ -128,6 +128,25 @@ func (conf *Config) registerRefreshCallbacks(zd *MPZoneData) {
 				}
 			}
 		})
+}
+
+// pruneInstructions drops the serials of every zone that has left the
+// configuration (Prune), and the restart rule's wait for it, which Prune,
+// the store's, cannot reach: a zone added again in the same run waits
+// afresh, not on the time of a wait from before it left, nor on one that a
+// rule which read the zone before the prune puts back (restartWaitPruned).
+func (conf *Config) pruneInstructions() {
+	var left []string
+	conf.InternalMp.Instructions.Prune(func(zone string) bool {
+		if inMPConfig(zone) {
+			return true
+		}
+		left = append(left, zone)
+		return false
+	})
+	for _, zone := range left {
+		conf.InternalMp.thaws.restartWaitPruned(zone)
+	}
 }
 
 // ForEachMPZone iterates all zones with OptMultiProvider and calls
