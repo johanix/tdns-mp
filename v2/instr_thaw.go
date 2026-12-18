@@ -493,7 +493,11 @@ func (conf *Config) askThaw(zone string) {
 }
 
 // thawWanted: the zone's turn has something to do; for a zone whose active
-// serial this agent does not know, always: the restart rule (S9).
+// serial this agent does not know, always: the restart rule (S9). A roll
+// owed here, or told by a voting member as owed or done since the last one
+// done here, is taken up at the turn (rollDebtTurn), in a steady zone too: a
+// roll done kept here answers an older telling of it owed, from a member that
+// did not hear of it.
 func (conf *Config) thawWanted(zone string) bool {
 	if conf.InternalMp.Instructions.activeUnknown(zone) {
 		return true
@@ -505,6 +509,10 @@ func (conf *Config) thawWanted(zone string) bool {
 	if in.agreed != nil || in.reconciling {
 		return true
 	}
+	owed, done := conf.InternalMp.Instructions.rollDebt(zone)
+	if !owed.IsZero() {
+		return true
+	}
 	var t *stampTable
 	if tm := conf.InternalMp.MPTransport; tm != nil {
 		t = tm.stamps
@@ -512,6 +520,9 @@ func (conf *Config) thawWanted(zone string) bool {
 	for _, st := range t.firstHand(canonicalName(zone)) {
 		if st.Known && st.ActiveDigest != "" && CompareSerial(st.Active, in.active.Serial) > 0 ||
 			st.AgreeingDigest != "" && CompareSerial(st.Agreeing, in.active.Serial) > 0 {
+			return true
+		}
+		if (st.RollOwed.After(done) || st.RollDone.After(done)) && isAmong(conf.InternalMp.Instructions.activeVoters(zone), AgentId(st.identity)) {
 			return true
 		}
 	}
@@ -587,6 +598,7 @@ func (conf *Config) thawTurn(zone string) {
 	}
 	conf.activateOnTellings(zone)
 	conf.fetchAgreed(zone)
+	conf.rollDebtTurn(zone)
 }
 
 // thaw makes the serial agreed on active, by this agent's own word: the
@@ -881,11 +893,15 @@ func (conf *Config) thawLine(zone string) string {
 	if line := conf.reconcileLine(zone, now); line != "" {
 		return line
 	}
-	if v, ok := conf.thawView(zone, now); ok {
+	if v, ok := conf.thawView(zone, now); ok && !conf.recordGone(zone) {
 		return v.line()
 	}
 	if st := conf.InternalMp.Instructions.Status(zone); st != nil && st.Active != nil && !st.DoneAt.IsZero() {
-		return fmt.Sprintf("at %d, done since %s", st.Active.Serial, st.DoneAt.Format(time.TimeOnly))
+		line := fmt.Sprintf("at %d, done since %s", st.Active.Serial, st.DoneAt.Format(time.TimeOnly))
+		if conf.safeToRemove(zone) {
+			line += "; safe to remove"
+		}
+		return line
 	}
 	b := &conf.InternalMp.thaws
 	b.mu.Lock()
