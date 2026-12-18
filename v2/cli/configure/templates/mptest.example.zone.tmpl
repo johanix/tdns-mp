@@ -1,6 +1,6 @@
 ; {{.ExampleZone}} -- the example multi-provider zone.
 ;
-; Written once by `tdns-mpcli configure` and never overwritten, so edit it
+; Written once by `tdns-mpcli config mwe` and never overwritten, so edit it
 ; freely. tdns-mpcombiner loads it in place of a zone owner's primary,
 ; tdns-mpsigner signs it, and tdns-mpagent{{if .Auditor.Identity}} and tdns-mpauditor{{end}} pull it. After an edit,
 ; bump the SOA serial and run `tdns-mpcli combiner zone reload -z {{.ExampleZone}}`.

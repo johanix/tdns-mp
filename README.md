@@ -107,7 +107,7 @@ guide is organised as a reading order:
    — combiner persistence, SDE, origin tracking, dynamic
    HSYNCPARAM options, `agent / combiner zone edits` CLI.
 4. [Quickstart](guide/quickstart.md) — bring up a
-   per-provider stack via `tdns-mpcli configure`.
+   per-provider stack via `tdns-mpcli config mwe`.
 5. [Bringup](guide/bringup.md) — the ordered runbook
    from fresh deployment to verified working
    multi-provider network, with verification gates and
@@ -139,7 +139,7 @@ Reference material:
   election protocol.
 - [Initial Provider Configuration](guide/initial-provider-configuration.md)
   — long-form manual configuration for when
-  `tdns-mpcli configure` is not appropriate.
+  `tdns-mpcli config mwe` is not appropriate.
 
 Per-binary reference cards:
 [tdns-mpagent](guide/app-mpagent.md) ·

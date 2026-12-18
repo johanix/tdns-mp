@@ -128,7 +128,7 @@ func TestShowCmdsNeedsNoConfig(t *testing.T) {
 	}
 
 	out = runRoot(t, cli.ShowCmdsName, "--depth", "1")
-	for _, word := range []string{"agent", "auditor", "combiner", "configure", "signer", "version"} {
+	for _, word := range []string{"agent", "auditor", "combiner", "config", "signer", "version"} {
 		if !strings.Contains(out, "tdns-mpcli "+word+"\n") {
 			t.Errorf("show-cmds --depth 1 lacks %q", word)
 		}

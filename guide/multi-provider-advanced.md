@@ -132,7 +132,7 @@ parentsync:
 `parentsync.schemes` lists the schemes the agent uses
 towards the parent, in order of preference (section 1.4).
 `parentsync.update.keygen.algorithm` is the algorithm of the
-SIG(0) keys that sign the UPDATEs. `tdns-mpcli configure`
+SIG(0) keys that sign the UPDATEs. `tdns-mpcli config mwe`
 writes this `parentsync:` block.
 
 The other `parentsync:` keys (`update.bootstrap.methods`,

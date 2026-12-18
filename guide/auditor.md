@@ -76,29 +76,36 @@ contribute back.
 The audit identity (`audit.example.`) follows the same
 DNS-discovery model as any agent identity: URI, SVCB and
 JWK records published under that name. If the auditor
-was generated via `tdns-mpcli configure`, those records
-are already being served by the auditor's auto-zone.
+was generated via `tdns-mpcli config mwe`, those records
+are already being served by the auditor's auto-zone. That
+zone must be published like the agent zone: see
+[Quickstart §4](quickstart.md#4-publish-the-agent-zone).
+`config mwe` does not ask for its secondaries: set
+`multi-provider.local` in `tdns-mpauditor.yaml` by hand.
 
 ## 3. Configuring an Auditor
 
-The simplest path is `tdns-mpcli configure`: when asked
+The simplest path is `tdns-mpcli config mwe`: when asked
 "Also generate a tdns-mpauditor config?" answer yes,
 provide an auditor identity, and the same interview
 produces a `/etc/tdns/tdns-mpauditor.yaml` config plus
-JOSE keypair and TLS cert. The generated example zone
+JOSE keypair, TLS cert, access file and an `auditor`
+entry in the CLI config. `tdns-mpauditor` must be in the
+directory of the daemon binaries; without it, the
+interview says so and asks again. The generated example zone
 `mptest.example.` then lists the auditor in its HSYNC3
 and HSYNCPARAM records, and the auditor observes it.
 
 Start it like the other daemons:
 
 ```sh
-sudo tdns-mpauditor --config /etc/tdns/tdns-mpauditor.yaml &
+sudo tdns-mpcli auditor daemon start
 ```
 
 The auditor listens for DNS (its identity zone, observed
 zones and MP signaling) on port `8056` and serves its
-management API over HTTPS on `7056`; the mpcli config
-gets a `tdns-mpauditor` entry pointing at it.
+management API over HTTPS on `7056`; the mpcli config's
+`auditor` entry points at it.
 
 ## 4. CLI Surface
 

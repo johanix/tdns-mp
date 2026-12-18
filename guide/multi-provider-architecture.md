@@ -222,7 +222,7 @@ zone.
   — the policy corner cases (non-signing providers,
   rejection vs. non-forwarding, etc.).
 - [Quickstart](quickstart.md) — bring a working
-  three-service deployment up with `tdns-mpcli configure`.
+  three-service deployment up with `tdns-mpcli config mwe`.
 - [Customer Zone Setup](customer-zone-setup.md) — onboard
   an actual zone.
 - [Operation and Debugging](operation-and-debugging.md) —

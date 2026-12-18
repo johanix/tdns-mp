@@ -61,7 +61,7 @@ func (t LiveTarget) probe() (live bool, why string) {
 		c := tdns.NewClientWithOptions(t.Role, "unix://"+info.Socket,
 			tdns.ClientOptions{ExpectConfigFile: info.ConfigFile})
 		c.Client.Timeout = probeTimeout
-		body, _ := json.Marshal(tdns.PingPost{Msg: "tdns-mpcli configure", Pings: 1})
+		body, _ := json.Marshal(tdns.PingPost{Msg: "tdns-mpcli config mwe", Pings: 1})
 		_, _, err := c.Post("/ping", body)
 		var errno syscall.Errno
 		var uerr *url.Error
