@@ -71,14 +71,13 @@ const (
 )
 
 // builtKinds are the kinds whose steps are built (decision 29), and
-// carriedKinds the kinds whose step can be carried out at all: an upstream
-// needs its agent's check of the new transfer (S21). Each step that builds a
-// kind adds it here; the judge reads no config. A server that moves into
-// signers= is none of these: it is refused by decision, whatever is built
-// (RefusedServerToSigner).
+// carriedKinds the kinds whose step can be carried out at all. Each step
+// that builds a kind adds it here; the judge reads no config. A server that
+// moves into signers= is none of these: it is refused by decision, whatever
+// is built (RefusedServerToSigner).
 const (
-	builtKinds   changeKind = kindServerRole | kindSignerRole | kindNSmgmt
-	carriedKinds changeKind = kindRolesTaken | kindServerRole | kindSignerRole | kindNSmgmt | kindParentSync | kindPubkey
+	builtKinds   changeKind = kindServerRole | kindSignerRole | kindNSmgmt | kindUpstream | kindPubkey
+	carriedKinds changeKind = kindRolesTaken | kindServerRole | kindSignerRole | kindNSmgmt | kindParentSync | kindUpstream | kindPubkey
 )
 
 // judgeTransition judges the change from the instructions at one serial to

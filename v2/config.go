@@ -228,9 +228,23 @@ func (conf *Config) RegisterCombinerOnFirstLoad() {
 					lgCombiner.Info("applied local changes after the first load", "zone", zd.ZoneName)
 				}
 			}
+			// on the combiner's message loop, one at a time with its
+			// updates and hand-overs
+			w.postDsbootSync("its first load")
 		})
 
 		if GetProviderZoneRRtypes(zoneName) != nil {
+			// The restored _dsboot names are held back from the zone's
+			// first load on, until the message loop's publish of them after
+			// the syncs its re-apply posts (serveDsbootNamesAtFirstLoad):
+			// the first-load combine of a zone that allows edits, and any
+			// combine before the re-apply, served them as the restart
+			// restored them (cubic on #365). Only for a zone not yet
+			// published: under the zone's lock, its first-load callbacks,
+			// which release the hold, are still to run.
+			if !mpzd.HasPublishedData() {
+				mpzd.MP.dsbootHeldBack.Store(true)
+			}
 			mpzd.OnFirstLoad = append(mpzd.OnFirstLoad, func(zd *tdns.ZoneData) {
 				if w, ok := Zones.GetFor(zd); ok {
 					w.ApplyPendingSignalKeys(hdb)

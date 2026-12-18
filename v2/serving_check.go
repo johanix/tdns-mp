@@ -222,6 +222,50 @@ func readServed(r, query *dns.Msg, qtype uint16) (rrset *core.RRset, answered bo
 	return nil, false, fmt.Errorf("rcode %s", dns.RcodeToString[r.Rcode])
 }
 
+// highestServedSerial is the highest SOA serial the nameservers serve for the zone
+// (RFC 1982), at each of their addresses: what they served, for an upstream's
+// step (other_keys.go). Each must answer.
+func highestServedSerial(ctx context.Context, zone string, nameservers []string) (uint32, error) {
+	if len(nameservers) == 0 {
+		return 0, errors.New("multi-provider.local.nameservers names none")
+	}
+	var highest uint32
+	seen := false
+	for _, ns := range nameservers {
+		answers, err := servingLookup(ctx, zone, ns)
+		if err != nil {
+			return 0, fmt.Errorf("%s: %w", ns, err)
+		}
+		if len(answers) == 0 {
+			return 0, fmt.Errorf("%s serves no SOA for the zone", ns)
+		}
+		for _, a := range answers {
+			at := ns
+			if a.Addr != "" {
+				at = ns + " at " + a.Addr
+			}
+			if a.Err != nil {
+				return 0, fmt.Errorf("%s: %w", at, a.Err)
+			}
+			var soa *dns.SOA
+			if a.RRset != nil {
+				for _, rr := range a.RRset.RRs {
+					if s, ok := rr.(*dns.SOA); ok {
+						soa = s
+					}
+				}
+			}
+			if soa == nil {
+				return 0, fmt.Errorf("%s serves no SOA for the zone", at)
+			}
+			if !seen || CompareSerial(soa.Serial, highest) > 0 {
+				highest, seen = soa.Serial, true
+			}
+		}
+	}
+	return highest, nil
+}
+
 // servingChainOK: each of the nameservers serves the zone, at each of its
 // addresses, at an SOA serial no lower than minSerial (RFC 1982), signed by
 // the expected signers: there is an RRSIG over the SOA, and each is by one

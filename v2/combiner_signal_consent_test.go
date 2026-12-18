@@ -100,6 +100,15 @@ func (c *consentCombiner) start(zones ...string) {
 // first snapshot is published, and the first-load callbacks run.
 func (c *consentCombiner) load(name, text string) *MPZoneData {
 	c.t.Helper()
+	mpzd, callbacks := c.loadUntilCallbacks(name, text)
+	callbacks()
+	return mpzd
+}
+
+// loadUntilCallbacks is load up to its first-load callbacks, which run when
+// the function it returns is called.
+func (c *consentCombiner) loadUntilCallbacks(name, text string) (*MPZoneData, func()) {
+	c.t.Helper()
 	zd, ok := tdns.Zones.Get(name)
 	if !ok {
 		c.t.Fatalf("zone %s is not configured", name)
@@ -116,10 +125,11 @@ func (c *consentCombiner) load(name, text string) *MPZoneData {
 	zd.InstallInitialSnapshot()
 	callbacks := zd.OnFirstLoad
 	zd.OnFirstLoad = nil
-	for _, cb := range callbacks {
-		cb(zd)
+	return mpzd, func() {
+		for _, cb := range callbacks {
+			cb(zd)
+		}
 	}
-	return mpzd
 }
 
 // consentProviderText is the provider zone as its file has it; with extra,

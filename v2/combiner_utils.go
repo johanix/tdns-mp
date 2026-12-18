@@ -6,6 +6,7 @@ package tdnsmp
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	tdns "github.com/johanix/tdns/v2"
@@ -302,6 +303,14 @@ func (mp *MPState) requeueCleanups(cs []ownerRRtype) {
 	}
 }
 
+// cleanupPendingUnder: a cleanup under the owner prefix still waits for a
+// combine, as after one that failed.
+func (mp *MPState) cleanupPendingUnder(prefix string) bool {
+	mp.cleanupMu.Lock()
+	defer mp.cleanupMu.Unlock()
+	return slices.ContainsFunc(mp.pendingCleanups, func(c ownerRRtype) bool { return strings.HasPrefix(c.owner, prefix) })
+}
+
 // combineInput is what the batch callback works from: a copy of the state,
 // taken before the batch, so the callback reads nothing that needs a lock.
 type combineInput struct {
@@ -323,10 +332,13 @@ func (mpzd *MPZoneData) combineInput(conf *MultiProviderConf) *combineInput {
 	in.providerRRtypes = GetProviderZoneRRtypes(mpzd.ZoneName)
 	in.isProvider = in.providerRRtypes != nil
 	in.policy = mpzd.getEditPolicy()
+	// a provider zone's _dsboot names wait for the message loop's publish of
+	// them after its first load (MPState.dsbootHeldBack)
+	heldBack := in.isProvider && mpzd.MP.dsbootHeldBack.Load()
 	if mpzd.MP.CombinerData != nil {
 		in.contributions = make(map[string]map[uint16]core.RRset)
 		for item := range mpzd.MP.CombinerData.IterBuffered() {
-			if item.Val.RRtypes == nil {
+			if item.Val.RRtypes == nil || heldBack && strings.HasPrefix(item.Key, "_dsboot.") {
 				continue
 			}
 			m := make(map[uint16]core.RRset)
