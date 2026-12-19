@@ -522,7 +522,7 @@ type zoneReconcile struct {
 
 	// What a removal's steps read, at the leader (S17b).
 	parent    parentSeen
-	unread    parentSeen // the DS looks saw before the first that told both RRsets (parentNow)
+	unread    parentSeen // the DS, and the NS TTL, looks saw before the first that told both RRsets (parentNow)
 	lookedAt  time.Time
 	looking   bool
 	zoneNSTTL uint32               // the largest TTL of the zone's own NS RRset an NS wait has read
@@ -534,7 +534,7 @@ type zoneReconcile struct {
 	watchedIn SerialDigest    // the transition that step is of
 	worded    map[string]bool // by wait (waitOf): the word was given here for its watch (unwatch)
 	warnedAt  time.Time
-	lookWord  map[string]bool // by wait (waitOf): its step's look last passed by the word, the parent not read (removalDSLook)
+	lookWord  map[string]bool // by wait (waitOf): its step's look passed by the word, the parent not read, as the step was taken (removalDSLookTaken)
 }
 
 func (b *reconcileBook) zone(zone string) *zoneReconcile {

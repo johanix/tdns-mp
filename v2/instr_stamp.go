@@ -191,6 +191,7 @@ type fetchMark struct {
 	at     time.Time
 	since  time.Time // when this agent came to be behind what it is told
 	target uint32    // the highest serial told since then: since starts over only once the copy holds it
+	by     string    // the member that told target
 	warned bool      // copyStuck is told of this
 }
 
@@ -948,11 +949,11 @@ func (t *stampTable) fetchIfNewer(zone string, m *memberStamp) {
 	t.mu.Lock()
 	f, seen := t.fetched[zone]
 	due := !seen || CompareSerial(st.Newest, f.serial) > 0 || now.Sub(f.at) >= fetchInterval
-	mark := fetchMark{serial: st.Newest, at: now, since: now, target: st.Newest}
+	mark := fetchMark{serial: st.Newest, at: now, since: now, target: st.Newest, by: m.Identity}
 	if seen && (!ok || CompareSerial(f.target, own.highest) > 0) {
 		mark.since, mark.warned = f.since, f.warned // still behind what it was told
 		if CompareSerial(f.target, st.Newest) > 0 {
-			mark.target = f.target // a lower serial told later does not lower it
+			mark.target, mark.by = f.target, f.by // a lower serial told later does not lower it
 		}
 	}
 	stuck := due && !mark.warned && now.Sub(mark.since) >= copyStuckAfter
@@ -982,8 +983,11 @@ func (t *stampTable) fetchIfNewer(zone string, m *memberStamp) {
 		t.mu.Unlock()
 		return
 	}
+	// the warning is of the serial owed, not the lower one this telling names:
+	// the refresh may bring that one, and nothing would be said of the other
+	// (CodeRabbit 4883293400 on #373)
 	if stuck && t.copyStuck != nil {
-		t.copyStuck(zone, st.Newest, m.Identity)
+		t.copyStuck(zone, mark.target, mark.by)
 	}
 }
 
@@ -1452,9 +1456,15 @@ func warnCopyStuck(store *InstructionStore, zone string, told uint32, member str
 		lgGossip.Warn("a member tells newer instructions and refreshing the zone has not brought them; this agent's copy has no SOA", "zone", zone, "told", told, "member", member)
 		return
 	}
+	// the refresh asked with this may set the upstreams anew, under the zone's
+	// lock: they are read under it, and asked without it (CodeRabbit 4883293409
+	// on #373)
+	zd.Lock()
+	ups := slices.Clone(zd.Upstreams)
+	zd.Unlock()
 	var upstreams []string
 	above, notAbove, silent := false, false, false
-	for _, up := range zd.Upstreams {
+	for _, up := range ups {
 		rrs, err := tdns.AuthQuery(zd.ZoneName, up.Addr, dns.TypeSOA)
 		if err != nil || len(rrs) == 0 {
 			upstreams = append(upstreams, up.Addr+"=no answer")

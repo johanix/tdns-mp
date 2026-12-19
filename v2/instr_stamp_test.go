@@ -805,6 +805,35 @@ func TestALowerSerialToldDoesNotStartTheCountOver(t *testing.T) {
 	}
 }
 
+// A lower serial told past copyStuckAfter warns of the higher one still owed,
+// with the member that told it: the refresh may bring the lower one, and the
+// warning would be said of nothing while the higher one stays out (CodeRabbit
+// 4883293400 on #373).
+func TestTheWarningNamesTheHighestSerialToldAndItsMember(t *testing.T) {
+	seven, eight, ten := stampAt(t, 7, "a"), stampAt(t, 8, "a"), stampAt(t, 10, "a")
+	bob := stampTableAt(t, stampBeta, seven)
+	bob.fetch = func(zone string) (string, bool) { return zone, true }
+	var warned []string
+	bob.copyStuck = func(_ string, told uint32, member string) {
+		warned = append(warned, fmt.Sprintf("%d %s", told, member))
+	}
+	seq := uint64(0)
+	hear := func(from string, in *Instructions) {
+		seq++
+		bob.note(told(from, 1, seq, tells(seven, in)), from, "DNS")
+	}
+	hear(stampAlpha, ten)
+	bob.mu.Lock()
+	f := bob.fetched[canonicalName(stampZone)]
+	f.since, f.at = f.since.Add(-copyStuckAfter-time.Minute), f.at.Add(-copyStuckAfter-time.Minute)
+	bob.fetched[canonicalName(stampZone)] = f
+	bob.mu.Unlock()
+	hear(stampDelta, eight)
+	if want := []string{fmt.Sprintf("10 %s", stampAlpha)}; !slices.Equal(warned, want) {
+		t.Errorf("warned %v, want %v", warned, want)
+	}
+}
+
 // soaServer answers for zone's SOA with serial; the address it listens on is
 // what it returns.
 func soaServer(t *testing.T, zone string, serial uint32) string {
@@ -828,6 +857,31 @@ func soaServer(t *testing.T, zone string, serial uint32) string {
 	go func() { _ = srv.ActivateAndServe() }()
 	t.Cleanup(func() { _ = srv.Shutdown() })
 	return pc.LocalAddr().String()
+}
+
+// The warning reads the zone's upstreams under the zone's lock: the refresh asked
+// with it may set them anew, as tdns does under that lock (setUpstreamsFor).
+// Caught by the race detector (CodeRabbit 4883293409 on #373).
+func TestTheWarningReadsTheUpstreamsUnderTheZonesLock(t *testing.T) {
+	const zone = "locked.soa.example."
+	zd := seedZoneWithHSYNC3(t, zone, roleA)
+	tdns.Zones.Set(zone, zd)
+	t.Cleanup(func() { tdns.Zones.Remove(zone) })
+	upstreams := []tdns.PeerConf{{Addr: soaServer(t, zone, 427)}}
+	zd.Lock()
+	zd.Upstreams = upstreams
+	zd.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			zd.Lock()
+			zd.Upstreams = slices.Clone(upstreams)
+			zd.Unlock()
+		}
+	}()
+	warnCopyStuck(nil, zone, 425, stampAlpha)
+	<-done
 }
 
 // The rig's RA1: the agent's copy came from another provider's chain, and its

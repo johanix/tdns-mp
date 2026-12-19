@@ -253,6 +253,7 @@ func (l leaver) steps(p planView) []plannedStep {
 				return conf.removalDSLook(zone, removalKey(label, "ds"), in)
 			},
 			start: func(conf *Config, zone string) {
+				conf.removalDSLookTaken(zone, removalKey(label, "ds"))
 				askWithdrawal(conf, zone, Withdraw{Provider: id, RRtype: "CDS"})
 				logRemovalStep(zone, id, "3 (its DS)", "")
 			},
@@ -450,7 +451,11 @@ func (one parentSeen) toldDS() bool { return !one.noDS }
 // for it. It asks every address of the parent's servers, found again at every
 // look (parentServersNow). A server whose address could not be looked up has
 // not told, as one that does not answer: the look has not heard every server
-// tell of its DS (dsTold), so it ends no step at once.
+// tell of its DS (dsTold), so it ends no step at once. Nor has a server whose
+// DS reply the reader of #437 did not read (askParent): it is named in a
+// warning, once, with the reader's reason for it, each server's its own, as the
+// joiner's look names a server it did not hear, since the step's status says
+// only that one has not told.
 var parentLook = func(conf *Config, zone string) (parentSeen, error) {
 	mpzd, ok := Zones.Get(zone)
 	if !ok || mpzd == nil || mpzd.ZoneData == nil {
@@ -466,11 +471,20 @@ var parentLook = func(conf *Config, zone string) (parentSeen, error) {
 	if len(ps.Failed) > 0 && conf.InternalMp.reconciles.sayOnce(canonicalName(name), "parent servers not found "+strings.Join(ps.Failed, " ")) {
 		lg.Warn("the address of a server of the parent could not be looked up; a removal's look has not heard every server", "zone", name, "parent", ps.Parent, "servers", ps.Failed)
 	}
+	var dsUnread []string // the servers whose DS reply was not read
+	var dsWhy []string    // the reader's reason for each, which names its server (CodeRabbit 4929864350 on #373)
 	seen, err := parentAtEveryServer(ps.hostPorts(), func(server string, rrtype uint16) ([]dns.RR, error) {
-		return parentAsk(name, server, rrtype)
+		rrs, err := parentAsk(name, ps.Parent, server, rrtype)
+		if err != nil && rrtype == dns.TypeDS {
+			dsUnread, dsWhy = append(dsUnread, server), append(dsWhy, err.Error())
+		}
+		return rrs, err
 	})
 	if len(ps.Failed) > 0 {
 		seen.dsTold = false
+	}
+	if len(dsUnread) > 0 && conf.InternalMp.reconciles.sayOnce(canonicalName(name), "parent DS not read "+strings.Join(dsUnread, " ")) {
+		lg.Warn("a server of the parent told nothing of the zone's DS; a removal's look has not heard every server", "zone", name, "parent", ps.Parent, "servers", dsUnread, "err", strings.Join(dsWhy, "; "))
 	}
 	if err != nil {
 		return seen, fmt.Errorf("zone %s: %w", name, err)
@@ -483,19 +497,38 @@ var parentLook = func(conf *Config, zone string) (parentSeen, error) {
 var parentAsk = askParent
 
 // askParent asks one parent server for the zone's RRset of rrtype, as a look
-// asks it. The DS goes by askParentDS, over TCP when the reply is truncated:
-// what a truncated reply leaves out says nothing of the DS, and a server whose
-// reply is truncated there as well has not told it. So does the NS RRset, by
-// askParentNS.
-func askParent(zone, server string, rrtype uint16) ([]dns.RR, error) {
+// asks it. The DS goes by the reader of #437, askParentDS (parent_ds_look.go),
+// as the joiner's look asks it: over TCP alone with DNSSEC OK, so no reply is
+// truncated, and the reply validated on its own against the keys of parent, the
+// parent as the look's resolver found it (ParentServers.Parent). What it gives
+// is read so (parentAtEveryServer):
+//   - DS records, of a DS RRset that validates Secure, or Insecure at a
+//     provably insecure parent: the server serves them, with the TTLs it
+//     served;
+//   - none and no error, a denial by the parent's own SOA that validates: the
+//     server tells that it serves no DS, if its NS RRset says it holds the
+//     zone;
+//   - an error, for a reply that is Bogus or Indeterminate, a referral, a
+//     denial by another zone's SOA (the child's own among them), a reply
+//     truncated over TCP, no validator, or no answer: the server has not told
+//     its DS (noDS), as one that does not answer, so the look has not heard
+//     every server (dsTold).
+//
+// The NS RRset goes by askParentNS, unvalidated: the parent's NS records for a
+// child are not signed.
+func askParent(zone, parent, server string, rrtype uint16) ([]dns.RR, error) {
 	switch rrtype {
 	case dns.TypeDS:
-		return askParentDS(zone, server)
+		return askParentDS(zone, parent, server)
 	case dns.TypeNS:
 		return askParentNS(zone, server)
 	}
 	return tdns.AuthQuery(zone, server, rrtype)
 }
+
+// parentNSAskBound bounds one parent server's NS query, a retry over TCP
+// included.
+const parentNSAskBound = 2 * servingAskTimeout
 
 // askParentNS asks one parent server for the zone's NS RRset, read as
 // tdns.AuthQuery reads it, over TCP when the reply is truncated: tdns.AuthQuery
@@ -506,7 +539,7 @@ func askParent(zone, server string, rrtype uint16) ([]dns.RR, error) {
 func askParentNS(zone, server string) ([]dns.RR, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(zone, dns.TypeNS)
-	ctx, cancel := context.WithTimeout(context.Background(), parentDSAskBound) // the DS query's bound, a retry over TCP included
+	ctx, cancel := context.WithTimeout(context.Background(), parentNSAskBound)
 	defer cancel()
 	res, err := exchangeServing(ctx, m, server)
 	if err != nil {
@@ -661,8 +694,8 @@ var parentLookGo = func(look func()) { go look() }
 // moves that one on from a look that told both; before any such look it has found
 // nothing out, as an RRset not told would read as empty, though a DS it saw
 // served is kept apart for the DS step (unread, removalDSWait), and its TTL is
-// the first that counts' last served. A look whose book is gone when it ends, its
-// transition done, is dropped: it is not the next one's.
+// the first that counts' last served, as is the NS TTL it saw. A look whose book
+// is gone when it ends, its transition done, is dropped: it is not the next one's.
 func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 	rb := &conf.InternalMp.reconciles
 	key := canonicalName(zone)
@@ -685,10 +718,22 @@ func (conf *Config) parentNow(zone string) (parentSeen, bool) {
 			zr.looking = false
 			lowered := false
 			read := err == nil || (len(got.each) > 0 && !zr.parent.at.IsZero())
+			if !read {
+				// the NS TTL a look told before the first look that counts, 0
+				// with none told (CodeRabbit 4929864371 on #373)
+				zr.unread.nsTTL = max(zr.unread.nsTTL, got.nsTTL)
+			}
 			if read {
 				got.keepUntold(zr.parent)
 				got.at = time.Now()
 				last := zr.parent
+				if last.at.IsZero() {
+					// the first look that counts: the NS TTL the looks before it
+					// saw is as last served, as the DS TTL is, and what it gave is
+					// held for if this look lowers it (CodeRabbit 4929864371 on
+					// #373)
+					last.nsTTL = zr.unread.nsTTL
+				}
 				if last.at.IsZero() && zr.unread.dsServed {
 					// the first look that counts: the DS TTL the looks before it
 					// saw is as last served, and what it gave is held for it if
@@ -756,7 +801,7 @@ func (b *reconcileBook) sinceFirst(zone, wait string, now time.Time) time.Time {
 // watches until the parent is read again, or until the word is given again. A
 // word that passed the step's look here, the parent not read, was given on no
 // look at all: its wait counts from its first read past the CDS withdrawal
-// (removalDSLook). wait is the step's (waitOf).
+// (removalDSLookTaken). wait is the step's (waitOf).
 func (b *reconcileBook) unsure(zone, wait string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -980,8 +1025,10 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 		return removalWaitSaid(conf, zone, id, "2 (its NS)", "for the NS TTL until "+removalTime(until))
 	}
 	// a look from before the wait's end, kept while later ones fail, does not
-	// end it: the parent may serve the names again
-	if seen.at.Before(until) {
+	// end it: the parent may serve the names again. Nor does a look no server
+	// told the NS in: the names it keeps are an older look's (keepUntold;
+	// CodeRabbit 4883293427 on #373)
+	if seen.at.Before(until) || seen.noNS {
 		return removalWaitSaid(conf, zone, id, "2 (its NS)", "until a look at the parent after the NS TTL")
 	}
 	return ""
@@ -991,17 +1038,32 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 // with the step, and a parent can drop its DS at once: unread until then, that DS
 // would read as never there. A signer that serves nothing has no step before this
 // one that reads the parent. The leader's operator's word goes on past it; in is
-// the transition the step is of, kept with the watch as the waits keep it.
+// the transition the step is of, kept with the watch as the waits keep it. How
+// it passed is kept as the step is taken (removalDSLookTaken), not here: a status
+// read runs it too.
 func (conf *Config) removalDSLook(zone, step string, in SerialDigest) string {
 	if _, ok := conf.parentNow(zone); ok || conf.InternalMp.Instructions.parentWord(zone, step) {
-		// the step is not taken yet: its wait counts from its first read past
-		// its CDS withdrawal, not from a word given here (goOnPastParent)
-		conf.InternalMp.reconciles.forgetWait(canonicalName(zone), waitOf(step, in))
-		conf.InternalMp.reconciles.passedLook(canonicalName(zone), waitOf(step, in), !ok)
 		return ""
 	}
 	conf.InternalMp.reconciles.watches(canonicalName(zone), step, in)
 	return "until the parent's DS RRset is known"
+}
+
+// removalDSLookTaken keeps, as the leader takes the DS step, how its look passed:
+// by the word, the parent not read, or by a read; and has its wait count from its
+// first read past its CDS withdrawal, not from a word given at the look
+// (goOnPastParent). Only the turn that takes the step keeps them: a status read
+// that ran the look before the step was taken, and ends after it, would keep
+// what the parent was then (CodeRabbit 4883293431 on #373).
+func (conf *Config) removalDSLookTaken(zone, step string) {
+	in, ok := conf.InternalMp.Instructions.reconcileInputs(zone)
+	if !ok {
+		return
+	}
+	_, read := conf.parentNow(zone)
+	key, wait := canonicalName(zone), waitOf(step, in.active.SerialDigest)
+	conf.InternalMp.reconciles.forgetWait(key, wait)
+	conf.InternalMp.reconciles.passedLook(key, wait, !read)
 }
 
 // removalDSWait is what the leaving provider's DS step waits for: its CDS
@@ -1111,7 +1173,8 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	if time.Now().Before(until) {
 		return removalWaitSaid(conf, zone, id, "3 (its DS)", said+" until "+removalTime(until))
 	}
-	if seen.at.Before(until) {
+	// as the NS wait: only a look after the TTL that told the DS ends it
+	if seen.at.Before(until) || seen.noDS {
 		return removalWaitSaid(conf, zone, id, "3 (its DS)", "until a look at the parent after the DS TTL")
 	}
 	return ""
@@ -1378,7 +1441,8 @@ func (s *InstructionStore) parentWord(zone, step string) bool {
 // (agent parentsync go-on, decision 110): the step held, which watches a parent
 // that does not move, stops watching it. What follows the watch runs as ever,
 // its TTLs counted from now; a DS step's look, before its CDS goes, has its TTLs
-// counted from its first read past the withdrawal (removalDSLook), and says so.
+// counted from the leader's first reading of the step's wait once the step and
+// its CDS withdrawal are confirmed (removalDSWait), and says so.
 // Refused unless a step here watches the parent.
 func (conf *Config) goOnPastParent(zone string) (string, error) {
 	rb := &conf.InternalMp.reconciles
@@ -1400,16 +1464,22 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 	}
 	rb.unwatch(key, step, active)
 	// what follows the watch counts from the word (decision 110): the step's
-	// wait is next read only once every voting member holds the step
-	rb.forgetWait(key, waitOf(step, active))
-	rb.sinceFirst(key, waitOf(step, active), time.Now())
+	// wait is next read only once every voting member holds the step. Not at
+	// a look: the leader's turn may have taken the step by the word already,
+	// and its wait counts from its first read past its CDS withdrawal
+	// (removalDSLookTaken; CodeRabbit 4932085313 on #373)
+	if !look {
+		rb.forgetWait(key, waitOf(step, active))
+		rb.sinceFirst(key, waitOf(step, active), time.Now())
+	}
 	seen, _ := conf.parentNow(zone)
 	lg.Warn("the leader's operator gave the word: a removal's step no longer watches the parent", "zone", zone, "step", step, "parent_ns", seen.ns, "parent_ds", seen.ds)
 	conf.askThaw(zone)
 	if look {
-		// its wait starts at its first read past the withdrawal, not here
-		// (CodeRabbit 4872521870 on #373)
-		return fmt.Sprintf("Zone %s: step %q no longer waits for a look at the parent before its CDS goes, and the parent may still hold what leaves; its TTLs are counted from when the CDS withdrawal is confirmed", zone, step), nil
+		// its wait starts at the leader's first reading of it once the step
+		// and the withdrawal are confirmed, not here (CodeRabbit 4872521870
+		// and 4883293436 on #373)
+		return fmt.Sprintf("Zone %s: step %q no longer waits for a look at the parent before its CDS goes, and the parent may still hold what leaves; its TTLs are counted from the leader's first reading of its wait once the step and its CDS withdrawal are confirmed", zone, step), nil
 	}
 	return fmt.Sprintf("Zone %s: step %q no longer watches the parent, which may still hold what leaves; its TTLs are counted from now", zone, step), nil
 }

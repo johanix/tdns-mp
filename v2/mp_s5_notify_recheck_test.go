@@ -93,18 +93,29 @@ func newFakeParent(t *testing.T, child string) *fakeParent {
 
 // answersAt53 has the parent answer a look's questions until the test ends: a
 // look asks the address the resolver gave, 127.0.0.1, at port 53, and the parent
-// listens at a port of its own. The questions still go over the wire.
+// listens at ports of its own. The questions still go over the wire: the NS
+// over UDP, the DS over TCP alone, as the reader of #437 asks it, and read
+// through a validator that holds the parent, which signs nothing, provably
+// insecure, so its replies are read as they stand.
 func (p *fakeParent) answersAt53(t *testing.T) {
 	prevAsk, prevDSAsk := parentAsk, parentDSAsk
 	t.Cleanup(func() { parentAsk, parentDSAsk = prevAsk, prevDSAsk })
-	at := func(server string) string {
-		if server == "127.0.0.1:53" {
-			return p.udp
+	newDSParent(t, dns.Fqdn(strings.Join(dns.SplitDomainName(p.child)[1:], ".")), p.child).insecure()
+	at := func(server string, rrtype uint16) string {
+		switch {
+		case server != "127.0.0.1:53":
+			return server
+		case rrtype == dns.TypeDS:
+			return net.JoinHostPort("127.0.0.1", strconv.Itoa(int(p.port)))
 		}
-		return server
+		return p.udp
 	}
-	parentAsk = func(zone, server string, rrtype uint16) ([]dns.RR, error) { return askParent(zone, at(server), rrtype) }
-	parentDSAsk = func(zone, server string) ([]dns.RR, error) { return askParentDS(zone, at(server)) }
+	parentAsk = func(zone, parent, server string, rrtype uint16) ([]dns.RR, error) {
+		return askParent(zone, parent, at(server, rrtype), rrtype)
+	}
+	parentDSAsk = func(zone, parent, server string) ([]dns.RR, error) {
+		return askParentDS(zone, parent, at(server, dns.TypeDS))
+	}
 }
 
 func (p *fakeParent) serve(w dns.ResponseWriter, r *dns.Msg) {

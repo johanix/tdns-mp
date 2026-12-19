@@ -416,3 +416,37 @@ func TestANamingSerialOfZeroIsAFloorToo(t *testing.T) {
 		t.Errorf("the status: %q", v.line())
 	}
 }
+
+// A start-over that could not be kept ends the turn: under serials with no
+// voting member the turn would make the serial that names the provider active at
+// once, and the provider would never start over (CodeRabbit 4883293416 on #373).
+// The next turn, its write kept, starts over.
+func TestAStartOverNotKeptEndsTheTurn(t *testing.T) {
+	r := newThawRig(t, "notkept.back.remove.example.", "")
+	mp := r.conf.MpConfig()
+	id := mp.Identity
+	mp.Identity = roleN
+	t.Cleanup(func() { mp.Identity = id })
+	r.stamps.localID = roleN
+	without := jAt(t, 43, `servers="" nsmgmt="agent" suffix="43"`, freezeRecords[:2]...)
+	with := jAt(t, 44, `servers="" nsmgmt="agent" suffix="44"`, freezeRecords...)
+	if err := r.store.Forget(r.zone); err != nil {
+		t.Fatal(err)
+	}
+	knownAs(t, r.store, r.zone, without)
+	r.holdUnjudged(with, time.Now())
+	if _, err := r.store.hdb.DB.Exec(`CREATE TRIGGER notkept BEFORE UPDATE ON MPZoneInstructions WHEN NEW.active IS NULL BEGIN SELECT RAISE(ABORT, 'the disk is full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	r.conf.thawTurn(r.zone)
+	if r.store.activeUnknown(r.zone) || r.active() != 43 {
+		t.Fatalf("the turn went on past a start-over not kept: %+v", status(t, r.store, r.zone))
+	}
+	if _, err := r.store.hdb.DB.Exec(`DROP TRIGGER notkept`); err != nil {
+		t.Fatal(err)
+	}
+	r.conf.thawTurn(r.zone)
+	if !r.store.activeUnknown(r.zone) {
+		t.Errorf("the start-over, kept, did not happen: %+v", status(t, r.store, r.zone))
+	}
+}
