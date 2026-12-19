@@ -256,6 +256,12 @@ func renderAll(cv CoordinatedValues) (map[string]string, error) {
 
 // renderAllIn is renderAll for an explicit layout.
 func renderAllIn(cv CoordinatedValues, l fsLayout) (map[string]string, error) {
+	// Each daemon config names its binary, and nothing stands in for one
+	// that was not given (the interview ends without an answer only at
+	// the end of its input).
+	if !filepath.IsAbs(cv.Global.BinDir) {
+		return nil, fmt.Errorf("no directory for the daemon binaries: each daemon config's service.binary names its binary there, and nothing was written")
+	}
 	// The example zone is written only when absent, with the label the agent
 	// identity gives. Refuse a label tdns would refuse here, before the
 	// preview and before any key or certificate is made.
@@ -277,7 +283,6 @@ func renderAllIn(cv CoordinatedValues, l fsLayout) (map[string]string, error) {
 		{l.mpagent(), "templates/mpagent.yaml.tmpl"},
 		{l.mpsigner(), "templates/mpsigner.yaml.tmpl"},
 		{l.mpcombiner(), "templates/mpcombiner.yaml.tmpl"},
-		{l.mpcli(), "templates/mpcli.yaml.tmpl"},
 	}
 	// Auditor is optional. Add its template only when the operator
 	// opted in via the interview (signalled by a non-empty

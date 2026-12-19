@@ -120,52 +120,76 @@ func commandPath(words []string) string {
 	return strings.Join(append([]string{mpcli.ToolName}, words...), " ")
 }
 
-// config add writes each mp daemon's config as its role's entry, with no
-// command:, and daemon start runs the role's default binary for it,
-// /usr/local/libexec/tdns-mp<role>: config check, which judges what start
-// would run, names that binary when it is missing or cannot be run, and no
-// other. Where it is installed and executable there is no warning; where
-// it is not, the warning names it. Nothing is started or asked: config
-// check asks no daemon.
-func TestConfigAddEntryStartsTheRoleBinary(t *testing.T) {
+// config add writes each mp daemon's config as its role's entry, with the
+// config's service.binary as the entry's command:, the program daemon
+// start runs: no role has a binary of its own. A config with no
+// service.binary is refused unless --command names the program. config
+// check passes the entries, and warns about no binary. Nothing is started
+// or asked: config check asks no daemon.
+func TestConfigAddTakesTheCommandFromServiceBinary(t *testing.T) {
 	dir := executeDir(t)
 	roles := []string{"signer", "combiner", "agent", "auditor"}
-	for _, role := range roles {
-		file := filepath.Join(dir, "tdns-mp"+role+".yaml")
-		body := "service:\n   name: TDNS-MP" + strings.ToUpper(role) +
-			"\napiserver:\n   socket: " + file + ".sock\n"
+	daemonConfig := func(role string, binary bool) (file, bin string) {
+		file = filepath.Join(dir, "tdns-mp"+role+".yaml")
+		bin = filepath.Join(dir, "tdns-mp"+role)
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body := "service:\n   name: TDNS-MP" + strings.ToUpper(role) + "\n"
+		if binary {
+			body += "   binary: " + bin + "\n"
+		}
+		body += "apiserver:\n   socket: " + file + ".sock\n" +
+			"log:\n   file: " + filepath.Join(dir, "tdns-mp"+role+".log") + "\n"
 		if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if r := runExecute(t, dir, "config", "add", file); r.code != 0 {
+		return file, bin
+	}
+	for _, role := range roles[:3] {
+		file, _ := daemonConfig(role, true)
+		if r := runExecute(t, dir, "config", "add", "--name", role, file); r.code != 0 {
 			t.Fatalf("config add %s: exit %d\n%s%s", file, r.code, r.stdout, r.stderr)
 		}
 	}
+	// The auditor's config has no service.binary: refused, nothing
+	// written, then added with --command.
+	file, bin := daemonConfig("auditor", false)
+	before, err := os.ReadFile(filepath.Join(dir, "tdns-mpcli.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := runExecute(t, dir, "config", "add", "--name", "auditor", file); r.code == 0 || !strings.Contains(r.stderr, "--command") {
+		t.Errorf("config add with no service.binary: exit %d, want a refusal naming --command\n%s%s", r.code, r.stdout, r.stderr)
+	}
+	if after, _ := os.ReadFile(filepath.Join(dir, "tdns-mpcli.yaml")); string(after) != string(before) {
+		t.Errorf("a refused config add changed the CLI config:\n%s", after)
+	}
+	if r := runExecute(t, dir, "config", "add", "--name", "auditor", "--command", bin, file); r.code != 0 {
+		t.Fatalf("config add --command %s: exit %d\n%s%s", bin, r.code, r.stdout, r.stderr)
+	}
+
 	written, err := os.ReadFile(filepath.Join(dir, "tdns-mpcli.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(written), "command:") {
-		t.Fatalf("config add wrote a command:\n%s", written)
+	for _, role := range roles {
+		if want := "command: " + filepath.Join(dir, "tdns-mp"+role) + "\n"; !strings.Contains(strings.Join(strings.Fields(string(written)), " ")+"\n", strings.TrimSpace(want)) {
+			t.Errorf("%s: no %q in the CLI config:\n%s", role, strings.TrimSpace(want), written)
+		}
 	}
 
 	r := runExecute(t, dir, "config", "check")
 	if r.code != 0 {
 		t.Fatalf("config check: exit %d\n%s%s", r.code, r.stdout, r.stderr)
 	}
-	if strings.Contains(r.stdout, "names a\nbinary") {
-		t.Errorf("an entry with no binary to start:\n%s", r.stdout)
+	if strings.Contains(r.stdout, "Warning") || strings.Contains(r.stdout, "libexec") {
+		t.Errorf("config check warns:\n%s", r.stdout)
 	}
-	for _, role := range roles {
-		bin := "/usr/local/libexec/tdns-mp" + role
-		named := "\n   " + bin + "\n(from the " + role + " role's default) "
-		warned := strings.Contains(r.stdout, `entry "`+role+`" cannot start its daemon`)
-		_, statErr := os.Stat(bin)
-		switch {
-		case errors.Is(statErr, os.ErrNotExist) && !strings.Contains(r.stdout, named+"does not exist."):
-			t.Errorf("%s: no warning that %s does not exist:\n%s", role, bin, r.stdout)
-		case warned && !strings.Contains(r.stdout, named):
-			t.Errorf("%s: a warning that does not name %s:\n%s", role, bin, r.stdout)
-		}
+	// The auditor's config is noted, with the line that completes it; the
+	// others are complete.
+	if out := strings.Join(strings.Fields(r.stdout), " "); strings.Count(out, "has no service.binary") != 1 ||
+		!strings.Contains(out, "tdns-mpauditor.yaml (entry auditor) has no service.binary; add binary: "+bin) {
+		t.Errorf("config check, want a note on the auditor's config only:\n%s", r.stdout)
 	}
 }

@@ -187,7 +187,7 @@ multi-provider:
    key-lifecycle-resend: 10m
 ```
 
-`tdns-mpcli configure` does not write these two keys.
+`tdns-mpcli config mwe` does not write these two keys.
 
 The signer takes a listed zone once the zone is loaded
 and its DNSSEC policy is bound; until then it tries

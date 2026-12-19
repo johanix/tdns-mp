@@ -137,7 +137,7 @@ func TestLifecycleWithNoEntryRefuses(t *testing.T) {
 	}{
 		{
 			name: "no entries", entries: " []\n", tree: "signer",
-			want: []string{"has no entry", `named "signer"`, "Fix:\n   " + mpcli.ToolName + " config add @signer@\n"},
+			want: []string{"has no entry", `named "signer"`, "Fix:\n   " + mpcli.ToolName + " config add <daemon-config.yaml>\n"},
 		},
 		{
 			name:    "old name",
@@ -151,7 +151,7 @@ func TestLifecycleWithNoEntryRefuses(t *testing.T) {
 			name:    "an instance only",
 			entries: "\n   - name: p2-signer\n     role: signer\n     config-file: @p2@\n",
 			tree:    "signer",
-			want:    []string{"has no entry", `named "signer"`, "Fix:\n   " + mpcli.ToolName + " config add @signer@\n"},
+			want:    []string{"has no entry", `named "signer"`, "Fix:\n   " + mpcli.ToolName + " config add <daemon-config.yaml>\n"},
 		},
 		{
 			// The instance's tree is wired, but the CLI config the clients

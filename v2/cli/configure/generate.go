@@ -14,6 +14,7 @@
 package configure
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -148,15 +149,10 @@ func DerivePubPath(priv string) string {
 }
 
 func joseKeyID(pubBytes []byte) string {
-	const n = 8
-	if len(pubBytes) < n {
-		return "jose_" + hex.EncodeToString(pubBytes)
-	}
-	h := hex.EncodeToString(pubBytes)
-	if len(h) < n {
-		return "jose_" + h
-	}
-	return "jose_" + h[:n]
+	// A digest of the whole key: the first bytes of the serialized key
+	// are its JSON's opening, the same for every key.
+	sum := sha256.Sum256(pubBytes)
+	return "jose_" + hex.EncodeToString(sum[:4])
 }
 
 func prettyJSON(raw []byte) ([]byte, error) {

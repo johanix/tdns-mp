@@ -3,12 +3,13 @@
 This document is the long-form manual configuration guide
 for the per-provider services (agent, combiner, signer).
 **For most setups you do not need it** — run
-`tdns-mpcli configure` instead, which interviews you for
+`tdns-mpcli config mwe` instead, which interviews you for
 a handful of values and generates configs of the same
-shape, plus keys, certificates and an example zone,
-automatically. See [Quickstart](quickstart.md).
+shape, plus keys, certificates, access files, an example
+zone and the CLI entries, automatically. See
+[Quickstart](quickstart.md).
 
-Read this guide when the `configure` command is not
+Read this guide when `config mwe` is not
 appropriate: e.g. you are integrating tdns-mp into
 existing configuration management, you need a
 non-standard port layout, or you are debugging a
@@ -146,7 +147,7 @@ below -- it must be a different host from where TDNS runs
 (otherwise the zone can only be served to one provider).
 For a single-provider test without such a server, the
 combiner can load the zone from a zone file instead, as
-the example zone `configure` generates does.
+the example zone `config mwe` generates does.
 
 Example zone file for `customer.zone.`:
 
@@ -302,6 +303,7 @@ multi-provider:
 
 service:
    name:       TDNS-MPCOMBINER
+   binary:     /usr/local/libexec/tdns-mpcombiner   # what "daemon start" runs
 
 listeners:
    addresses:  [ 'PUBADDRESS:8055', '127.0.0.1:8055' ]
@@ -363,6 +365,7 @@ multi-provider:
 
 service:
    name:       TDNS-MPSIGNER
+   binary:     /usr/local/libexec/tdns-mpsigner   # what "daemon start" runs
 
 listeners:
    addresses:  [ 'PUBADDRESS:53', 'PUBADDRESS:8053', '127.0.0.1:8053' ]
@@ -473,6 +476,7 @@ multi-provider:
 
 service:
    name:       TDNS-MPAGENT
+   binary:     /usr/local/libexec/tdns-mpagent   # what "daemon start" runs
 
 listeners:
    addresses:  [ 'PUBADDRESS:8054', '127.0.0.1:8054' ]
@@ -559,34 +563,51 @@ value among the providers that serve the zone (see
 [Multi-Provider Advanced Topics §1.3](multi-provider-advanced.md#13-the-notify-scheme-child-side)).
 Left unset, the value is tdns's default of one hour.
 
-### 4.5 CLI Configuration
+### 4.5 Access Files and CLI Configuration
 
-`/etc/tdns/tdns-mpcli.yaml`:
+A daemon takes TLS clients on its management API once its
+access file is there: `<config dir>/<config name>-access.yaml`,
+or `apiserver.access-file`. The daemon never creates it.
+Create each, empty, before the daemon first starts:
+
+```sh
+touch /etc/tdns/tdns-mpcombiner-access.yaml
+touch /etc/tdns/tdns-mpsigner-access.yaml
+touch /etc/tdns/tdns-mpagent-access.yaml
+```
+
+Then add each daemon to `/etc/tdns/tdns-mpcli.yaml`, as
+root on this host. `config add` writes a complete entry,
+named after the role, with its `command:` from the
+config's `service.binary`:
+
+```sh
+tdns-mpcli config add --name combiner /etc/tdns/tdns-mpcombiner.yaml
+tdns-mpcli config add --name signer   /etc/tdns/tdns-mpsigner.yaml
+tdns-mpcli config add --name agent    /etc/tdns/tdns-mpagent.yaml
+```
+
+The entries look like this, with the daemon's TCP address
+and certificate pins:
 
 ```yaml
 apiservers:
-   - name:        agent
-     config-file: /etc/tdns/tdns-mpagent.yaml
-     command:     /usr/local/libexec/tdns-mpagent
-
    - name:        combiner
+     role:        combiner
+     baseurl:     https://127.0.0.1:7055/api/v1
+     pins:        [ "<the daemon certificate's SPKI pin>" ]
      config-file: /etc/tdns/tdns-mpcombiner.yaml
      command:     /usr/local/libexec/tdns-mpcombiner
-
-   - name:        signer
-     config-file: /etc/tdns/tdns-mpsigner.yaml
-     command:     /usr/local/libexec/tdns-mpsigner
-
-log:
-   file:  /var/log/tdns/tdns-mpcli.log
-   level: info
+   ...
 ```
 
 An entry's name is its command word (`tdns-mpcli agent
 ...` uses the entry named `agent`). Run as root on this
 host, tdns-mpcli reaches each daemon over the local admin
-socket its config names, with no API key. See
-[tdns-mpcli](app-mpcli.md).
+socket its config names, with no API key and no
+certificate. Once a daemon runs, `tdns-mpcli config update
+<entry> --cert` enrols your client certificate with it,
+for the TCP API. See [tdns-mpcli](app-mpcli.md).
 
 Check each daemon config before starting it:
 
@@ -602,6 +623,10 @@ All three services must be running before the agent will
 receive the customer zone. Once the zone arrives, the
 agent analyzes its HSYNC3 and HSYNCPARAM records and
 initiates discovery of remote agents.
+
+With the CLI entries in place, `tdns-mpcli <entry> daemon
+start` starts each one (as root, for the signer's port
+53). To watch them in the foreground instead:
 
 ```sh
 # Terminal 1: Combiner
