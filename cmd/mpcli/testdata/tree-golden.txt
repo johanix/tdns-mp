@@ -6937,18 +6937,21 @@ use: init
 short: Create your client certificate (once) and print its pin
 long: |
   Create the key pair a daemon knows you by: a self-signed certificate (ECDSA
-  P-256) and its key (mode 0600). The default location is ~/.config/tdns/certs/
-  (for root: /etc/tdns/certs/client.crt and .key). An existing pair is never
-  overwritten; its pin is printed again.
+  P-384 unless --algorithm names another) and its key (mode 0600). The default
+  location is ~/.config/tdns/certs/ (for root: /etc/tdns/certs/client.crt and .key).
+  An existing pair is never overwritten, whatever its algorithm; its pin is
+  printed again. An ml-dsa-* pair works only with daemons built with Go 1.27
+  or later, and needs a tdns-cli built with Go 1.27 or later.
   
   The pin is public. Give it to whoever runs the daemon (or run the printed line
   on the daemon's host yourself). If this is the daemon's host, config update
   <entry> --cert does both: it adds the pin, and gives the entry the daemon's
   address and pins. It enrols this host's pair, so not from another host.
 flags: |
-      --cert string   certificate file (default: see above)
-      --key string    key file (default: see above)
-      --name string   the name to suggest for you in access files (default: user-host)
+      --algorithm string   key algorithm of a new pair: ed25519 | ecdsa-p256 | ecdsa-p384 | rsa2048 | ml-dsa-65 | ml-dsa-87 (default "ecdsa-p384")
+      --cert string        certificate file (default: see above)
+      --key string         key file (default: see above)
+      --name string        the name to suggest for you in access files (default: user-host)
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
