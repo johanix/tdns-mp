@@ -4,8 +4,9 @@
  * tdns-mpcli's roles, registered with tdns's CLI package in init(), before
  * package main builds any command: the name the CLI goes by, its CLI config,
  * the four daemons it drives with the daemon behind each (its default
- * config and binary), their entries' old names, and the tree factory of
- * each role's instances.
+ * config), their entries' old names, and the tree factory of each role's
+ * instances. No role names a binary: an entry's command: is its daemon
+ * config's service.binary, or config add's --command.
  */
 package cli
 
@@ -32,22 +33,13 @@ var mpDaemons = []struct{ role, program string }{
 	{"auditor", "tdns-mpauditor"},
 }
 
-// DaemonDir is where the four daemons' binaries are installed: each
-// cmd/mp<role>/Makefile's install target, and the NetBSD packages
-// (utils/Makefile.common), put them there.
-const DaemonDir = "/usr/local/libexec"
-
-// mpDaemonRecord is the daemon record of program: its default config, its
-// name less "tdns-" as the word that identifies it in a service.name
-// (TDNS-MPSIGNER) or a file name (tdns-mpsigner2.yaml), and its binary in
-// DaemonDir. daemon start and restart run that binary for an entry with no
-// command:, as config add writes it, an instance's too. No other program
-// runs an mp daemon, so the record has no AltBinaries.
+// mpDaemonRecord is the daemon record of program: its default config, and
+// its name less "tdns-" as the word that identifies it in a service.name
+// (TDNS-MPSIGNER) or a file name (tdns-mpsigner2.yaml).
 func mpDaemonRecord(program string) tdnscli.RoleDaemon {
 	return tdnscli.RoleDaemon{
 		DefaultConfig: "/etc/tdns/" + program + ".yaml",
 		Words:         []string{strings.TrimPrefix(program, "tdns-")},
-		Binary:        DaemonDir + "/" + program,
 	}
 }
 

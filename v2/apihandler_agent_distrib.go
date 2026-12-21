@@ -370,10 +370,13 @@ func ListKnownPeers(conf *Config) []PeerInfo {
 			}
 
 			peerType := "agent"
-			if isCombiner {
+			switch {
+			case isCombiner:
 				peerType = "combiner"
-			} else if isSigner {
+			case isSigner:
 				peerType = "signer"
+			case ar.auditsOnly(agent.ID):
+				peerType = "auditor"
 			}
 
 			// LEGACY == derived participations == 0 (not stored agent.Zones).

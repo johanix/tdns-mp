@@ -25,7 +25,7 @@ the [tdns Guide](../../tdns/guide/README.md).
    MP options derived from HSYNCPARAM, and the
    `agent / combiner zone edits` CLI commands.
 4. **[Quickstart](quickstart.md)** — bring a working
-   per-provider stack up via `tdns-mpcli configure`.
+   per-provider stack up via `tdns-mpcli config mwe`.
 5. **[Bringup](bringup.md)** — the ordered runbook for
    getting from a fresh deployment to a verified
    working multi-provider network. Phased
@@ -61,7 +61,7 @@ the [tdns Guide](../../tdns/guide/README.md).
   leader elections.
 - [Initial Provider Configuration](initial-provider-configuration.md)
   — long-form manual configuration of agent, combiner
-  and signer for cases where `tdns-mpcli configure`
+  and signer for cases where `tdns-mpcli config mwe`
   is not appropriate.
 
 ## Per-Binary Reference

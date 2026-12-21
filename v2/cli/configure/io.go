@@ -128,9 +128,10 @@ func atomicWrite(path, content string) (backup string, err error) {
 }
 
 // createFile writes content to path only if no file is there when
-// it writes, and never replaces one: a CreateOnly path that another
-// tool created after configure looked (config add, while the
-// interview ran) is left as it is. The content goes to a tempfile
+// it writes, and never replaces one: a daemon's access file, which the
+// daemon and config update maintain once it is there, is left as it is
+// even when it appeared after configure looked. The content goes to a
+// tempfile
 // that is then hard-linked into place: link(2) fails when the target
 // exists, so the check and the write are one step, and no reader
 // sees a partial file. Returns false, and no error, when the path

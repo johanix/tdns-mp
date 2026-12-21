@@ -61,7 +61,7 @@ func (conf *Config) RegisterMpConfigParser() {
 // ParseMultiProviderConfig decodes and validates the multi-provider:
 // block of a raw config map, exactly as the daemons' config parser hook
 // does. Returns nil, nil when the map has no such block. Exported for
-// callers that check a config offline (tdns-mpcli configure's tests).
+// callers that check a config offline (tdns-mpcli config mwe's tests).
 func ParseMultiProviderConfig(configMap map[string]interface{}) (*MultiProviderConf, error) {
 	mp, err := parseMultiProvider(configMap)
 	if err != nil {
