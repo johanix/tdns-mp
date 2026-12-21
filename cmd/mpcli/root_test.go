@@ -41,8 +41,8 @@ func findCmd(t *testing.T, args ...string) *cobra.Command {
 }
 
 // The CLI config commands and client init run with no CLI config: config
-// add is how it is made, client init may be the first thing run. So do
-// configure, and a client command given --daemon-config while there is no
+// add and config mwe are how it is made, client init may be the first
+// thing run. So does a client command given --daemon-config while there is no
 // CLI config. A daemon command needs it.
 func TestCommandsThatNeedNoCliConfig(t *testing.T) {
 	saved := cfgFile
@@ -57,7 +57,7 @@ func TestCommandsThatNeedNoCliConfig(t *testing.T) {
 		{[]string{"config", "check"}, false},
 		{[]string{"config", "update"}, false},
 		{[]string{"client", "init"}, false},
-		{[]string{"configure"}, false},
+		{[]string{"config", "mwe"}, false},
 		{[]string{"signer", "client", "list", "--daemon-config", "/etc/tdns/tdns-mpsigner.yaml"}, false},
 		{[]string{"agent", "client", "list"}, true},
 		{[]string{"signer", "ping"}, true},
@@ -119,5 +119,18 @@ func TestNoWiringWarningsForConfigCommands(t *testing.T) {
 	w := wireInstanceTrees([]string{"--config", cfg, "agent", "ping"})
 	if len(w) != 1 || !strings.Contains(w[0], `"tdns-mpagent" is the old name of the agent`) {
 		t.Errorf("agent ping: warnings %q, want the old name's", w)
+	}
+}
+
+// config mwe is tdns-mp's own, under tdns's config command; configure,
+// which it replaces, is gone.
+func TestConfigMweReplacesConfigure(t *testing.T) {
+	if c, _, err := rootCmd.Find([]string{"config", "mwe"}); err != nil || c.Name() != "mwe" || c.Parent().Name() != "config" {
+		t.Errorf("config mwe: %v, %v", c, err)
+	}
+	for _, c := range rootCmd.Commands() {
+		if c.Name() == "configure" {
+			t.Errorf("tdns-mpcli still has configure")
+		}
 	}
 }

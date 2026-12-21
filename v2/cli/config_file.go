@@ -75,7 +75,7 @@ func ConfigPathFromArgs(args []string) string {
 //
 // It must run before Execute: cobra resolves the command path before
 // PersistentPreRun, where the config is loaded. The read is best-effort, as
-// tdns's EarlyApiServers is: commands that need no config (configure,
+// tdns's EarlyApiServers is: commands that need no config (config mwe,
 // show-cmds, config add) work with none.
 func WireInstances(root *cobra.Command, cfgFile string) []string {
 	// cobra adds "help" and "completion" during Execute, after this runs.

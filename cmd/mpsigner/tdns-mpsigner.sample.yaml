@@ -6,7 +6,7 @@
 # It also runs the MP key-state protocol with the agent (KEYSTATE over
 # CHUNK).
 #
-# `tdns-mpcli configure` writes a config of this shape for a single-host
+# `tdns-mpcli config mwe` writes a config of this shape for a single-host
 # testbed, together with keys, certificates and an example zone. This
 # sample documents the same keys plus optional ones, on the same port
 # layout: signer DNS 8053 and 53, management API 7053; combiner DNS
@@ -47,6 +47,9 @@ multi-provider:
 
 service:
    name:           TDNS-MPSIGNER
+   # The program that runs this daemon. "tdns-mpcli config add" takes
+   # the CLI entry's command: (what "daemon start" runs) from it.
+   binary:         /usr/local/libexec/tdns-mpsigner
    verbose:        true
    debug:          false
    # Optional clamps on the SOA Refresh value used for secondary

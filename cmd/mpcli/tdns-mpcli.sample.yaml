@@ -19,7 +19,12 @@
 # the daemon refuses, with the config add that makes the entry: daemon
 # start, stop and restart, and "... client ..." unless --daemon-config
 # names the daemon's config.
-# command: is what "... daemon start" runs.
+# command: is what "... daemon start" runs: the daemon config's
+# service.binary, which config add copies. role: is the daemon's type.
+# For a daemon with a TCP address (apiserver.addresses), config add also
+# writes baseurl: and pins:, for the TCP API (--tcp, or another host):
+#      baseurl:      https://127.0.0.1:7053/api/v1
+#      pins:         [ "<the daemon certificate's SPKI pin>" ]
 #
 # A SECOND (third, ...) instance of a daemon kind gets an entry with a
 # "role:" field. Its "name" becomes both the command word and the lookup
@@ -31,8 +36,8 @@
 # /etc/tdns/tdns-mpcli.yaml. "tdns-mpcli config add <daemon-config>"
 # adds an entry (as root, on the daemon's host) and creates the file if
 # need be; "config list", "config check" and "config update" show, check
-# and change the entries. "tdns-mpcli configure" writes the file only
-# when it does not exist yet.
+# and change the entries. "tdns-mpcli config mwe" makes a whole provider
+# on this host, an entry for each daemon included.
 
 # Pull in shared algorithm enrichment data so that
 # `signer keystore dnssec algorithms` prints the rich table (sizes,
@@ -44,26 +49,29 @@ include:
 
 apiservers:
    - name:         signer
+     role:         signer
      config-file:  /etc/tdns/tdns-mpsigner.yaml
      command:      /usr/local/libexec/tdns-mpsigner
 
    - name:         combiner
+     role:         combiner
      config-file:  /etc/tdns/tdns-mpcombiner.yaml
      command:      /usr/local/libexec/tdns-mpcombiner
 
    - name:         agent
+     role:         agent
      config-file:  /etc/tdns/tdns-mpagent.yaml
      command:      /usr/local/libexec/tdns-mpagent
 
    - name:         auditor
+     role:         auditor
      config-file:  /etc/tdns/tdns-mpauditor.yaml
      command:      /usr/local/libexec/tdns-mpauditor
 
    # A second agent instance, addressed as "tdns-mpcli p2-agent ...".
    # role: picks the command tree (agent | combiner | signer | auditor);
    # the name must not be one of those four words, nor "version",
-   # "configure", "config", "client", "show-cmds", "help" or
-   # "completion".
+   # "config", "client", "show-cmds", "help" or "completion".
    # - name:         p2-agent
    #   role:         agent
    #   config-file:  /etc/tdns/p2/tdns-mpagent.yaml

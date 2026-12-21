@@ -807,3 +807,29 @@ func TestTdnsAsksTheAgentForParentsync(t *testing.T) {
 		t.Error("tdns read its copy (parentsync=owner), not the agent's sets (agent)")
 	}
 }
+
+// The peer list calls a party that only audits the zones it shares with
+// this agent an auditor, and a provider an agent.
+func TestPeerListCallsAnAuditorAnAuditor(t *testing.T) {
+	instrTestZone(t, "peertype.access.example.", acRecords("ON", `serial="7" servers="alpha,beta" auditors="gamma"`)...)
+	conf := &Config{Config: &tdns.Config{}}
+	conf.SetMpConfig(&MultiProviderConf{Role: "agent", Identity: acAlpha})
+	ar := &AgentRegistry{S: core.NewStringer[AgentId, *Agent](), LocalAgent: conf.MpConfig()}
+	for _, id := range []string{acBeta, acGamma} {
+		agent := NewAgent(AgentId(id))
+		agent.DnsMethod = true
+		ar.S.Set(AgentId(id), agent)
+	}
+	conf.InternalMp.AgentRegistry = ar
+	conf.InternalMp.TransportManager = &transport.TransportManager{PeerRegistry: transport.NewPeerRegistry()}
+
+	got := map[string]string{}
+	for _, p := range ListKnownPeers(conf) {
+		got[p.PeerID] = p.PeerType
+	}
+	for id, want := range map[string]string{acBeta: "agent", acGamma: "auditor"} {
+		if got[id] != want {
+			t.Errorf("%s is listed as %q, want %q (all: %v)", id, got[id], want, got)
+		}
+	}
+}

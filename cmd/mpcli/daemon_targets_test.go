@@ -231,7 +231,7 @@ func TestClientWithNoEntryRefuses(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "tdns-mpcli.yaml"), []byte("apiservers: []\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"has no entry", `named "signer"`, "Fix:\n   " + mpcli.ToolName + " config add " + signer.cfg + "\n"}
+	want := []string{"has no entry", `named "signer"`, "Fix:\n   " + mpcli.ToolName + " config add <daemon-config.yaml>\n"}
 	asked := func(what string) {
 		t.Helper()
 		if seen := signer.take(); len(seen) > 0 {

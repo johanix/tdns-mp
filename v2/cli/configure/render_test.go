@@ -51,22 +51,12 @@ var mpcliRoleNames = map[string]string{
 	"auditor":  "tdns-mpauditor.yaml",
 }
 
-// mpcliDaemonRoles are the daemon types of those entries, as
-// tdnscli.ReadDaemonApi is told them.
-var mpcliDaemonRoles = map[string]string{
-	"agent":    "mpagent",
-	"signer":   "mpsigner",
-	"combiner": "mpcombiner",
-	"auditor":  "mpauditor",
-}
-
 func testLayout(root string) fsLayout {
 	return fsLayout{
-		ConfigDir:  filepath.Join(root, "etc"),
-		ZoneDir:    filepath.Join(root, "etc", "zones"),
-		DbDir:      filepath.Join(root, "db"),
-		LogDir:     filepath.Join(root, "log"),
-		LibexecDir: filepath.Join(root, "libexec"),
+		ConfigDir: filepath.Join(root, "etc"),
+		ZoneDir:   filepath.Join(root, "etc", "zones"),
+		DbDir:     filepath.Join(root, "db"),
+		LogDir:    filepath.Join(root, "log"),
 	}
 }
 
@@ -77,13 +67,14 @@ func testValues(root, internalIP, publicIP string, withAuditor bool) Coordinated
 			CertsDir:   filepath.Join(root, "certs"),
 			PublicIP:   publicIP,
 			InternalIP: internalIP,
+			BinDir:     filepath.Join(root, "libexec"),
 		},
 		Agent: AgentValues{
 			Identity:         "agent.alpha.example.",
 			LocalNameservers: []string{"ns1.alpha.example."},
 			LocalNotify:      []string{net.JoinHostPort(publicIP, "53")},
 		},
-		Signer:   SignerValues{Identity: "signer.alpha.example."},
+		Signer:   SignerValues{Identity: "signer.alpha.example.", Port53: true},
 		Combiner: CombinerValues{Identity: "combiner.alpha.example."},
 	}
 	if withAuditor {
@@ -252,12 +243,10 @@ func decodeMpcli(t *testing.T, name string, body []byte) mpcliFile {
 		if _, known := mpcliRoleNames[e.Name]; !known && e.Role == "" {
 			t.Errorf("%s: apiserver %q is neither a name tdns-mpcli looks up nor an instance with role:", name, e.Name)
 		}
-		// The socket model: the daemon is reached over the local admin
-		// socket its config names. A TCP entry would need pins and a
-		// client certificate, and the tdns-mp commands are served to the
-		// socket only.
-		if e.ConfigFile == "" || e.BaseURL != "" || len(e.Pins) != 0 {
-			t.Errorf("%s: apiserver %q: config-file %q, baseurl %q, pins %v; want a config-file: and no TCP address", name, e.Name, e.ConfigFile, e.BaseURL, e.Pins)
+		// As config add writes it: complete (config-file: and command:),
+		// and a TCP address only with its pins.
+		if e.ConfigFile == "" || e.Command == "" || (e.BaseURL == "") != (len(e.Pins) == 0) {
+			t.Errorf("%s: apiserver %q: config-file %q, command %q, baseurl %q, pins %v; want a config-file:, a command:, and pins with a baseurl:", name, e.Name, e.ConfigFile, e.Command, e.BaseURL, e.Pins)
 		}
 	}
 	return f
@@ -366,40 +355,6 @@ func checkExampleZone(t *testing.T, cv CoordinatedValues, l fsLayout) {
 	}
 }
 
-func checkMpcli(t *testing.T, l fsLayout, out map[string]string, cv CoordinatedValues) {
-	t.Helper()
-	cli := decodeMpcli(t, "tdns-mpcli.yaml", []byte(out[l.mpcli()]))
-	seen := map[string]bool{}
-	for _, e := range cli.Apiservers {
-		file := mpcliRoleNames[e.Name]
-		seen[e.Name] = true
-		if filepath.Base(e.ConfigFile) != file {
-			t.Errorf("mpcli %s: config-file %q, want .../%s", e.Name, e.ConfigFile, file)
-		}
-		daemon, rendered := out[e.ConfigFile]
-		if !rendered {
-			t.Errorf("mpcli %s: config-file %q was not generated", e.Name, e.ConfigFile)
-			continue
-		}
-		// tdns-mpcli finds the daemon's local admin socket in its config,
-		// as tdns does: the config must serve one.
-		info, err := tdnscli.ReadDaemonApi(e.ConfigFile, mpcliDaemonRoles[e.Name])
-		if err != nil {
-			t.Errorf("mpcli %s: daemon config %s: %v", e.Name, e.ConfigFile, err)
-			continue
-		}
-		if info.Socket == "" || info.SocketError != "" {
-			t.Errorf("mpcli %s: daemon config %s serves no local admin socket (%s)", e.Name, e.ConfigFile, info.SocketError)
-		}
-		if strings.Contains(daemon, "apikey") {
-			t.Errorf("mpcli %s: daemon config %s still has an API key", e.Name, e.ConfigFile)
-		}
-	}
-	if seen["auditor"] != (cv.Auditor.Identity != "") {
-		t.Errorf("mpcli auditor entry present=%v, auditor configured=%v", seen["auditor"], cv.Auditor.Identity != "")
-	}
-}
-
 func TestRenderedConfigsLoad(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -424,6 +379,18 @@ func TestRenderedConfigsLoad(t *testing.T) {
 			agent, agentMP := loadDaemonConfig(t, l.mpagent())
 			signer, _ := loadDaemonConfig(t, l.mpsigner())
 			combiner, combinerMP := loadDaemonConfig(t, l.mpcombiner())
+
+			// Each config names its binary in the directory asked for, as
+			// the daemon reads it and as tdns's CLI does (config add takes
+			// the entry's command: from it).
+			for prog, c := range map[string]*tdns.Config{"tdns-mpagent": agent, "tdns-mpsigner": signer, "tdns-mpcombiner": combiner} {
+				if want := filepath.Join(cv.Global.BinDir, prog); c.Service.Binary != want {
+					t.Errorf("%s: service.binary %q, want %q", prog, c.Service.Binary, want)
+				}
+			}
+			if v, err := tdns.ReadDaemonConfigView(l.mpsigner(), false); err != nil || v.Service.Binary != filepath.Join(cv.Global.BinDir, "tdns-mpsigner") {
+				t.Errorf("the CLI's view of the signer config: %+v, %v", v, err)
+			}
 
 			// Where one role dials another, the other listens.
 			if !listensOn(t, combiner, agentMP.Combiner.Address) {
@@ -470,6 +437,9 @@ func TestRenderedConfigsLoad(t *testing.T) {
 
 			if tc.withAuditor {
 				auditor, auditorMP := loadDaemonConfig(t, l.mpauditor())
+				if want := filepath.Join(cv.Global.BinDir, "tdns-mpauditor"); auditor.Service.Binary != want {
+					t.Errorf("tdns-mpauditor: service.binary %q, want %q", auditor.Service.Binary, want)
+				}
 				auditorPrim, _ := zonePeers(t, auditor, exampleZone)
 				if len(auditorPrim) == 0 {
 					t.Errorf("auditor has no primaries for %s", exampleZone)
@@ -496,7 +466,6 @@ func TestRenderedConfigsLoad(t *testing.T) {
 			}
 
 			checkExampleZone(t, cv, l)
-			checkMpcli(t, l, out, cv)
 		})
 	}
 }

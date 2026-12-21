@@ -85,7 +85,7 @@ state, combiner contribution audit, signer key state
 and the DNS UPDATE, keystore and truststore operations
 inherited from tdns-cli.
 
-`tdns-mpcli configure` generates coordinated YAML
+`tdns-mpcli config mwe` generates coordinated YAML
 configs for all four daemons — see
 [Quickstart](quickstart.md).
 

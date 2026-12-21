@@ -445,6 +445,25 @@ func (ar *AgentRegistry) sharedParticipantZones(identity AgentId) []ZoneName {
 	return out
 }
 
+// auditsOnly reports whether identity is an auditor in every zone this
+// agent shares with it, and shares at least one. The peer list calls such
+// a party an auditor: it joins as an agent does (discovery, HELLO, BEAT,
+// SYNCs), but contributes nothing. A party that serves or signs one shared
+// zone and audits another is an agent.
+func (ar *AgentRegistry) auditsOnly(identity AgentId) bool {
+	zones := ar.sharedParticipantZones(identity)
+	if len(zones) == 0 {
+		return false
+	}
+	for _, z := range zones {
+		mpzd, ok := Zones.Get(string(z))
+		if !ok || !mpzd.IsAuditorIdentity(string(identity)) {
+			return false
+		}
+	}
+	return true
+}
+
 // SetOnZoneJoinedGroup sets the callback that RecomputeGroups tells of each
 // zone it has put into a group the zone was not in before: to is that group,
 // from the group the zone was in, empty when it had none. It is called once
