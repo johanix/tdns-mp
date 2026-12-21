@@ -37,11 +37,11 @@ var rootCmd = &cobra.Command{
 // needsCliConfig says whether cmd loads the CLI config and builds the API
 // clients before it runs, and stops when the file is not there.
 func needsCliConfig(cmd *cobra.Command) bool {
-	// keys generate, configure and show-cmds (pure introspection of the
-	// in-memory command tree) need no config or API. Neither do "config
-	// add|update|list|check" and "client init": they read and edit the
-	// CLI config themselves, and "config add" is how it gets created.
-	if isRootKeysCommand(cmd) || isConfigureCommand(cmd) ||
+	// keys generate and show-cmds (pure introspection of the in-memory
+	// command tree) need no config or API. Neither do the config commands
+	// and "client init": they read and edit the CLI config themselves,
+	// and "config add" and "config mwe" are how it gets created.
+	if isRootKeysCommand(cmd) ||
 		cmd.Name() == cli.ShowCmdsName || cli.IsCliConfigCmd(cmd) {
 		return false
 	}
@@ -61,7 +61,7 @@ func needsCliConfig(cmd *cobra.Command) bool {
 // does not exist by then cannot be routed to.
 //
 // The wiring is tdns's (mpcli.WireInstances hands it the entries), and the
-// read is best-effort: commands that need no config at all (configure,
+// read is best-effort: commands that need no config at all (config mwe,
 // show-cmds, config add) must keep working with no config file present, and
 // at this point we do not yet know which command was typed. The
 // authoritative config load, with real error reporting, still happens in
@@ -113,15 +113,11 @@ func prepareTree(args []string) {
 	cli.RejectUnknownSubcommands(rootCmd)
 }
 
-// isRootKeysCommand and isConfigureCommand say whether cmd is in the
-// root-level "keys" or "configure" subtree. They find the root as the
-// command with no parent, not by its name.
+// isRootKeysCommand says whether cmd is in the root-level "keys"
+// subtree. It finds the root as the command with no parent, not by its
+// name.
 func isRootKeysCommand(cmd *cobra.Command) bool {
 	return inRootSubtree(cmd, "keys")
-}
-
-func isConfigureCommand(cmd *cobra.Command) bool {
-	return inRootSubtree(cmd, "configure")
 }
 
 func inRootSubtree(cmd *cobra.Command, name string) bool {

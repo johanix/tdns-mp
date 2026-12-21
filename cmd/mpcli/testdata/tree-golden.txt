@@ -166,38 +166,6 @@ inherited: |
   -v, --verbose         verbose output
   -z, --zone string     zone name
 
-=== tdns-mpcli agent config mwe
-use: mwe
-short: Generate a minimal working example config (+ certs, zones) for tdns-agent
-long: |
-  Generate a Minimal Working Example configuration for tdns-agent.
-  
-  Writes a single self-contained YAML to <dir>/tdns-agent.yaml (or, if that
-  file already exists, to <dir>/tdns-agent.yaml.mwe so nothing is
-  clobbered). Also generates, unless already present:
-  
-    - a self-signed cert/key pair under <dir>/certs (for the API server and the
-      encrypted DNS transports)
-    - two secondary zone templates and a commented-out secondary zone
-  
-  tdns-agent is secondary-only and never signs, so the generated config declares
-  no zones and no dnssec: block; the agent starts clean and you add secondaries
-  by uncommenting the example.
-  
-  The DNS engine listens on IPv4 and IPv6 localhost; extra listen addresses are
-  shown commented out. The generated tree is designed to pass
-  `tdns-cli agent config check`.
-flags: |
-      --dir string   base directory for the generated config, certs and zones (default "/etc/tdns")
-inherited: |
-      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
-  -d, --debug           debug output
-  -H, --headers         show headers
-  -Z, --pzone string    parent zone name
-      --tcp             reach daemons over TCP even where their local admin socket can be used
-  -v, --verbose         verbose output
-  -z, --zone string     zone name
-
 === tdns-mpcli agent config reload
 use: reload
 short: Send config reload command to tdns-agent
@@ -303,6 +271,11 @@ inherited: |
 === tdns-mpcli agent daemon restart
 use: restart
 short: Stop and then start the management daemon
+long: |
+  Stop the daemon, then start it again as daemon start does: the
+  entry's command:, with --config <its config-file:>. What the start needs
+  is checked before the stop, so that a refusal leaves the running daemon
+  alone.
 flags: |
       --clear string   Truncate the specified log file before starting
       --update         Install a newer $TMPDIR/<binary> over the daemon binary before starting
@@ -319,7 +292,10 @@ inherited: |
 use: start
 short: Start the tdns-agent daemon
 long: |
-  Start the tdns-agent daemon. If it was already running, then this is a no-op.
+  Start the tdns-agent daemon: the entry's command:, with --config
+  <its config-file:>. Nothing else is run: an entry with no command: is
+  incomplete, and refused; add its command: to it, in place, and it keeps
+  its name and pins. If the daemon is already running, this is a no-op.
 flags: |
   -W, --maxwait int   Max seconds to wait until declaring start to have failed (default 5)
       --slurp         Slurp stdout/stderr for errors (debug tool only)
@@ -3479,36 +3455,6 @@ inherited: |
   -v, --verbose         verbose output
   -z, --zone string     zone name
 
-=== tdns-mpcli auditor config mwe
-use: mwe
-short: Generate a minimal working example config (+ certs, zones) for tdns-auditor
-long: |
-  Generate a Minimal Working Example configuration for tdns-auditor.
-  
-  Writes a single self-contained YAML to <dir>/tdns-auditor.yaml (or, if that
-  file already exists, to <dir>/tdns-auditor.yaml.mwe so nothing is
-  clobbered). Also generates, unless already present:
-  
-    - a self-signed cert/key pair under <dir>/certs (for the API server and the
-      encrypted DNS transports)
-    - two example primary zones — one unsigned, one signed — using two different
-      zone templates, with generated zone files under <dir>/zones
-    - a commented-out secondary zone using a third template
-  
-  The DNS engine listens on IPv4 and IPv6 localhost; extra listen addresses are
-  shown commented out. The generated tree is designed to pass
-  `tdns-cli auditor config check`.
-flags: |
-      --dir string   base directory for the generated config, certs and zones (default "/etc/tdns")
-inherited: |
-      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
-  -d, --debug           debug output
-  -H, --headers         show headers
-  -Z, --pzone string    parent zone name
-      --tcp             reach daemons over TCP even where their local admin socket can be used
-  -v, --verbose         verbose output
-  -z, --zone string     zone name
-
 === tdns-mpcli auditor config reload
 use: reload
 short: Send config reload command to tdns-auditor
@@ -3644,6 +3590,11 @@ inherited: |
 === tdns-mpcli auditor daemon restart
 use: restart
 short: Stop and then start the management daemon
+long: |
+  Stop the daemon, then start it again as daemon start does: the
+  entry's command:, with --config <its config-file:>. What the start needs
+  is checked before the stop, so that a refusal leaves the running daemon
+  alone.
 flags: |
       --clear string   Truncate the specified log file before starting
       --update         Install a newer $TMPDIR/<binary> over the daemon binary before starting
@@ -3660,7 +3611,10 @@ inherited: |
 use: start
 short: Start the tdns-auditor daemon
 long: |
-  Start the tdns-auditor daemon. If it was already running, then this is a no-op.
+  Start the tdns-auditor daemon: the entry's command:, with --config
+  <its config-file:>. Nothing else is run: an entry with no command: is
+  incomplete, and refused; add its command: to it, in place, and it keeps
+  its name and pins. If the daemon is already running, this is a no-op.
 flags: |
   -W, --maxwait int   Max seconds to wait until declaring start to have failed (default 5)
       --slurp         Slurp stdout/stderr for errors (debug tool only)
@@ -6928,7 +6882,7 @@ flags: |
       --algorithm string   key algorithm of a new pair: ed25519 | ecdsa-p256 | ecdsa-p384 | rsa2048 | ml-dsa-65 | ml-dsa-87 (default "ecdsa-p384")
       --cert string        certificate file (default: see above)
       --key string         key file (default: see above)
-      --name string        the name to suggest for you in access files (default: user-host)
+      --name string        the name to suggest for you in access files (default: operator)
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -7114,36 +7068,6 @@ inherited: |
   -v, --verbose         verbose output
   -z, --zone string     zone name
 
-=== tdns-mpcli combiner config mwe
-use: mwe
-short: Generate a minimal working example config (+ certs, zones) for tdns-combiner
-long: |
-  Generate a Minimal Working Example configuration for tdns-combiner.
-  
-  Writes a single self-contained YAML to <dir>/tdns-combiner.yaml (or, if that
-  file already exists, to <dir>/tdns-combiner.yaml.mwe so nothing is
-  clobbered). Also generates, unless already present:
-  
-    - a self-signed cert/key pair under <dir>/certs (for the API server and the
-      encrypted DNS transports)
-    - two example primary zones — one unsigned, one signed — using two different
-      zone templates, with generated zone files under <dir>/zones
-    - a commented-out secondary zone using a third template
-  
-  The DNS engine listens on IPv4 and IPv6 localhost; extra listen addresses are
-  shown commented out. The generated tree is designed to pass
-  `tdns-cli combiner config check`.
-flags: |
-      --dir string   base directory for the generated config, certs and zones (default "/etc/tdns")
-inherited: |
-      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
-  -d, --debug           debug output
-  -H, --headers         show headers
-  -Z, --pzone string    parent zone name
-      --tcp             reach daemons over TCP even where their local admin socket can be used
-  -v, --verbose         verbose output
-  -z, --zone string     zone name
-
 === tdns-mpcli combiner config reload
 use: reload
 short: Send config reload command to tdns-combiner
@@ -7288,6 +7212,11 @@ inherited: |
 === tdns-mpcli combiner daemon restart
 use: restart
 short: Stop and then start the management daemon
+long: |
+  Stop the daemon, then start it again as daemon start does: the
+  entry's command:, with --config <its config-file:>. What the start needs
+  is checked before the stop, so that a refusal leaves the running daemon
+  alone.
 flags: |
       --clear string   Truncate the specified log file before starting
       --update         Install a newer $TMPDIR/<binary> over the daemon binary before starting
@@ -7304,7 +7233,10 @@ inherited: |
 use: start
 short: Start the tdns-combiner daemon
 long: |
-  Start the tdns-combiner daemon. If it was already running, then this is a no-op.
+  Start the tdns-combiner daemon: the entry's command:, with --config
+  <its config-file:>. Nothing else is run: an entry with no command: is
+  incomplete, and refused; add its command: to it, in place, and it keeps
+  its name and pins. If the daemon is already running, this is a no-op.
 flags: |
   -W, --maxwait int   Max seconds to wait until declaring start to have failed (default 5)
       --slurp         Slurp stdout/stderr for errors (debug tool only)
@@ -8255,36 +8187,57 @@ long: |
   config. Run it as root on the daemon's host: it asks the daemon over its
   local admin socket.
   
-    tdns-mpcli config add /etc/tdns/tdns-mpsigner2.yaml
+    tdns-mpcli config add --name mpsigner2 /etc/tdns/tdns-mpsigner2.yaml
   
   The daemon type comes from service.name, and failing that from the file
   name; --role overrides it. An entry's name is the command word that
-  reaches it. The first daemon of a type is named after the type
-  ("signer", "combiner", "agent", "auditor": tdns-mpcli signer ...). Any
-  further one is named after the file (tdns-mpsigner2.yaml -> mpsigner2)
-  unless --name says otherwise, reached as "tdns-mpcli mpsigner2 ...".
+  reaches it. The first daemon of a type is named after the type by
+  default ("signer", "combiner", "agent", "auditor": tdns-mpcli signer
+  ...). Any further one needs a name of its own, given with --name or
+  asked for (below): --name mpsigner2 is reached as "tdns-mpcli mpsigner2
+  ...".
   
   A running daemon takes TLS clients once its access file is there:
   <config dir>/<config name>-access.yaml, or apiserver.access-file. The
   daemon never creates it; if it is missing, config add says how (touch).
   Your client certificate is made if you have none (as client init does),
   the daemon adds its pin to its access file as --client-name (read-write),
-  and one request over TCP checks it. Only then is the entry written: the
-  TCP address, the pins of the daemon's certificate and config-file:.
+  and one request over TCP checks it. Only then is the entry written.
   
-  A stopped daemon, or one with no TCP address, gets an entry with
-  config-file: only, through which root reaches its local admin socket.
-  Once a stopped daemon is up, "config update <entry> --cert" gives the
-  entry its address and your certificate.
+  The entry is always complete: its name, role:, config-file:, command:
+  (the program daemon start runs), and for a daemon with a TCP address
+  its baseurl: and pins:.
+  
+  command: is the daemon config's service.binary, the absolute path of
+  the program that runs it:
+  
+     service:
+        binary: <path to the binary>
+  
+  A daemon config without one needs --command <path to the binary>, and
+  config add then prints the lines to add to it; it never edits the
+  daemon config. --command that names another program than service.binary
+  is refused. Either way the program must be an executable file, or
+  nothing is written: daemon start runs the entry's command: and nothing
+  else. A stopped daemon's pins are read from its
+  certificate file (apiserver.certfile, or the pair the daemon wrote when
+  it first started); once it is up, "config update <entry> --cert" enrols
+  your client certificate. A daemon with no apiserver.certfile that has
+  never started has no certificate yet: start it first.
+  
+  Without --name, config add asks for the entry's name, with the role's
+  name as the default when no entry has it. It asks only at a terminal;
+  elsewhere it refuses, and prints the command with --name.
   
   An entry for the daemon that is already there is left alone; "config
   update" changes it. The CLI config is created, mode 0600, if it does not
   exist.
 flags: |
-      --client-name string   your name in the daemon's access file (default: user-host, as client init)
+      --client-name string   your name in the daemon's access file (default: operator)
+      --command string       the program daemon start runs for the entry (written as its command:), for a daemon config with no service.binary
       --dry-run              show what would be done; enrol nothing, change nothing
       --file string          file to add the entry to, if the apiservers: list is not in the CLI config itself (an include or cli.localconfig)
-      --name string          name (and command word) for the entry (default: from the file name)
+      --name string          name (and command word) for the entry (default: asked for at a terminal)
       --role string          daemon type: signer, combiner, agent or auditor (default: detect from the daemon config)
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
@@ -8304,13 +8257,21 @@ long: |
   entry's name is now its command word), its role, its address (https, or
   the local socket through config-file:) and its pins. Each problem comes
   with the command that fixes it. The exit status is non-zero if there is
-  any. An entry whose daemon is on this host (its TCP address, or its
-  daemon config or socket) gets a warning when daemon start could not
-  start it: its launch binary (command:, else the role's default) is
-  missing or not executable, or its config is another role's or is not
-  there. Every entry, on this host or another, gets a warning when
-  common.command, which it would have run before, no longer starts it.
-  config list --check asks the daemons as well.
+  any. A local entry needs a config-file: and a command:, and fails when
+  the program its command: names is missing or not executable: daemon
+  start runs that program and nothing else. A complete local entry whose
+  daemon is on this host (its TCP address, or its daemon config or socket)
+  also gets a warning when daemon start could not start it: its daemon
+  config is not there or does not load. And it gets a note when that
+  daemon config has no service.binary, the program that runs it, and a
+  warning when its service.binary is another program than the entry's
+  command:. A common.command in the CLI config gets a note: the CLI
+  ignores it. config list --check asks the daemons as well. With --name,
+  config check checks that entry alone and asks its daemon too: the
+  details behind its verdict in config list, and how to fix it.
+flags: |
+      --name string        only this entry, and ask its daemon: the details of its verdict
+      --timeout duration   with --name: how long to wait for its daemon's answer (default 5s)
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -8324,15 +8285,162 @@ inherited: |
 use: list
 short: List the daemons and instances in the CLI config
 long: |
-  Lists every apiservers: entry of the CLI config: its name, the command word
-  that reaches it, what kind of entry it is, its API address, the daemon config it
-  refers to, and whether tdns-mpcli can use it. An entry that is ignored says why.
+  Lists every apiservers: entry of the CLI config, verdict first: its
+  name, what kind of entry it is, and whether tdns-mpcli can use it. One
+  line per entry; config check --name <entry> says why one is not ok, and
+  how to fix it. With --verbose (-v) a second line under each entry shows
+  its API (its address, or the local socket) and its daemon config, or for
+  one that is not ok, the config check --name for it.
   
-  With --check each API is also pinged, and the exit status is non-zero if any
-  of them does not answer.
+  With --check each entry's daemon is asked as well, and the exit status is
+  non-zero if any entry fails.
 flags: |
-      --check              ping each entry's API and report whether it answers
+      --check              also ask each entry's daemon; exit non-zero if any entry fails
       --timeout duration   with --check: how long to wait for each answer (default 5s)
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+      --tcp             reach daemons over TCP even where their local admin socket can be used
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli config mwe
+use: mwe
+short: Write a complete provider configuration on this host
+long: |
+  Writes a complete tdns-mp provider configuration on this host:
+  the configs of tdns-mpsigner, tdns-mpcombiner, tdns-mpagent and, if you
+  want one, tdns-mpauditor, under /etc/tdns, and an entry for each in the
+  CLI config. Safe to run again: existing values are the defaults.
+  
+  The quickstart guide is a prerequisite. It says what must be in place
+  first, what config mwe asks and writes, and what to do after:
+     https://github.com/johanix/tdns-mp/blob/main/guide/quickstart.md
+  
+  There is no --role: a tdns-mp daemon does not run alone, so config
+  mwe makes all of them. It writes under /etc/tdns, so it runs as root.
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+      --tcp             reach daemons over TCP even where their local admin socket can be used
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli config remote
+use: remote
+short: Make an entry for a daemon on another host: prep, create, add
+long: |
+  An entry for a daemon on another host, in three steps. Each prints the
+  next command, complete, to paste on the other host; only public data
+  crosses: this host's client pin one way, the daemon's address and pins
+  the other.
+  
+    On the CLI host:
+       tdns-mpcli config remote prep
+    On the daemon's host, as root:
+       tdns-mpcli config remote create <daemon-config.yaml> --pin P
+    On the CLI host:
+       tdns-mpcli config remote add --role R --baseurl URL --pin S
+  
+  The entry has remote: true, its role:, baseurl: and pins:, and a client:
+  block that names the remote-op pair prep made. It has neither
+  config-file: nor command:. The commands that need the daemon's host
+  (daemon start and restart, the client commands, and those that read the
+  daemon's config) refuse it; the others go over TCP.
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+      --tcp             reach daemons over TCP even where their local admin socket can be used
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli config remote add
+use: add --role R --baseurl URL --pin S1 [--pin S2] [--name N]
+short: Add the entry for a daemon on another host, once one request over TLS works
+long: |
+  Run on the CLI host the command config remote create printed on the
+  daemon's host. It checks the flags (a role tdns-mpcli drives, an https
+  baseurl outside loopback, well-formed pins), takes the entry's name, and
+  makes one request over TLS with this host's remote-op pair and the pins.
+  Only if that works is the entry written; if not, it says why: no
+  connection, a pin that does not match, or a client the daemon does not
+  know.
+  
+  Without --name it asks for the entry's name, with the role as the
+  default when no entry has it. It asks only at a terminal; elsewhere it
+  refuses, and prints the command with --name. The entry is written
+  through config add's writer: the CLI config is created, mode 0600, if it
+  is not there.
+flags: |
+      --baseurl string    the daemon's API, as config remote create printed it
+      --file string       file to add the entry to, if the apiservers: list is not in the CLI config itself (an include or cli.localconfig)
+      --name string       name (and command word) for the entry (default: asked for at a terminal)
+      --pin stringArray   a pin of the daemon's API certificate (more than one: give --pin again)
+      --role string       the daemon's type: signer, combiner, agent or auditor
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+      --tcp             reach daemons over TCP even where their local admin socket can be used
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli config remote create
+use: create <daemon-config.yaml> --pin P [--user U] [--host H] [--role R]
+short: Have a running daemon enrol a remote client's pin, and print the add for the CLI host
+long: |
+  Run it as root on the daemon's host, with the daemon running: it asks
+  the daemon over its local admin socket, as config add does. The daemon
+  adds the pin (the one config remote prep printed) to its access file as
+  remote-op, or --user, read-write. A pin that is there already, under any
+  name, is used as it is.
+  
+  The role, the API address and the server pins come from the daemon
+  config and the running daemon. The daemon must listen on an API address
+  that is not loopback. When it listens on a wildcard address (0.0.0.0,
+  ::) or on several, --host names the one the CLI host reaches it by: an
+  address, or a name for one. A name that another client has with another
+  pin is refused, with the first free remote-op-<n>.
+  
+  Then it prints the config remote add to run on the CLI host. It writes
+  no CLI config here.
+flags: |
+      --host string   the address or name the CLI host reaches the daemon by
+      --pin string    the remote client's pin, as config remote prep printed it
+      --role string   daemon type: signer, combiner, agent or auditor (default: detect from the daemon config)
+      --user string   the client's name in the daemon's access file (default: remote-op)
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+      --tcp             reach daemons over TCP even where their local admin socket can be used
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
+=== tdns-mpcli config remote prep
+use: prep
+short: Make this host's remote client pair (once) and print the command for the daemon's host
+long: |
+  Makes this host's remote client pair, remote-op.crt and remote-op.key,
+  next to your own client pair: in /etc/tdns/certs for root, in
+  ~/.config/tdns/certs for anyone else. It is client init's pair with
+  another name: ECDSA P-384 unless --algorithm names another. An existing
+  pair is never replaced: its pin is printed again, so prep runs once for
+  every remote daemon. It writes nothing else.
+  
+  Then it prints the config remote create to run as root on the daemon's
+  host, with this pair's pin. The daemon config there stays a placeholder:
+  only that host knows its path.
+flags: |
+      --algorithm string   key algorithm of a new pair: ed25519 | ecdsa-p256 | ecdsa-p384 | rsa2048 | ml-dsa-65 | ml-dsa-87 (default "ecdsa-p384")
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -8375,45 +8483,12 @@ long: |
   included, stays as it is.
 flags: |
       --cert                   enrol your client certificate and take the daemon's address and pins
-      --client-name string     with --cert: your name in the daemon's access file (default: user-host, as client init)
+      --client-name string     with --cert: your name in the daemon's access file (default: operator)
       --daemon-config string   the entry's daemon config, for an entry without config-file:
       --dry-run                show the entry as it would become; enrol nothing, change nothing
       --file string            file that holds the entry, if the apiservers: list is not in the CLI config itself
       --rename string          the entry's new name (and command word)
       --repin                  replace the entry's pins with the ones the daemon serves now
-inherited: |
-      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
-  -d, --debug           debug output
-  -H, --headers         show headers
-  -Z, --pzone string    parent zone name
-      --tcp             reach daemons over TCP even where their local admin socket can be used
-  -v, --verbose         verbose output
-  -z, --zone string     zone name
-
-=== tdns-mpcli configure
-use: configure
-short: Interactive bootstrap for tdns-mp config files
-long: |
-  Interview the user and emit coordinated configs for
-  tdns-mpagent, tdns-mpsigner, tdns-mpcombiner, tdns-mpcli and,
-  optionally, tdns-mpauditor under /etc/tdns/, plus the example
-  zone mptest.example. that the generated stack loads, signs
-  and serves.
-  
-  tdns-mpcli reaches each daemon, as root on this host, over the
-  local admin socket its config names: the generated CLI config
-  has one entry per daemon (signer, combiner, agent, auditor),
-  naming the daemon's config. No API keys, no certificate pins.
-  
-  Safe to re-run: existing values become the prompt defaults,
-  and existing keys, certificates and the example zone file
-  are left alone. Live servers (those that answer a ping on
-  their local admin socket) must be explicitly confirmed before
-  their config is replaced.
-  
-  tdns-mpcli.yaml is written only when it does not exist yet.
-  Once it does, "tdns-mpcli config add" and "config update"
-  maintain it, and configure leaves it alone.
 inherited: |
       --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
   -d, --debug           debug output
@@ -8594,36 +8669,6 @@ inherited: |
   -v, --verbose         verbose output
   -z, --zone string     zone name
 
-=== tdns-mpcli signer config mwe
-use: mwe
-short: Generate a minimal working example config (+ certs, zones) for tdns-signer
-long: |
-  Generate a Minimal Working Example configuration for tdns-signer.
-  
-  Writes a single self-contained YAML to <dir>/tdns-signer.yaml (or, if that
-  file already exists, to <dir>/tdns-signer.yaml.mwe so nothing is
-  clobbered). Also generates, unless already present:
-  
-    - a self-signed cert/key pair under <dir>/certs (for the API server and the
-      encrypted DNS transports)
-    - two example primary zones — one unsigned, one signed — using two different
-      zone templates, with generated zone files under <dir>/zones
-    - a commented-out secondary zone using a third template
-  
-  The DNS engine listens on IPv4 and IPv6 localhost; extra listen addresses are
-  shown commented out. The generated tree is designed to pass
-  `tdns-cli signer config check`.
-flags: |
-      --dir string   base directory for the generated config, certs and zones (default "/etc/tdns")
-inherited: |
-      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
-  -d, --debug           debug output
-  -H, --headers         show headers
-  -Z, --pzone string    parent zone name
-      --tcp             reach daemons over TCP even where their local admin socket can be used
-  -v, --verbose         verbose output
-  -z, --zone string     zone name
-
 === tdns-mpcli signer config reload
 use: reload
 short: Send config reload command to tdns-signer
@@ -8759,6 +8804,11 @@ inherited: |
 === tdns-mpcli signer daemon restart
 use: restart
 short: Stop and then start the management daemon
+long: |
+  Stop the daemon, then start it again as daemon start does: the
+  entry's command:, with --config <its config-file:>. What the start needs
+  is checked before the stop, so that a refusal leaves the running daemon
+  alone.
 flags: |
       --clear string   Truncate the specified log file before starting
       --update         Install a newer $TMPDIR/<binary> over the daemon binary before starting
@@ -8775,7 +8825,10 @@ inherited: |
 use: start
 short: Start the tdns-signer daemon
 long: |
-  Start the tdns-signer daemon. If it was already running, then this is a no-op.
+  Start the tdns-signer daemon: the entry's command:, with --config
+  <its config-file:>. Nothing else is run: an entry with no command: is
+  incomplete, and refused; add its command: to it, in place, and it keeps
+  its name and pins. If the daemon is already running, this is a no-op.
 flags: |
   -W, --maxwait int   Max seconds to wait until declaring start to have failed (default 5)
       --slurp         Slurp stdout/stderr for errors (debug tool only)

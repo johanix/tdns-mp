@@ -36,7 +36,7 @@ problems compound.
 ## Phase 1 — One Provider Stands Alone
 
 Goal: combiner, signer and agent are running on this
-host, with TLS, JOSE keys and API keys generated, the
+host, with TLS certificates and JOSE keys generated, the
 three roles can talk to each other, and the example zone
 `mptest.example.` flows from the combiner through the
 signer to the agent.
@@ -44,28 +44,31 @@ signer to the agent.
 ### 1.1 Generate the configs
 
 ```sh
-sudo tdns-mpcli configure
+sudo tdns-mpcli config mwe
 ```
 
-Answer the interview prompts (keys dir, certs dir,
-public IP, internal IP, identities for each role). On
-re-runs the existing values become defaults.
+Answer yes to what it says it will do, then the
+interview prompts (keys dir, certs dir, the directory of
+the daemon binaries, public IP, internal IP, identities
+for each role). On re-runs the existing values become
+defaults.
 
 The command writes `/etc/tdns/{tdns-mpcombiner,
-tdns-mpsigner, tdns-mpagent, tdns-mpcli}.yaml` (plus
-`tdns-mpauditor.yaml` if you asked for an auditor;
-`tdns-mpcli.yaml` only if it is not there yet) and
-the example zone file
-`/etc/tdns/zones/mptest.example.zone`, generates JOSE
-keypairs and TLS certs that are missing, and assigns API
-keys. See [Quickstart](quickstart.md) for details.
+tdns-mpsigner, tdns-mpagent}.yaml` (plus
+`tdns-mpauditor.yaml` if you asked for an auditor), each
+naming its binary (`service.binary`), and the example
+zone file `/etc/tdns/zones/mptest.example.zone`. It
+generates the JOSE keypairs, TLS certs and access files
+that are missing, and adds an entry for each daemon to
+`/etc/tdns/tdns-mpcli.yaml` with `config add`. See
+[Quickstart](quickstart.md) for details.
 
 ### 1.2 Start the daemons
 
 ```sh
-sudo /usr/local/libexec/tdns-mpcombiner --config /etc/tdns/tdns-mpcombiner.yaml &
-sudo /usr/local/libexec/tdns-mpsigner   --config /etc/tdns/tdns-mpsigner.yaml &
-sudo /usr/local/libexec/tdns-mpagent    --config /etc/tdns/tdns-mpagent.yaml &
+sudo tdns-mpcli combiner daemon start
+sudo tdns-mpcli signer daemon start
+sudo tdns-mpcli agent daemon start
 ```
 
 Order does not matter; each daemon retries until its
@@ -76,14 +79,14 @@ peers are reachable.
 Each daemon responds to a management `ping`:
 
 ```
-$ tdns-mpcli combiner ping
-TLS pong from tdns-mpcombiner @ <hostname>: pings: 1, pongs: 1, uptime: 0m16s, ...
+$ sudo tdns-mpcli combiner ping
+pong (<its local admin socket>) from tdns-mpcombiner @ <hostname>: pings: 1, pongs: 1, uptime: 0m16s, ...
 
-$ tdns-mpcli signer ping
-TLS pong from tdns-mpsigner @ <hostname>: pings: 1, pongs: 1, uptime: 0m17s, ...
+$ sudo tdns-mpcli signer ping
+pong (<its local admin socket>) from tdns-mpsigner @ <hostname>: pings: 1, pongs: 1, uptime: 0m17s, ...
 
-$ tdns-mpcli agent ping
-TLS pong from tdns-mpagent @ <hostname>: pings: 1, pongs: 1, uptime: 0m17s, ...
+$ sudo tdns-mpcli agent ping
+pong (<its local admin socket>) from tdns-mpagent @ <hostname>: pings: 1, pongs: 1, uptime: 0m17s, ...
 ```
 
 Every role has loaded the example zone, and the signer

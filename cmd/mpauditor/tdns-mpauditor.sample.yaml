@@ -5,7 +5,7 @@
 # SYNC/UPDATE/RFI messages, and joining gossip — but never contributes
 # zone data. It has no combiner or signer of its own.
 #
-# `tdns-mpcli configure` writes a config of this shape for a single-host
+# `tdns-mpcli config mwe` writes a config of this shape for a single-host
 # testbed. This sample documents the same keys plus optional ones, on
 # the same port layout: auditor DNS 8056, management API 7056, sync
 # API 9056; combiner DNS 8055.
@@ -62,6 +62,9 @@ multi-provider:
 
 service:
    name:           TDNS-MPAUDITOR
+   # The program that runs this daemon. "tdns-mpcli config add" takes
+   # the CLI entry's command: (what "daemon start" runs) from it.
+   binary:         /usr/local/libexec/tdns-mpauditor
    verbose:        true
    debug:          false
 

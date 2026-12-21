@@ -19,9 +19,11 @@ every MP daemon it can talk to:
 ```yaml
 apiservers:
    - name:        agent                 # the "agent" command word
+     role:        agent                 # the daemon's type
      config-file: /etc/tdns/tdns-mpagent.yaml    # the daemon's config
      command:     /usr/local/libexec/tdns-mpagent # for "agent daemon start"
    - name:        combiner
+     role:        combiner
      config-file: /etc/tdns/tdns-mpcombiner.yaml
      ...
    - name:        signer
@@ -36,6 +38,21 @@ The `name` of each entry is its command word: `tdns-mpcli
 signer ...` uses the entry named `signer`. The old names
 (`tdns-mpsigner` and so on) are refused, with the rename to
 make.
+
+`command:` is the program `daemon start` runs, and nothing
+else: no directory is searched. It is the daemon config's
+`service.binary`, which `config add` copies:
+
+```yaml
+service:
+   name:    TDNS-MPAGENT
+   binary:  /usr/local/libexec/tdns-mpagent
+```
+
+An entry is complete with its `config-file:` and its
+`command:`; `config check` reports one without them, with
+the fix. For a daemon with a TCP address, `config add`
+also writes its `baseurl:` and `pins:`.
 
 mpcli reaches each daemon, as root on the daemon's host,
 over the local admin socket the entry's `config-file:`
@@ -65,12 +82,17 @@ tdns-mpcli config update <entry> --cert|--repin|--rename <name>
 
 `config add` reads the daemon config, tells the daemon
 type from its `service.name` (`TDNS-MPSIGNER` and so on)
-or its file name, and adds the entry: the first daemon of
-a type is named after its role (`signer`), a further one
-after its file (`tdns-mpsigner2.yaml` becomes
-`mpsigner2`). It refuses the config of a tdns daemon
-(tdns-auth, tdns-agent, tdns-imr), which tdns-mpcli does
-not drive. For a running daemon with a TCP address it
+or its file name, and adds a complete entry. Without
+`--name` it asks for the entry's name, offering the role
+(`signer`) when no entry has it; it asks only at a
+terminal, and elsewhere prints the command with `--name`.
+It takes `command:` from the config's `service.binary`; a
+config without one needs `--command <binary>`, and
+`config add` then prints the lines to add to the config.
+Either way the program must be an executable file, or
+nothing is written. It refuses the config of a tdns
+daemon (tdns-auth, tdns-agent, tdns-imr), which
+tdns-mpcli does not drive. For a running daemon with a TCP address it
 also enrols your client certificate (`client init` makes
 one) in the daemon's access file and writes the address
 and the daemon's certificate pins. `<daemon> client
@@ -79,10 +101,13 @@ file on the daemon's host. Over TCP (`--tcp`, or a
 non-root user) a daemon answers the multi-provider
 commands only for the routes it gives a role.
 
-`tdns-mpcli configure` generates the whole set of configs;
-see [Quickstart](quickstart.md). It writes
-`tdns-mpcli.yaml` only when that file does not exist yet:
-after that, `config add` and `config update` maintain it.
+`tdns-mpcli config mwe` makes a whole provider on this
+host: the daemon configs, their keys, certificates and
+access files, the example zone, and an entry for each
+daemon, made by `config add` and named after its role.
+See [Quickstart](quickstart.md). It takes no `--role`: a
+tdns-mp daemon does not run alone. An entry that is there
+already is left as it is, and `config check` runs on it.
 
 The file is found via `--config`, else the environment
 variable `TDNS_MPCLI_CONFIG`, else
@@ -120,8 +145,8 @@ tdns-mpcli p2-signer keystore dnssec list -z example.com.
 
 Rules: `role:` is one of `agent`, `combiner`, `signer`,
 `auditor`; the name must not be one of those four, nor
-`version`, `configure`, `config`, `client`, `show-cmds`,
-`help` or `completion`, nor an earlier entry's name — a
+`version`, `config`, `client`, `show-cmds`, `help` or
+`completion`, nor an earlier entry's name — a
 collision is reported on stderr and that entry is ignored,
 nothing else changes. An instance of tdns's `auth` or
 `imr` is ignored too; `config list` says so.
@@ -145,8 +170,8 @@ small set of role-agnostic commands.
 
 ```
 tdns-mpcli
-├── configure               -- interactive bootstrap (see Quickstart)
-├── config                  -- add, list, check, update the CLI config
+├── config                  -- add, list, check, update the CLI config;
+│                              mwe: a whole provider (see Quickstart)
 ├── client init             -- your client certificate and its pin
 ├── show-cmds               -- list every command below, one per line
 ├── version
@@ -228,7 +253,7 @@ registered.
 
 ## See Also
 
-- [Quickstart](quickstart.md) — generate the mpcli
-  config automatically via `configure`.
+- [Quickstart](quickstart.md) — a whole provider, the
+  mpcli config included, with `config mwe`.
 - [tdns-cli](../../tdns/guide/) — the upstream CLI;
   mpcli inherits its sub-command set.
