@@ -172,10 +172,7 @@ func TestASignerMovedToServersOnlyIsRefused(t *testing.T) {
 func TestASignerLeavingBothListsWithItsRecordKeptIsAgreed(t *testing.T) {
 	from := jAt(t, 41, `servers="alpha,beta,charlie" signers="alpha,charlie"`, jAlpha, jBeta, jCharlie)
 	to := jAt(t, 42, jServers2, jAlpha, jBeta, jCharlie)
-	wantRefusals(t, "a removal, its steps built (S17b)", judge(from, to, allKinds, allKinds))
-	// not switched on until the every-server DS look (#373)
-	hasRefusal(t, "a removal, not yet switched on", judgeTransition(from, to),
-		Refusal{RefusedNotBuilt, "takes a role from agent.charlie.example.: not built yet"})
+	wantRefusals(t, "a removal, its steps built (S17b)", judgeTransition(from, to))
 }
 
 func TestEmptyingSignersIsRefused(t *testing.T) {
@@ -275,11 +272,10 @@ func TestAKindWithoutItsStepsIsRefused(t *testing.T) {
 		wantRefusals(t, c.reason, judgeTransition(from, to), Refusal{RefusedNotBuilt, c.reason + ": not built yet"})
 		wantRefusals(t, c.reason+", once built", judge(from, to, allKinds, allKinds))
 	}
-	// a role taken away: its steps are built (S17b), but not switched on until
-	// the every-server DS look (#373)
-	wantRefusals(t, "a role taken", judgeTransition(from, jAt(t, 42, `servers="alpha" signers="alpha"`, jAlpha, jBeta, jCharlie)),
+	// a role taken away: its steps are built (S17b)
+	wantRefusals(t, "a role taken", judgeTransition(from, jAt(t, 42, `servers="alpha" signers="alpha"`, jAlpha, jBeta, jCharlie)))
+	wantRefusals(t, "a role taken, not built", judge(from, jAt(t, 42, `servers="alpha" signers="alpha"`, jAlpha, jBeta, jCharlie), 0, allKinds),
 		Refusal{RefusedNotBuilt, "takes a role from agent.beta.example.: not built yet"})
-	wantRefusals(t, "a role taken, once built", judge(from, jAt(t, 42, `servers="alpha" signers="alpha"`, jAlpha, jBeta, jCharlie), allKinds, allKinds))
 	// nsmgmt: its step is built (S19)
 	wantRefusals(t, "nsmgmt", judgeTransition(from, jAt(t, 42, jServers2+` nsmgmt="agent"`, jAlpha, jBeta, jCharlie)))
 	// the auditors and the suffix: nothing to carry out (design 5.6)

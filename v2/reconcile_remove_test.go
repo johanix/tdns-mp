@@ -1768,9 +1768,8 @@ func activeSeven(t *testing.T, s *InstructionStore) {
 	noteKnown(t, s, storeZone, readOf(t, instrBase[0], instrBase[1], `3600 IN HSYNCPARAM serial="7" servers="alpha,beta" signers="alpha"`))
 }
 
-// A removal has its steps, but they are not switched on until the every-server
-// DS look (#373): it is refused as not built, and the zone stays at its active
-// serial, not frozen.
+// A removal has its steps: it is agreed on, the zone frozen and the active
+// serial where it was.
 func TestARemovalIsAgreedOn(t *testing.T) {
 	s := newStore(t)
 	activeSeven(t, s)
@@ -1779,8 +1778,8 @@ func TestARemovalIsAgreedOn(t *testing.T) {
 	if st.Active == nil || st.Active.Serial != 7 {
 		t.Fatalf("a removal took effect at once: %s", st.Line())
 	}
-	if st.Agreeing != nil || len(s.frozen(storeZone)) != 0 || len(st.Refused) == 0 || st.Refused[0].Code != RefusedNotBuilt {
-		t.Errorf("a removal not refused as not built: %s", st.Line())
+	if st.Agreeing == nil || st.Agreeing.Serial != 8 || len(st.Refused) != 0 || len(s.frozen(storeZone)) == 0 {
+		t.Errorf("a removal not agreed on: %s", st.Line())
 	}
 }
 
