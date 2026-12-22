@@ -894,10 +894,12 @@ func (conf *Config) warnParentRefusal(in reconcileInputs) {
 	}
 }
 
-// parentWatch: the step held is a removal's NS or DS step that watches the
-// parent, as its wait says: its withdrawal confirmed, no word given for it,
-// and the parent not read or still serving what leaves. It reads the store's
-// step and the book, and starts no look. step is its key, id its provider.
+// parentWatch: the step held is a removal's NS or DS step whose wait has come to
+// the parent, with no word given for it, and the parent not read or still
+// serving what leaves. The wait has come there once it has asked the step's sync
+// (watchSaid): every member holds the step then, and its withdrawal is confirmed.
+// It reads the store's step and the book, and starts no look. step is its key, id
+// its provider.
 func (conf *Config) parentWatch(in reconcileInputs) (step, id string, read, ok bool) {
 	if n := len(in.step.Taken); in.hasStep && n > 0 {
 		step = in.step.Taken[n-1]
@@ -913,10 +915,10 @@ func (conf *Config) parentWatch(in reconcileInputs) (step, id string, read, ok b
 	rm, rb := in.removals[i], &conf.InternalMp.reconciles
 	rb.mu.Lock()
 	zr := cmp.Or(rb.zones[canonicalName(in.name)], &zoneReconcile{})
-	confirmed, seen := zr.withdrawn[withdrawnKey(rm.Identity, map[string]string{"ns": "NS", "ds": "CDS"}[part])], zr.parent
+	asked, seen := zr.stepSync, zr.parent
 	rb.mu.Unlock()
 	switch {
-	case !confirmed && (part == "ds" || in.step.sets.NSmgmt == core.HsyncNSmgmtAGENT):
+	case !asked:
 		return "", "", false, false
 	case seen.at.IsZero(), part == "ns" && len(namedAt(rm.NSNames, seen.ns)) > 0, part == "ds" && !dsLeft(conf, in.name, seen):
 		return step, rm.Identity, !seen.at.IsZero(), true

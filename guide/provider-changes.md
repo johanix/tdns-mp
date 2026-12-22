@@ -272,8 +272,10 @@ then takes the zone out of service.
 If the removal went on past a parent that does not move
 (4.7), the status says `safe to remove, though the parent
 still names ns1.charlie.example.`: resolvers are still sent
-there. Until charlie's agent has read the parent, the status
-says that this is not known yet. Ask it again.
+there. When the parent stops naming it after that, its NS TTL
+still has to pass before the zone can be taken out of
+service. Until charlie's agent has read the parent, the
+status says that this is not known yet. Ask it again.
 
 If charlie's agent was running and stopped answering, or
 was stopped, it is excused after
@@ -317,8 +319,9 @@ tdns-mpcli agent parentsync go-on --zone example.com.
 The step's TTLs count from then. The step ends when the
 leader looks at the parent after them, whatever the parent
 still holds. The command is refused at an agent that does
-not lead, while no step watches the parent, and until the
-leader has read the parent. It never passes a parent that
+not lead, while no step watches the parent (a step waits for
+every provider to take it first), and until the leader has
+read the parent. It never passes a parent that
 cannot be read: something else is wrong then, at the parent
 or on the way to it. After a restart or a change of leader,
 give the command again if the step still waits.

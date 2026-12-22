@@ -232,8 +232,7 @@ func TestAStepHeldByARefusedKeyGoesOnWhenTheNamesLeaveTheParentByHand(t *testing
 }
 
 // The word ends the watch, at the NS step and at the DS step, and the TTLs
-// (10 minutes, an hour) count from the word: also when b confirms the
-// step only after it, so the wait is first read then (CodeRabbit 4830363053).
+// (10 minutes, an hour) count from the word (CodeRabbit 4830363053).
 // The look after them ends the step though the parent still holds what leaves
 // (4882727858). The word asks the next turn (4871737989).
 func TestTheWordEndsTheWatchAndCountsTheTTLsFromItself(t *testing.T) {
@@ -244,11 +243,10 @@ func TestTheWordEndsTheWatchAndCountsTheTTLsFromItself(t *testing.T) {
 	}{
 		{"until the parent no longer names", "confirmers", toNSWatch, 5 * time.Minute, 12 * time.Minute},
 		{"until the parent no longer serves its DS", "dnskey", (*leaverRig).toDSStep, 50 * time.Minute, 75 * time.Minute},
-		{"", "confirmers", func(r *leaverRig) { r.next(); r.next(); r.partsTake(); r.turn(time.Now()) }, 5 * time.Minute, 12 * time.Minute},
 	} {
 		r := newLeaverRig(t, fmt.Sprintf("w%d.fromword.example.", i), "agent")
 		tc.to(r)
-		if line := r.conf.thawLine(r.zone); tc.watch != "" && !strings.Contains(line, tc.watch) || tc.watch == "" && !strings.Contains(line, roleB) {
+		if line := r.conf.thawLine(r.zone); !strings.Contains(line, tc.watch) {
 			t.Fatalf("%q: %q", tc.watch, line)
 		}
 		b := &r.conf.InternalMp.thaws
@@ -359,8 +357,9 @@ func TestTheWordStandsThroughStatusReadsTurnsAndARepeat(t *testing.T) {
 }
 
 // The word is the leader's, while a step watches the parent, as its status shows
-// in each of these states: refused without a transition, after "done", before the
-// withdrawal is confirmed, at the names, confirmers and DNSKEY steps, after the
+// in each of these states: refused without a transition, after "done", before b
+// holds the step (the parent has not been asked to change), before the withdrawal
+// is confirmed, at the names, confirmers and DNSKEY steps, after the
 // parent has moved, and before it has been read (CodeRabbit 4484387722,
 // 4859568738, 4871738014). The zone named in any case.
 func TestTheWordIsRefused(t *testing.T) {
@@ -372,6 +371,7 @@ func TestTheWordIsRefused(t *testing.T) {
 		{"no transition here", func(r *leaverRig) string { return "nowhere.example." }},
 		{"no transition here", func(r *leaverRig) string { r.run(); return r.zone }},
 		{"no removal's step watches", func(r *leaverRig) string { r.confirmed = false; toNSWatch(r); return r.zone }},
+		{"no removal's step watches", func(r *leaverRig) string { r.next(); r.next(); r.partsTake(); r.turn(time.Now()); return r.zone }},
 		{"no removal's step watches", func(r *leaverRig) string { r.next(); return r.zone }},
 		{"no removal's step watches", func(r *leaverRig) string { r.next(); r.next(); r.toNSGone(); return r.zone }},
 		{"no removal's step watches", func(r *leaverRig) string { r.toDSStep(); r.toDSGone(); return r.zone }},
