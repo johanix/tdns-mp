@@ -1100,7 +1100,7 @@ func TestAnotherSignersNewDNSKEYWaitsForTheLeavingSignerUntilItsNSTTLPassed(t *t
 	r.next()
 	r.next()
 	tm := r.conf.InternalMp.MPTransport
-	tm.noRoleTimeout = 10 * time.Millisecond
+	tm.noRoleTimeout = time.Hour // the test ends the wait itself
 	waiting := func() bool {
 		tm.dnskeyPropMu.Lock()
 		defer tm.dnskeyPropMu.Unlock()
@@ -1109,7 +1109,7 @@ func TestAnotherSignersNewDNSKEYWaitsForTheLeavingSignerUntilItsNSTTLPassed(t *t
 	}
 	tm.TrackDnskeyPropagation(t.Context(), ZoneName(r.zone), "d1", []uint16{4711}, nil, []AgentId{roleB, roleN})
 	tm.ProcessDnskeyConfirmation("d1", roleB, transport.ConfirmSuccess.String(), nil, nil)
-	time.Sleep(50 * time.Millisecond) // time-outs pass while n confirms keys
+	tm.dnskeyNoRoleTimedOut(t.Context(), "d1") // the time-out passes while n confirms keys
 	if !waiting() {
 		t.Fatal("the distribution went on without n while it is still delegated to")
 	}
