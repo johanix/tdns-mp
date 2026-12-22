@@ -725,6 +725,15 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 			conf.launchKeyPoll(ctx, nil, amp.Zone, string(amp.Zone), keyid, algorithm)
 			resp.Msg = fmt.Sprintf("Bootstrap triggered for zone %s (keyid %d), running async", amp.Zone, keyid)
 
+		case "parentsync-go-on":
+			// refused unless this agent leads the transition (goOnPastParent)
+			msg, err := conf.goOnPastParent(string(amp.Zone))
+			if err != nil {
+				resp.Error, resp.ErrorMsg = true, err.Error()
+				return
+			}
+			resp.Msg = msg
+
 		case "imr-query":
 			imr := &Imr{tdns.Globals.ImrEngine}
 			if imr.Imr == nil || imr.Cache == nil {

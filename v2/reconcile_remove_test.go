@@ -135,6 +135,9 @@ func (r *leaverRig) aged(d time.Duration) {
 	for k, at := range zr.since {
 		zr.since[k] = at.Add(-d)
 	}
+	if zr.word != nil {
+		zr.word.at = zr.word.at.Add(-d)
+	}
 }
 
 // bHolds has b tell the step this agent holds, held by both its parts.
@@ -1486,9 +1489,9 @@ func TestTheLeavingProviderIsToldSafeToRemove(t *testing.T) {
 		t.Errorf("a's status: %q", r.conf.thawLine(r.zone))
 	}
 	mp := r.conf.MpConfig()
-	id := mp.Identity
-	mp.Identity = roleN
-	defer func() { mp.Identity = id }()
+	id, own := mp.Identity, mp.Local.Nameservers
+	mp.Identity, mp.Local.Nameservers = roleN, []string{"ns1.n.example."}
+	defer func() { mp.Identity, mp.Local.Nameservers = id, own }()
 	if !r.conf.safeToRemove(r.zone) {
 		t.Fatal("n is not told safe to remove")
 	}
@@ -1591,9 +1594,9 @@ func TestALeaverOutOfWordOfDoneFollowsTheThawThatTakesItsRecord(t *testing.T) {
 	n := newLeaverRigAt(t, zone, n41, n42, a.parent)
 	n.stamps.localID = roleN
 	mp := n.conf.MpConfig()
-	id := mp.Identity
-	mp.Identity = roleN
-	defer func() { mp.Identity = id }()
+	id, own := mp.Identity, mp.Local.Nameservers
+	mp.Identity, mp.Local.Nameservers = roleN, []string{"ns1.n.example."}
+	defer func() { mp.Identity, mp.Local.Nameservers = id, own }()
 	n.holdUnjudged(n43, time.Now())
 
 	n.stamps.note(reconciling, roleA, transport.MechanismDNS)

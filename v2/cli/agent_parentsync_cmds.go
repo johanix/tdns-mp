@@ -32,7 +32,7 @@ which agent leads it among the zone's providers, and where the parent stands
 on the SIG(0) key that signs the UPDATEs. All take the zone with --zone.`,
 	}
 	c.AddCommand(newAgentParentSyncStatusCmd(kind), newAgentParentSyncElectionCmd(kind),
-		newAgentParentSyncInquireCmd(kind), newAgentParentSyncBootstrapCmd(kind))
+		newAgentParentSyncInquireCmd(kind), newAgentParentSyncBootstrapCmd(kind), newAgentParentSyncGoOnCmd(kind))
 	// A refusal from the agent comes back from the leaf as an error. The
 	// caller of Execute prints it, once, and it is no reason to print the
 	// usage.
@@ -189,6 +189,40 @@ Example:
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			amr, err := sendAgentParentSyncCmd(cmd, "parentsync-bootstrap")
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), amr.Msg)
+			return nil
+		},
+	}
+}
+
+func newAgentParentSyncGoOnCmd(kind string) *cobra.Command {
+	return &cobra.Command{
+		Use:   "go-on",
+		Short: "Go on with a removal past a parent that does not move (the leader only)",
+		Long: `Tell the zone's leader to stop watching the parent at the step of a provider's
+removal that waits for it: until the parent no longer names the provider's
+nameservers, or no longer serves its DS, or until the parent can be read. Use it
+when nothing will move the parent, for example one that refuses the zone's SIG(0)
+key. "parentsync status" shows what the step waits for.
+
+The watch ends whether the parent was read or not. The step's TTLs count from
+now, and a parent TTL not seen by the leader counts as an hour. Once they pass,
+the step goes on, the parent read or not. The parent may still hold what leaves:
+the leaving provider's status says which of its names it still serves beside
+"safe to remove".
+
+Refused unless this agent leads the zone's transition and a removal's step there
+watches the parent. The word lasts while this agent leads: after a restart or
+another agent's lead, give it again if the step still waits.
+
+Example:
+  tdns-mpcli agent parentsync go-on --zone example.com.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			amr, err := sendAgentParentSyncCmd(cmd, "parentsync-go-on")
 			if err != nil {
 				return err
 			}

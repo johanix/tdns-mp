@@ -205,6 +205,7 @@ type heldStep struct {
 	InstrStep
 	sets Roles
 	at   time.Time
+	of   SerialDigest // the transition's: the active serial
 }
 
 // ttl is the TTL the step carries (InstrStep.TTL).
@@ -236,10 +237,15 @@ func (z *zoneSerials) stepHeldLocked() (heldStep, bool) {
 	if err != nil {
 		return heldStep{}, false
 	}
+	var of SerialDigest
+	if z.Active != nil {
+		of = z.Active.SerialDigest
+	}
 	return heldStep{
 		InstrStep: InstrStep{Number: z.Step, Of: z.StepOf, What: z.StepWhat, Sets: slices.Clone(z.Sets), Digest: digest, Taken: slices.Clone(z.Taken), TTL: z.StepTTL},
 		sets:      sets,
 		at:        z.StepAt,
+		of:        of,
 	}, true
 }
 
@@ -484,6 +490,7 @@ type zoneReconcile struct {
 	withdrawn map[string]bool      // by provider and type: the data engine says it is done
 	stepSync  bool                 // the step held asks the leader's sync (syncCauseFor)
 	syncAt    time.Time
+	word      *parentWord // the leader's operator's word past the parent (goOnPastParent)
 }
 
 func (b *reconcileBook) zone(zone string) *zoneReconcile {
@@ -637,6 +644,7 @@ func (conf *Config) reconcileTurn(zone string, now time.Time) {
 		conf.transitionDone(in.name, in.active.Serial)
 		return
 	case len(v.waits) > 0 || v.next == nil:
+		conf.warnParentRefusal(in)
 		return
 	}
 	if v.rollover != "" {
@@ -1052,7 +1060,11 @@ func (conf *Config) transitionDone(zone string, serial uint32) {
 	conf.InternalMp.reconciles.forget(canonicalName(zone))
 	lg.Info("transition done", "zone", zone, "serial", serial)
 	if conf.safeToRemove(zone) {
-		lg.Info("safe to remove", "zone", zone, "serial", serial)
+		// what the parent still names, looked at once, off the turn
+		parentLookGo(func() {
+			seen, err := parentLook(conf, zone)
+			lg.Info(conf.safeToRemoveSaid(seen, err == nil), "zone", zone, "serial", serial)
+		})
 	}
 	if mpzd, ok := Zones.Get(zone); ok && mpzd != nil {
 		conf.onSetsChanged(mpzd, true)

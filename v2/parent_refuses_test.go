@@ -1,0 +1,615 @@
+/*
+ * Copyright (c) 2026 Johan Stenstam, johani@johani.org
+ */
+package tdnsmp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	tdns "github.com/johanix/tdns/v2"
+	"github.com/johanix/tdns/v2/edns0"
+	"github.com/miekg/dns"
+)
+
+// A removal whose parent does not move (decision 110).
+
+// refusesKey has the leader hold the zone's key, the parent's last word on it
+// state.
+func (r *leaverRig) refusesKey(state uint8) uint16 {
+	r.t.Helper()
+	kdb := newMPTestKeyDB(r.t)
+	r.conf.Config.Internal.KeyDB = kdb
+	k := testSig0Key(r.t, kdb, r.zone)
+	tdns.UpdateParentState(kdb, r.zone, k.keyid, state)
+	return k.keyid
+}
+
+// unread has nothing read of the parent, as after a restart, and no look
+// answer.
+func (r *leaverRig) unread() {
+	r.parentErr = errors.New("no answer")
+	rb := &r.conf.InternalMp.reconciles
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	zr := rb.zone(canonicalName(r.zone))
+	zr.parent, zr.lookedAt = parentSeen{}, time.Time{}
+}
+
+func (r *leaverRig) goOn() string {
+	r.t.Helper()
+	msg, err := r.conf.goOnPastParent(r.zone)
+	if err != nil {
+		r.t.Fatalf("the word: %v", err)
+	}
+	return msg
+}
+
+// wordAt is when the word counts from for n's step part, if it counts.
+func (r *leaverRig) wordAt(part string) (time.Time, bool) {
+	return r.conf.wordAt(r.zone, removalKey("n", part), sd(r.v))
+}
+
+// stepAged moves the step's start back by d.
+func (r *leaverRig) stepAged(d time.Duration) {
+	r.t.Helper()
+	if err := r.store.update(r.zone, func(z *zoneSerials) error { z.StepAt = z.StepAt.Add(-d); return nil }); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// watching: a status line that says a step watches the parent.
+func watching(line string) bool {
+	return strings.Contains(line, "until the parent no longer") || strings.Contains(line, "RRset is known")
+}
+
+func toNSWatch(r *leaverRig) { r.next(); r.next(); r.next() }
+
+// Each watch says when the parent refuses the zone's key, refused or invalid,
+// and not when it trusts it. With several KEYs at the apex the one active key
+// is the one read (CodeRabbit 4830363008).
+func TestAWatchOnARefusedKeySaysSo(t *testing.T) {
+	for i, tc := range []struct {
+		want string
+		to   func(r *leaverRig)
+	}{
+		{"until the parent no longer names", toNSWatch},
+		{"until the parent's NS RRset is known", func(r *leaverRig) { r.next(); r.next(); r.unread(); r.next() }},
+		{"until the parent no longer serves its DS", (*leaverRig).toDSStep},
+		{"until the parent's DS RRset is known", func(r *leaverRig) { r.toDSStep(); r.unread(); r.next() }},
+	} {
+		for _, state := range []uint8{edns0.KeyStateTrusted, edns0.KeyStateRefused, edns0.KeyStateInvalid} {
+			r := newLeaverRig(t, fmt.Sprintf("w%d-%d.refused.example.", i, state), "agent")
+			keyid := r.refusesKey(state)
+			tc.to(r)
+			line, refused := r.conf.thawLine(r.zone), state != edns0.KeyStateTrusted
+			note := fmt.Sprintf("the parent refuses the zone's SIG(0) key %d (%s)", keyid, edns0.KeyStateToString(state))
+			if !strings.Contains(line, tc.want) || strings.Contains(line, note) != refused || strings.Contains(line, "agent parentsync go-on") != refused {
+				t.Errorf("the watch %q, key %s: %q", tc.want, edns0.KeyStateToString(state), line)
+			}
+		}
+	}
+	const zone = "several.refused.example."
+	kdb := newMPTestKeyDB(t)
+	mine := testSig0Key(t, kdb, zone)
+	keyZone(t, zone, mine, testSig0Key(t, newMPTestKeyDB(t), zone)).KeyDB = kdb
+	tdns.UpdateParentState(kdb, zone, mine.keyid, edns0.KeyStateRefused)
+	if keyid, _, refused := (&Config{}).parentRefusesKey(zone); !refused || keyid != mine.keyid {
+		t.Errorf("two KEYs at the apex, key %d refused: told %v, key %d", mine.keyid, refused, keyid)
+	}
+	testSig0Key(t, kdb, zone) // two active keys: none is the one
+	if keyid, _, refused := (&Config{}).parentRefusesKey(zone); refused {
+		t.Errorf("a refusal of key %d told with two active keys", keyid)
+	}
+}
+
+// The warning is the turn's, from leaving-timeout after the step was taken,
+// once an hour; a status read never warns. A replacement transition's step
+// counts its own timeout (CodeRabbit 4871737996).
+func TestTheRefusalWarnsFromTheTurnOnceAnHour(t *testing.T) {
+	r := newLeaverRig(t, "warns.refused.example.", "agent")
+	logbuf := &lockedBuffer{}
+	logTo(t, lg, slog.NewJSONHandler(logbuf, nil))
+	warned := func() int { return strings.Count(logbuf.String(), "waits for a parent that refuses") }
+	anHourOn := func() {
+		h := &r.conf.InternalMp.keyLogs
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		delete(h.last, "refused watch "+r.zone)
+	}
+	timeout := leavingTimeoutFor(r.conf.MpConfig())
+	r.refusesKey(edns0.KeyStateRefused)
+	r.toDSStep()
+	r.next()
+	if n := warned(); n != 0 {
+		t.Fatalf("%d warnings before leaving-timeout", n)
+	}
+	r.stepAged(timeout + time.Minute)
+	if r.conf.thawLine(r.zone); warned() != 0 {
+		t.Fatal("a status read warned")
+	}
+	r.next()
+	r.next()
+	if n := warned(); n != 1 {
+		t.Fatalf("%d warnings past leaving-timeout, want one an hour", n)
+	}
+	anHourOn()
+	r.next()
+	if n := warned(); n != 2 {
+		t.Fatalf("%d warnings an hour on, want a second", n)
+	}
+	w := removalAt(t, 43, "agent", "a,b", "a")
+	r.holdUnjudged(w, time.Now())
+	if err := r.conf.activate(r.zone, Thaw{From: sd(r.v), To: sd(w)}, roleA); err != nil {
+		t.Fatal(err)
+	}
+	r.v = w
+	anHourOn()
+	toNSWatch(r) // names, ds, its watch
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "42->43") || !strings.Contains(line, "until the parent no longer serves its DS") {
+		t.Fatalf("the DS watch of the transition to 43: %q", line)
+	}
+	if n := warned(); n != 2 {
+		t.Errorf("%d warnings: the transition to 43 warned before its own leaving-timeout", n)
+	}
+	r.stepAged(timeout + time.Minute)
+	r.next()
+	if n := warned(); n != 3 {
+		t.Errorf("%d warnings past the transition to 43's own leaving-timeout, want three", n)
+	}
+}
+
+// The join: the parent refuses the zone's key and takes UPDATE alone, so the
+// step's sync is owed for the key and nothing reaches the parent. The names
+// leave the parent by hand, and the step's look, over the wire, counts the NS
+// TTL from then (CodeRabbit 4882727827).
+func TestAStepHeldByARefusedKeyGoesOnWhenTheNamesLeaveTheParentByHand(t *testing.T) {
+	r := newKeyHoldRig(t, "byhand.removal.example.")
+	r.notifyRig.us.Bridge.combinerID = rigCombiner
+	tdns.UpdateParentState(r.mpzd.KeyDB, string(r.zone), r.key.keyid, edns0.KeyStateRefused)
+	freezeServed(t, r.conf, r.mpzd)
+	z := string(r.zone)
+	if err := r.conf.InternalMp.Instructions.update(z, func(zs *zoneSerials) error {
+		zs.Removals = []Removal{{Label: "n", Identity: roleN, NSNames: []string{canonicalName(r.oldNS)}, Since: time.Now()}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wait := func() string {
+		rb := &r.conf.InternalMp.reconciles
+		rb.mu.Lock()
+		rb.zone(canonicalName(z)).lookedAt = time.Time{}
+		rb.mu.Unlock()
+		return r.conf.removalNSWait(z, "n", roleN, false, SerialDigest{})
+	}
+	waitUntil(t, "the step did not come to watch the parent\n"+r.log.String(), func() bool {
+		return strings.Contains(wait(), "until the parent no longer names "+canonicalName(r.oldNS))
+	})
+	if got := wait(); !strings.Contains(got, fmt.Sprintf("the parent refuses the zone's SIG(0) key %d", r.key.keyid)) {
+		t.Errorf("the watch does not say the parent refuses the key: %q", got)
+	}
+	waitUntil(t, "the step's sync was not held for the key\n"+r.log.String(), r.keyOwed)
+	if n := r.parent.updatesSeen(); n != 0 {
+		t.Fatalf("%d UPDATEs reached a parent that refuses the key\n%s", n, r.log)
+	}
+	r.parent.holdsNS("ns1." + r.mpzd.ZoneName) // by hand
+	waitUntil(t, "the step did not go on once the names had left the parent\n"+r.log.String(), func() bool {
+		return strings.HasPrefix(wait(), "for the NS TTL until ")
+	})
+	if n := r.parent.updatesSeen(); n != 0 {
+		t.Fatalf("%d UPDATEs reached a parent that refuses the key\n%s", n, r.log)
+	}
+}
+
+// offering stands in for the look at what the parent offers, from now on: a
+// NOTIFY target (1), none (0), or an offer that cannot be read (-1).
+func offering(conf *Config, port uint16) *atomic.Int32 {
+	var mode atomic.Int32
+	target := &tdns.DsyncTarget{Addresses: []string{net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port)))}}
+	conf.InternalMp.parentOffer = func(context.Context, *tdns.ZoneData) (parentOffer, error) {
+		switch mode.Load() {
+		case -1:
+			return parentOffer{}, errors.New("no answer")
+		case 1:
+			return parentOffer{parent: "example.", usable: true, notify: target}, nil
+		}
+		return parentOffer{parent: "example.", usable: true, update: true}, nil
+	}
+	return &mode
+}
+
+// While the key holds an UPDATE, the sync goes by what the parent offers
+// (CodeRabbit 4830362998). A NOTIFY target: the sync goes, by NOTIFY alone,
+// nothing owed. Read with none: owed for the key, released at the hold's end.
+// Not read: owed plainly, asked again by the ticker, by NOTIFY once the parent
+// gives a target. A parent that takes both, from tdns's own plan, with UPDATE
+// preferred: the NOTIFY goes alone.
+func TestASyncTheKeyHoldsGoesByWhatTheParentOffers(t *testing.T) {
+	for _, mode := range []int32{1, 0, -1} {
+		r := newKeyHoldRig(t, fmt.Sprintf("o%d.offers.example.", mode+1))
+		offers := offering(r.conf, r.parent.port)
+		offers.Store(mode)
+		tdns.UpdateParentState(r.mpzd.KeyDB, string(r.zone), r.key.keyid, edns0.KeyStateRefused)
+		got := r.explicit(t)
+		if held := strings.Contains(got.Msg, "waits for the zone's SIG(0) key"); held != (mode != 1) || r.keyOwed() != (mode == 0) || r.owed() != (mode != 1) {
+			t.Fatalf("offer %d: held %v (%q), owed for the key %v, owed %v", mode, held, got.Msg, r.keyOwed(), r.owed())
+		}
+		switch mode {
+		case 0:
+			trustKey(r.mpzd.KeyDB, string(r.zone), r.key.keyid)
+			r.conf.releaseKeyHold(r.ctx, r.zone)
+			waitUntil(t, "the sync owed for the key did not go at the hold's end", func() bool { return r.parent.updatesSeen() > 0 })
+			continue
+		case -1:
+			r.tr.askAllOwed(r.ctx, false)
+			waitUntil(t, "the ticker did not ask again", func() bool { return !r.owed() })
+			waitUntil(t, "held again", r.owed)
+			offers.Store(1)
+			r.tr.askAllOwed(r.ctx, false)
+		}
+		r.notified(t, fmt.Sprintf("offer %d", mode), dns.TypeCSYNC)
+		if n := r.parent.updatesSeen(); n != 0 || r.owed() {
+			t.Errorf("offer %d: %d UPDATEs, owed %v", mode, n, r.owed())
+		}
+	}
+
+	awaitedEvery(t, time.Hour)
+	h := newHoldRig(t, "both.refused.example.", "BOTH", true, repeat(time.Hour, 4)...)
+	cs, ps, prev := *tdns.ChildSyncConfig(), *tdns.ParentSyncConfig(), *tdns.ParentSyncConfig()
+	t.Cleanup(func() { _ = tdns.SetDelegationSyncConfig(cs, prev) })
+	ps.Schemes = []string{"update", "notify"}
+	if err := tdns.SetDelegationSyncConfig(cs, ps); err != nil {
+		t.Fatal(err)
+	}
+	z := h.mpzd.ZoneName
+	k := testSig0Key(t, h.mpzd.KeyDB, z)
+	tdns.UpdateParentState(h.mpzd.KeyDB, z, k.keyid, edns0.KeyStateRefused)
+	h.parent.holdsNS("ns1."+z, h.oldNS)
+	h.caughtUp()
+	h.ask()
+	info, _ := h.csync(t, "")
+	h.confirms(rigCombiner, info.DistributionID, info.RR)
+	h.confirms(h.peer.Identity, info.DistributionID, info.RR)
+	h.notified(t, "the sync by NOTIFY, past the key's hold", dns.TypeCSYNC)
+	if n := h.parent.updatesSeen(); n != 0 || h.owed() {
+		t.Errorf("%d UPDATEs went before the NOTIFY, owed %v\n%s", n, h.owed(), h.log)
+	}
+}
+
+// The send reads the key's hold again, and the several KEYs' trust: a poll
+// begun after the gate, an active key the parent does not trust, an inquiry
+// that fails. With a NOTIFY target the NOTIFY goes; without, nothing. No
+// UPDATE is signed, and nothing counts as a failed sync.
+func TestTheSendReadsTheKeysHoldAgain(t *testing.T) {
+	send := func(conf *Config, ctx context.Context, zd *tdns.ZoneData) (string, error) {
+		msg, _, _, err := conf.sendDelegationSync(ctx, zd.KeyDB, make(chan tdns.NotifyRequest, 8),
+			tdns.DelegationSyncRequest{ZoneName: zd.ZoneName, ZoneData: zd}, tdns.DelegationSyncStatus{ZoneName: zd.ZoneName}, conf.Config.Internal.ImrEngine)
+		return msg, err
+	}
+	check := func(what string, target bool, msg string, err error, updates int) {
+		t.Helper()
+		var owed syncOwedForKey
+		if updates != 0 || target != (err == nil && strings.Contains(msg, "ViaNotify")) || !target && !errors.As(err, &owed) {
+			t.Errorf("%s, target %v: %d UPDATEs, %q, %v", what, target, updates, msg, err)
+		}
+	}
+	for _, target := range []bool{true, false} {
+		r := newKeyHoldRig(t, fmt.Sprintf("poll%v.send.example.", target))
+		offering(r.conf, r.parent.port).Store(map[bool]int32{true: 1}[target])
+		r.pollRuns(t)
+		msg, err := send(r.conf, r.ctx, r.mpzd.ZoneData)
+		check("a poll begun after the gate", target, msg, err, r.parent.updatesSeen())
+
+		s := newSeveralRig(t, fmt.Sprintf("untrusted%v.send.example.", target))
+		offering(s.conf, 53).Store(map[bool]int32{true: 1}[target])
+		s.parentForgets(s.old.keyid)
+		msg, err = send(s.conf, s.ctx, s.mpzd.ZoneData)
+		check("several KEYs, the active key not trusted", target, msg, err, s.keyRoundRig.parent.updatesSeen())
+	}
+	s := newSeveralRig(t, "inquiry.send.example.")
+	offering(s.conf, 53)
+	s.parent.mu.Lock()
+	s.parent.stateErr = errors.New("the parent does not answer")
+	s.parent.mu.Unlock()
+	msg, err := send(s.conf, s.ctx, s.mpzd.ZoneData)
+	check("a trust inquiry that fails", false, msg, err, s.keyRoundRig.parent.updatesSeen())
+}
+
+// The look at the parent takes time, and the key's hold can end during it. The
+// release then finds nothing owed, so the sync must not be owed after it: it
+// goes out now.
+func TestAHoldThatEndsDuringTheLookAtTheParentLeavesNoSyncOwed(t *testing.T) {
+	r := newKeyHoldRig(t, "during.look.example.")
+	tdns.UpdateParentState(r.mpzd.KeyDB, string(r.zone), r.key.keyid, edns0.KeyStateRefused)
+	r.conf.InternalMp.parentOffer = func(ctx context.Context, _ *tdns.ZoneData) (parentOffer, error) {
+		trustKey(r.mpzd.KeyDB, string(r.zone), r.key.keyid)
+		r.conf.releaseKeyHold(ctx, r.zone)
+		return parentOffer{parent: "example.", usable: true, update: true}, nil
+	}
+	if got := r.explicit(t); strings.Contains(got.Msg, "waits for the zone's SIG(0) key") {
+		t.Errorf("held by a hold that has ended: %q", got.Msg)
+	}
+	if r.keyOwed() {
+		t.Error("the sync is owed for a key that has come, with nothing to ask for it")
+	}
+	waitUntil(t, "the sync went out", func() bool { return r.parent.updatesSeen() > 0 })
+}
+
+// The word ends the watch, at the NS step and at the DS step, and the TTLs
+// (10 minutes, an hour) count from the word: also when b confirms the
+// step only after it, so the wait is first read then (CodeRabbit 4830363053).
+// No look after them is needed (4882727858). The word asks the next turn
+// (4871737989).
+func TestTheWordEndsTheWatchAndCountsTheTTLsFromItself(t *testing.T) {
+	for i, tc := range []struct {
+		watch, next string
+		to          func(r *leaverRig)
+		under, over time.Duration
+	}{
+		{"until the parent no longer names", "confirmers", toNSWatch, 5 * time.Minute, 12 * time.Minute},
+		{"until the parent no longer serves its DS", "dnskey", (*leaverRig).toDSStep, 50 * time.Minute, 75 * time.Minute},
+		{"", "confirmers", func(r *leaverRig) { r.next(); r.next(); r.partsTake(); r.turn(time.Now()) }, 5 * time.Minute, 12 * time.Minute},
+	} {
+		r := newLeaverRig(t, fmt.Sprintf("w%d.fromword.example.", i), "agent")
+		tc.to(r)
+		if line := r.conf.thawLine(r.zone); tc.watch != "" && !strings.Contains(line, tc.watch) || tc.watch == "" && !strings.Contains(line, roleB) {
+			t.Fatalf("%q: %q", tc.watch, line)
+		}
+		b := &r.conf.InternalMp.thaws
+		b.mu.Lock()
+		delete(b.pending, canonicalName(r.zone)) // the turn the activation asked
+		b.mu.Unlock()
+		r.goOn()
+		b.mu.Lock()
+		asked := b.pending[canonicalName(r.zone)]
+		b.mu.Unlock()
+		if line := r.conf.thawLine(r.zone); !asked || watching(line) {
+			t.Errorf("%q: the word asked a turn %v; %q", tc.watch, asked, line)
+		}
+		r.parentErr = errors.New("no answer") // no look after the TTLs
+		r.aged(tc.under)
+		if r.next(); slices.Contains(r.taken(), tc.next) {
+			t.Fatalf("%q: went on before the TTLs: %v", tc.watch, r.taken())
+		}
+		r.aged(tc.over - tc.under)
+		if r.next(); !slices.Contains(r.taken(), tc.next) {
+			t.Errorf("%q: the TTLs were not counted from the word: %v, %q", tc.watch, r.taken(), r.conf.thawLine(r.zone))
+		}
+	}
+}
+
+// The word ends a watch whose parent cannot be read: the parent's TTL counts
+// as an hour, and the step goes on with the parent still not read (GAP).
+func TestTheWordPassesAParentThatCannotBeRead(t *testing.T) {
+	for _, tc := range []struct {
+		watch, next string
+		to          func(r *leaverRig)
+	}{
+		{"until the parent's NS RRset is known", "confirmers", func(r *leaverRig) { r.next(); r.next(); r.unread(); r.next() }},
+		{"until the parent's DS RRset is known", "dnskey", func(r *leaverRig) { r.toDSStep(); r.unread(); r.next() }},
+	} {
+		r := newLeaverRig(t, "unread"+tc.next+".word.example.", "agent")
+		tc.to(r)
+		if line := r.conf.thawLine(r.zone); !strings.Contains(line, tc.watch) {
+			t.Fatalf("the watch: %q", line)
+		}
+		r.goOn()
+		r.aged(50 * time.Minute)
+		if r.next(); slices.Contains(r.taken(), tc.next) {
+			t.Fatalf("%q: went on before the hour: %v", tc.watch, r.taken())
+		}
+		r.aged(time.Hour)
+		if r.next(); !slices.Contains(r.taken(), tc.next) {
+			t.Errorf("%q: the word did not pass the parent not read: %v, %q", tc.watch, r.taken(), r.conf.thawLine(r.zone))
+		}
+		if _, read := r.conf.parentNow(r.zone); read {
+			t.Errorf("%q: the parent was read", tc.watch)
+		}
+	}
+}
+
+// The word stands: a status read whose wait read no word before it, a turn, a
+// repeat (CodeRabbit 4871738023, 4882727833, 4882727842, 4882727852). The
+// repeat names the first word's time, and two at once keep one word.
+func TestTheWordStandsThroughStatusReadsTurnsAndARepeat(t *testing.T) {
+	r := newLeaverRig(t, "stands.word.example.", "agent")
+	toNSWatch(r)
+	stepSyncAsk = func(*Config, string, string) {
+		stepSyncAsk = func(*Config, string, string) {}
+		r.goOn()
+	}
+	r.syncDue()
+	r.conf.thawLine(r.zone) // its wait reads no word, and asks the sync
+	at, ok := r.wordAt("ns")
+	before := r.conf.thawLine(r.zone)
+	if !ok || !strings.Contains(before, "for the NS TTL until") {
+		t.Fatalf("the word in a status read: %v, %q", ok, before)
+	}
+	r.next()
+	r.conf.thawLine(r.zone)
+	r.next()
+	if again, ok := r.wordAt("ns"); !ok || !again.Equal(at) || r.conf.thawLine(r.zone) != before {
+		t.Errorf("the word moved: %v %v, %q", again, ok, r.conf.thawLine(r.zone))
+	}
+	if msg := r.goOn(); !strings.Contains(msg, "was given at "+removalTime(at)) {
+		t.Errorf("a repeat: %q", msg)
+	}
+
+	d := newLeaverRig(t, "twice.word.example.", "agent")
+	toNSWatch(d)
+	var wg sync.WaitGroup
+	msgs := make([]string, 2)
+	for i := range msgs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			msgs[i], _ = d.conf.goOnPastParent(d.zone)
+		}()
+	}
+	wg.Wait()
+	at, _ = d.wordAt("ns")
+	slices.Sort(msgs) // "...: step ..." before "...: the word ..."
+	if !strings.Contains(msgs[0], "watches the parent no more") || !strings.Contains(msgs[1], "was given at "+removalTime(at)) {
+		t.Errorf("two words at once: %q", msgs)
+	}
+}
+
+// wordStates are the states the word is refused in, and two it is taken in:
+// the refusal, "" for taken.
+var wordStates = []struct {
+	refusal string
+	to      func(r *leaverRig) string // the zone, as the operator names it
+}{
+	{"does not lead", func(r *leaverRig) string { toNSWatch(r); r.lead(roleB, time.Now().Add(time.Hour)); return r.zone }},
+	{"no transition here", func(r *leaverRig) string { return "nowhere.example." }},
+	{"no transition here", func(r *leaverRig) string { r.run(); return r.zone }},
+	{"no removal's step watches", func(r *leaverRig) string { r.confirmed = false; toNSWatch(r); return r.zone }},
+	{"no removal's step watches", func(r *leaverRig) string { r.next(); return r.zone }},
+	{"no removal's step watches", func(r *leaverRig) string { r.next(); r.next(); r.toNSGone(); return r.zone }},
+	{"no removal's step watches", func(r *leaverRig) string { r.toDSStep(); r.toDSGone(); return r.zone }},
+	{"no removal's step watches", func(r *leaverRig) string {
+		r.next()
+		r.next()
+		r.served(parentSeen{ns: []string{"ns1.a.example.", "ns1.b.example."}, nsTTL: 600, ds: r.parent.ds, dsTTL: 900})
+		r.next()
+		return r.zone
+	}},
+	{"", func(r *leaverRig) string { toNSWatch(r); return strings.ToUpper(r.zone) }},
+	{"", func(r *leaverRig) string { r.toDSStep(); r.unread(); r.next(); return r.zone }},
+}
+
+// The word is the leader's, while a step watches the parent: refused without
+// a transition, after "done", before the withdrawal is confirmed, at the
+// names, confirmers and DNSKEY steps, and after the parent has moved
+// (CodeRabbit 4484387722, 4859568738, 4871738014). The zone named in any case.
+func TestTheWordIsRefused(t *testing.T) {
+	for i, st := range wordStates {
+		r := newLeaverRig(t, fmt.Sprintf("r%d.refused.word.example.", i), "agent")
+		r.dsThere = func(seen parentSeen) bool { return !slices.Contains(seen.ds, 2) }
+		_, err := r.conf.goOnPastParent(st.to(r))
+		if st.refusal == "" && err != nil || st.refusal != "" && (err == nil || !strings.Contains(err.Error(), st.refusal)) {
+			t.Errorf("state %d: %v, want %q", i, err, st.refusal)
+		}
+	}
+}
+
+// The word counts for its step, in its transition, in this agent's hold of the
+// lead (CodeRabbit 4830363038, 4859568766, 4871737978). The next step watches
+// with no word; a replacement transition does not see it; another agent's lead
+// ends it, a renewal does not; a restart forgets it, and a new word counts from
+// itself.
+func TestTheWordIsBoundToItsStepTransitionAndHold(t *testing.T) {
+	r := newLeaverRig(t, "bound.word.example.", "agent")
+	r.dsThere = func(seen parentSeen) bool { return !slices.Contains(seen.ds, 2) }
+	hold := func(h uint64) {
+		r.lem.mu.Lock()
+		defer r.lem.mu.Unlock()
+		r.lem.elections[ZoneName(r.zone)].holdStart = h
+	}
+	toNSWatch(r)
+	hold(7)
+	r.goOn()
+	r.lead(roleA, time.Now().Add(2*time.Hour)) // renewed
+	hold(7)
+	if _, ok := r.wordAt("ns"); !ok {
+		t.Fatal("a renewal ended the word")
+	}
+	r.lead(roleB, time.Now().Add(time.Hour))
+	r.lead(roleA, time.Now().Add(time.Hour))
+	hold(8)
+	if _, ok := r.wordAt("ns"); ok || !watching(r.conf.thawLine(r.zone)) {
+		t.Fatalf("the word of an earlier hold counts: %q", r.conf.thawLine(r.zone))
+	}
+	r.goOn()
+	r.aged(2 * time.Hour)
+	r.next()
+	r.next()
+	r.next()
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until the parent no longer serves its DS") {
+		t.Fatalf("the DS step after the word at the NS step: %q", line)
+	}
+	r.goOn()
+	w := removalAt(t, 43, "agent", "a,b", "a")
+	r.holdUnjudged(w, time.Now())
+	if err := r.conf.activate(r.zone, Thaw{From: sd(r.v), To: sd(w)}, roleA); err != nil {
+		t.Fatal(err)
+	}
+	r.v = w
+	toNSWatch(r)
+	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "42->43") || !strings.Contains(line, "until the parent no longer serves its DS") {
+		t.Fatalf("the transition to 43 saw the word given in the one to 42: %q", line)
+	}
+	r.restart()
+	r.conf.InternalMp.reconciles.forget(canonicalName(r.zone))
+	r.aged(time.Hour)
+	if r.next(); !watching(r.conf.thawLine(r.zone)) {
+		t.Fatalf("after a restart: %q", r.conf.thawLine(r.zone))
+	}
+	if r.goOn(); !slices.Contains(r.taken(), "ds") {
+		t.Fatal("not at the DS step")
+	}
+	if at, ok := r.wordAt("ds"); !ok || time.Since(at) > time.Minute {
+		t.Errorf("the new word counts from %v, %v", at, ok)
+	}
+}
+
+// In each state of TestTheWordIsRefused, the word is taken exactly when the
+// status shows a watch.
+func TestTheWordIsTakenExactlyWhenTheStatusShowsAWatch(t *testing.T) {
+	for i, st := range wordStates {
+		r := newLeaverRig(t, fmt.Sprintf("s%d.shows.word.example.", i), "agent")
+		r.dsThere = func(seen parentSeen) bool { return !slices.Contains(seen.ds, 2) }
+		zone := st.to(r)
+		line := r.conf.thawLine(zone)
+		if _, err := r.conf.goOnPastParent(zone); watching(line) != (err == nil) {
+			t.Errorf("state %d: the status %q, the word %v", i, line, err)
+		}
+	}
+}
+
+// The leaving provider's status and its "done" log say which of its names the
+// parent still serves, or that it has not been read (CodeRabbit 4859568783,
+// 4882727865).
+func TestTheLeavingProviderIsToldWhatTheParentStillNames(t *testing.T) {
+	for i, tc := range []struct {
+		ns   []string
+		err  error
+		said string
+	}{
+		{[]string{"ns1.a.example.", "ns1.n.example."}, nil, "safe to remove, though the parent still names ns1.n.example."},
+		{nil, errors.New("no answer"), "safe to remove (what the parent names has not been read yet)"},
+		{[]string{"ns1.a.example."}, nil, "safe to remove"},
+	} {
+		r := newLeaverRig(t, fmt.Sprintf("n%d.names.example.", i), "agent")
+		r.dsThere = func(seen parentSeen) bool { return !slices.Contains(seen.ds, 2) }
+		r.next()
+		r.next()
+		r.toNSGone()
+		r.next()
+		r.toDSGone()
+		r.next()
+		r.next()
+		logbuf := &lockedBuffer{}
+		logTo(t, lg, slog.NewJSONHandler(logbuf, nil))
+		mp := r.conf.MpConfig()
+		mp.Identity, mp.Local.Nameservers = roleN, []string{"ns1.n.example."}
+		r.parent.ns, r.parentErr = tc.ns, tc.err
+		r.conf.transitionDone(r.zone, 42)
+		if !strings.Contains(logbuf.String(), fmt.Sprintf(`"msg":%q`, tc.said)) {
+			t.Errorf("the done log, %q:\n%s", tc.said, logbuf)
+		}
+		if line := r.conf.thawLine(r.zone); !strings.HasSuffix(line, "; "+tc.said) {
+			t.Errorf("the status, %q: %q", tc.said, line)
+		}
+	}
+}
