@@ -207,10 +207,9 @@ longer names the provider's nameservers, or no longer serves its DS, though the
 parent still does. Use it when nothing will move the parent, for example one
 that refuses the zone's SIG(0) key. "parentsync status" shows what it waits for.
 
-The step's TTLs count from now. After them the leader looks at the parent once
-more, and the step ends whatever the parent still holds; while the parent cannot
-be read, it waits. The leaving provider's status says which of its names the
-parent still serves beside "safe to remove".
+The step's TTLs count from now. After them the leader looks at the parent, and
+the step ends whatever it still holds; while the parent cannot be read, the step
+waits. The leaving provider's status says what the parent still names.
 
 Refused unless this agent leads the zone's transition, a removal's step there
 watches the parent, and the parent has been read. The word is in memory only:
