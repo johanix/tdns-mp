@@ -1,14 +1,14 @@
 module github.com/johanix/tdns-mp/cmd/mpcli
 
-go 1.25.2
+go 1.27
 
 replace github.com/johanix/tdns-mp/v2 => ../../v2
 
 require (
 	github.com/johanix/tdns-mp/v2 v2.0.0-20260526134639-0f2c99fa4d2c
-	github.com/johanix/tdns/v2 v2.0.0-20261208181241-105b182fc997
-	github.com/johanix/tdns/v2/cli v0.0.0-20261208181241-105b182fc997
-	github.com/johanix/tdns/v2/core v0.0.0-20261208181241-105b182fc997
+	github.com/johanix/tdns/v2 v2.0.0-20261218111529-6dfb4055f73b
+	github.com/johanix/tdns/v2/cli v0.0.0-20261218111529-6dfb4055f73b
+	github.com/johanix/tdns/v2/core v0.0.0-20261218111529-6dfb4055f73b
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/viper v1.16.0
 )
@@ -30,10 +30,10 @@ require (
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/johanix/dnssec-algorithms v0.0.0-20261111143226-7198849ded4b // indirect
 	github.com/johanix/tdns-transport/v2 v2.0.0-20261206213447-2952eb1ab208 // indirect
-	github.com/johanix/tdns/v2/algorithms v0.0.0-20261208181241-105b182fc997 // indirect
-	github.com/johanix/tdns/v2/cache v0.0.0-20261208181241-105b182fc997 // indirect
-	github.com/johanix/tdns/v2/edns0 v0.0.0-20261208181241-105b182fc997 // indirect
-	github.com/johanix/tdns/v2/imr v0.0.0-20261208181241-105b182fc997 // indirect
+	github.com/johanix/tdns/v2/algorithms v0.0.0-20261218111529-6dfb4055f73b // indirect
+	github.com/johanix/tdns/v2/cache v0.0.0-20261218111529-6dfb4055f73b // indirect
+	github.com/johanix/tdns/v2/edns0 v0.0.0-20261218111529-6dfb4055f73b // indirect
+	github.com/johanix/tdns/v2/imr v0.0.0-20261218111529-6dfb4055f73b // indirect
 	github.com/leodido/go-urn v1.4.0 // indirect
 	github.com/magiconair/properties v1.8.7 // indirect
 	github.com/mattn/go-colorable v0.1.12 // indirect
@@ -45,6 +45,7 @@ require (
 	github.com/mitchellh/mapstructure v1.5.0 // indirect
 	github.com/pelletier/go-toml/v2 v2.0.8 // indirect
 	github.com/pkg/term v1.2.0-beta.2 // indirect
+	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/quic-go/quic-go v0.59.1 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/ryanuber/columnize v2.1.2+incompatible // indirect

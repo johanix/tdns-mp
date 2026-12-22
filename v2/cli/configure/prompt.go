@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -31,6 +32,16 @@ type Validator func(string) error
 type Prompter struct {
 	In  *bufio.Reader
 	Out io.Writer
+
+	// asked, when set, is told each question as it is asked: a test
+	// holds the quickstart guide to the interview with it.
+	asked func(label string)
+}
+
+func (p *Prompter) tell(label string) {
+	if p.asked != nil {
+		p.asked(strings.TrimSpace(label))
+	}
 }
 
 // NewPrompter returns a Prompter bound to os.Stdin / os.Stdout.
@@ -42,6 +53,7 @@ func NewPrompter() *Prompter {
 // the default. The validator runs on the effective value;
 // failure re-prompts.
 func (p *Prompter) Ask(label, dflt string, v Validator) string {
+	p.tell(label)
 	for {
 		if dflt != "" {
 			fmt.Fprintf(p.Out, "%s [%s]: ", label, dflt)
@@ -80,6 +92,7 @@ func (p *Prompter) AskIdentity(label, dflt string) string {
 // AskYesNo prompts [Y/n] / [y/N]. Empty input returns
 // `defaultYes`. Any non-"n"-starting answer counts as yes.
 func (p *Prompter) AskYesNo(label string, defaultYes bool) bool {
+	p.tell(label)
 	tag := "[Y/n]"
 	if !defaultYes {
 		tag = "[y/N]"
@@ -108,13 +121,23 @@ func NonEmpty(field string) Validator {
 	}
 }
 
-// AbsDir requires an absolute path.
+// rePlainPath matches a path the configs can name as it stands: they
+// write the directories unquoted (service.binary, the key and certificate
+// files), where a space, a '#' or a ": " would change what YAML reads.
+var rePlainPath = regexp.MustCompile(`^[A-Za-z0-9_./+-]+$`)
+
+// AbsDir requires an absolute path that the configs can name unquoted. A
+// directory with other characters is refused, not quoted: detected, not
+// worked around.
 func AbsDir(s string) error {
 	if err := NonEmpty("directory")(s); err != nil {
 		return err
 	}
 	if !strings.HasPrefix(s, "/") {
 		return fmt.Errorf("must be an absolute path")
+	}
+	if !rePlainPath.MatchString(s) {
+		return fmt.Errorf("%s: only letters, digits and _ . / + - are allowed", s)
 	}
 	return nil
 }

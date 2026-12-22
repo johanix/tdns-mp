@@ -5,7 +5,7 @@
 # internal resolver) and adds the MP engines (HSYNC sync engine, SDE,
 # heartbeats, discovery, leader election, CHUNK transport, gossip).
 #
-# `tdns-mpcli configure` writes a config of this shape for a single-host
+# `tdns-mpcli config mwe` writes a config of this shape for a single-host
 # testbed, together with keys, certificates and an example zone. This
 # sample documents the same keys plus optional ones, on the same port
 # layout: agent DNS 8054, management API 7054, sync API 9054; combiner
@@ -87,6 +87,9 @@ multi-provider:
 
 service:
    name:           TDNS-MPAGENT
+   # The program that runs this daemon. "tdns-mpcli config add" takes
+   # the CLI entry's command: (what "daemon start" runs) from it.
+   binary:         /usr/local/libexec/tdns-mpagent
    verbose:        true
    debug:          false
    # Optional clamps on the SOA Refresh value used for secondary

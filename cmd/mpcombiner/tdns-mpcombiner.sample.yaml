@@ -4,7 +4,7 @@
 # zone owner's zone, merges the contributions agents send for it, and
 # hands the combined zone to the signer. It does not sign.
 #
-# `tdns-mpcli configure` writes a config of this shape for a single-host
+# `tdns-mpcli config mwe` writes a config of this shape for a single-host
 # testbed, together with keys, certificates and an example zone. This
 # sample documents the same keys plus optional ones, on the same port
 # layout: combiner DNS 8055, management API 7055; agent DNS 8054;
@@ -50,6 +50,9 @@ multi-provider:
 
 service:
    name:           TDNS-MPCOMBINER
+   # The program that runs this daemon. "tdns-mpcli config add" takes
+   # the CLI entry's command: (what "daemon start" runs) from it.
+   binary:         /usr/local/libexec/tdns-mpcombiner
    verbose:        true
    debug:          false
    # Optional clamps on the SOA Refresh value used for secondary
