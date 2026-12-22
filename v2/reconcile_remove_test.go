@@ -1492,9 +1492,10 @@ func TestTheLeavingProviderIsToldSafeToRemove(t *testing.T) {
 		t.Errorf("a's status: %q", r.conf.thawLine(r.zone))
 	}
 	mp := r.conf.MpConfig()
-	id, own := mp.Identity, mp.Local.Nameservers
-	mp.Identity, mp.Local.Nameservers = roleN, []string{"ns1.n.example."}
-	defer func() { mp.Identity, mp.Local.Nameservers = id, own }()
+	id := mp.Identity
+	mp.Identity = roleN
+	mp.Local.Nameservers = []string{"ns1.n.example."}
+	defer func() { mp.Identity = id }()
 	if !r.conf.safeToRemove(r.zone) {
 		t.Fatal("n is not told safe to remove")
 	}
@@ -1597,9 +1598,10 @@ func TestALeaverOutOfWordOfDoneFollowsTheThawThatTakesItsRecord(t *testing.T) {
 	n := newLeaverRigAt(t, zone, n41, n42, a.parent)
 	n.stamps.localID = roleN
 	mp := n.conf.MpConfig()
-	id, own := mp.Identity, mp.Local.Nameservers
-	mp.Identity, mp.Local.Nameservers = roleN, []string{"ns1.n.example."}
-	defer func() { mp.Identity, mp.Local.Nameservers = id, own }()
+	id := mp.Identity
+	mp.Identity = roleN
+	mp.Local.Nameservers = []string{"ns1.n.example."}
+	defer func() { mp.Identity = id }()
 	n.holdUnjudged(n43, time.Now())
 
 	n.stamps.note(reconciling, roleA, transport.MechanismDNS)

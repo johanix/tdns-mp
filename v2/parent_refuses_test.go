@@ -611,9 +611,9 @@ func TestALookAtRestDoesNotCountInTheNextTransition(t *testing.T) {
 	}
 }
 
-// The leaving provider's status and its "done" log say which of its names the
-// parent still serves, or that it has not been read (CodeRabbit 4859568783,
-// 4882727865).
+// The leaving provider's status says which of its names the parent still serves,
+// or that it has not been read. The "done" log says the latter at once: its look
+// is off the turn, and names no step (CodeRabbit 4859568783, 4882727865).
 func TestTheLeavingProviderIsToldWhatTheParentStillNames(t *testing.T) {
 	for i, tc := range []struct {
 		ns   []string
@@ -621,29 +621,24 @@ func TestTheLeavingProviderIsToldWhatTheParentStillNames(t *testing.T) {
 		said string
 	}{
 		{[]string{"ns1.a.example.", "ns1.n.example."}, nil, "safe to remove, though the parent still names ns1.n.example."},
-		{nil, errors.New("no answer"), "safe to remove (what the parent names has not been read yet)"},
+		{nil, errors.New("no answer"), "safe to remove (what the parent still names has not been read yet; see the next status)"},
 		{[]string{"ns1.a.example."}, nil, "safe to remove"},
 	} {
 		r := newLeaverRig(t, fmt.Sprintf("n%d.names.example.", i), "agent")
-		r.dsThere = func(seen parentSeen) bool { return !slices.Contains(seen.ds, 2) }
-		r.next()
-		r.next()
-		r.toNSGone()
-		r.next()
-		r.toDSGone()
-		r.next()
-		r.next()
 		logbuf := &lockedBuffer{}
 		logTo(t, lg, slog.NewJSONHandler(logbuf, nil))
 		mp := r.conf.MpConfig()
 		mp.Identity, mp.Local.Nameservers = roleN, []string{"ns1.n.example."}
 		r.parent.ns, r.parentErr = tc.ns, tc.err
+		var look func()
+		parentLookGo = func(f func()) { look = f }
 		r.conf.transitionDone(r.zone, 42)
-		if !strings.Contains(logbuf.String(), fmt.Sprintf(`"msg":%q`, tc.said)) {
-			t.Errorf("the done log, %q:\n%s", tc.said, logbuf)
+		if look == nil || !strings.Contains(logbuf.String(), `"msg":"safe to remove (what the parent still names has not been read yet; see the next status)"`) {
+			t.Fatalf("the done log, before its look:\n%s", logbuf)
 		}
-		if line := r.conf.thawLine(r.zone); !strings.HasSuffix(line, "; "+tc.said) {
-			t.Errorf("the status, %q: %q", tc.said, line)
+		look()
+		if line := r.conf.thawLine(r.zone); !strings.HasSuffix(line, "; "+tc.said) || strings.Contains(logbuf.String(), "a removal's step waits") {
+			t.Errorf("the status, %q: %q\n%s", tc.said, line, logbuf)
 		}
 	}
 }

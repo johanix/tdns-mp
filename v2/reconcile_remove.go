@@ -989,10 +989,10 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 }
 
 // safeToRemoveSaid is "safe to remove" with this provider's NS names that the
-// parent still serves, as seen if read: the word may have gone on past them.
+// parent still serves, as seen if read: at "done" the look is only asked for.
 func (conf *Config) safeToRemoveSaid(seen parentSeen, read bool) string {
 	if !read {
-		return "safe to remove (what the parent names has not been read yet)"
+		return "safe to remove (what the parent still names has not been read yet; see the next status)"
 	}
 	if mine := namedAt(conf.MpConfig().Local.Nameservers, seen.ns); len(mine) > 0 {
 		return "safe to remove, though the parent still names " + strings.Join(mine, ", ")

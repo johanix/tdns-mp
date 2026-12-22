@@ -1060,11 +1060,7 @@ func (conf *Config) transitionDone(zone string, serial uint32) {
 	conf.InternalMp.reconciles.forget(canonicalName(zone))
 	lg.Info("transition done", "zone", zone, "serial", serial)
 	if conf.safeToRemove(zone) {
-		// what the parent still names, looked at once, off the turn
-		parentLookGo(func() {
-			seen, err := parentLook(conf, zone)
-			lg.Info(conf.safeToRemoveSaid(seen, err == nil), "zone", zone, "serial", serial)
-		})
+		lg.Info(conf.safeToRemoveSaid(conf.parentNow(zone)), "zone", zone, "serial", serial)
 	}
 	if mpzd, ok := Zones.Get(zone); ok && mpzd != nil {
 		conf.onSetsChanged(mpzd, true)
