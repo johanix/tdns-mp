@@ -24,8 +24,7 @@ import (
 
 // A removal whose parent does not move (decision 110).
 
-// refusesKey has the leader hold the zone's key, the parent's last word on it
-// state.
+// refusesKey: the leader holds the zone's key, the parent's last word on it state.
 func (r *leaverRig) refusesKey(state uint8) uint16 {
 	r.t.Helper()
 	kdb := newMPTestKeyDB(r.t)
@@ -35,8 +34,7 @@ func (r *leaverRig) refusesKey(state uint8) uint16 {
 	return k.keyid
 }
 
-// unread has nothing read of the parent, as after a restart, and no look
-// answer.
+// unread: nothing read of the parent, as after a restart, and no look answers.
 func (r *leaverRig) unread() {
 	r.parentErr = errors.New("no answer")
 	rb := &r.conf.InternalMp.reconciles
@@ -68,15 +66,13 @@ func (r *leaverRig) stepAged(d time.Duration) {
 	}
 }
 
-// watching: a status line that says a step watches the parent.
-func watching(line string) bool {
-	return strings.Contains(line, "until the parent no longer") || strings.Contains(line, "RRset is known")
-}
+// watching: a status line that says a step watches a parent that was read.
+func watching(line string) bool { return strings.Contains(line, "until the parent no longer") }
 
 func toNSWatch(r *leaverRig) { r.next(); r.next(); r.next() }
 
 // Each watch says when the parent refuses the zone's key, refused or invalid,
-// and not when it trusts it. With several KEYs at the apex the one active key
+// and not when it trusts it; go-on, only of a parent that was read. With several KEYs at the apex the one active key
 // is the one read (CodeRabbit 4830363008).
 func TestAWatchOnARefusedKeySaysSo(t *testing.T) {
 	for i, tc := range []struct {
@@ -94,7 +90,7 @@ func TestAWatchOnARefusedKeySaysSo(t *testing.T) {
 			tc.to(r)
 			line, refused := r.conf.thawLine(r.zone), state != edns0.KeyStateTrusted
 			note := fmt.Sprintf("the parent refuses the zone's SIG(0) key %d (%s)", keyid, edns0.KeyStateToString(state))
-			if !strings.Contains(line, tc.want) || strings.Contains(line, note) != refused || strings.Contains(line, "agent parentsync go-on") != refused {
+			if !strings.Contains(line, tc.want) || strings.Contains(line, note) != refused || strings.Contains(line, "(agent parentsync go-on), and the step then ends at a look at the parent after the TTLs") != (refused && watching(tc.want)) {
 				t.Errorf("the watch %q, key %s: %q", tc.want, edns0.KeyStateToString(state), line)
 			}
 		}
@@ -115,12 +111,13 @@ func TestAWatchOnARefusedKeySaysSo(t *testing.T) {
 
 // The warning is the turn's, from leaving-timeout after the step was taken,
 // once an hour; a status read never warns. A replacement transition's step
-// counts its own timeout (CodeRabbit 4871737996).
+// counts its own timeout (CodeRabbit 4871737996). Of a parent not read, it
+// does not name go-on.
 func TestTheRefusalWarnsFromTheTurnOnceAnHour(t *testing.T) {
 	r := newLeaverRig(t, "warns.refused.example.", "agent")
 	logbuf := &lockedBuffer{}
 	logTo(t, lg, slog.NewJSONHandler(logbuf, nil))
-	warned := func() int { return strings.Count(logbuf.String(), "waits for a parent that refuses") }
+	warned := func() int { return strings.Count(logbuf.String(), "still watches the parent (the parent refuses") }
 	anHourOn := func() {
 		h := &r.conf.InternalMp.keyLogs
 		h.mu.Lock()
@@ -128,7 +125,7 @@ func TestTheRefusalWarnsFromTheTurnOnceAnHour(t *testing.T) {
 		delete(h.last, "refused watch "+r.zone)
 	}
 	timeout := leavingTimeoutFor(r.conf.MpConfig())
-	r.refusesKey(edns0.KeyStateRefused)
+	keyid := r.refusesKey(edns0.KeyStateRefused)
 	r.toDSStep()
 	r.next()
 	if n := warned(); n != 0 {
@@ -166,6 +163,13 @@ func TestTheRefusalWarnsFromTheTurnOnceAnHour(t *testing.T) {
 	r.next()
 	if n := warned(); n != 3 {
 		t.Errorf("%d warnings past the transition to 43's own leaving-timeout, want three", n)
+	}
+	r.unread()
+	anHourOn()
+	r.next()
+	bare := fmt.Sprintf("still watches the parent (the parent refuses the zone's SIG(0) key %d (%s), so no UPDATE goes)", keyid, edns0.KeyStateToString(edns0.KeyStateRefused))
+	if n := strings.Count(logbuf.String(), bare); warned() != 4 || n != 1 {
+		t.Errorf("%d warnings, %d of a parent not read; want four and one", warned(), n)
 	}
 }
 
@@ -354,8 +358,8 @@ func TestAHoldThatEndsDuringTheLookAtTheParentLeavesNoSyncOwed(t *testing.T) {
 // The word ends the watch, at the NS step and at the DS step, and the TTLs
 // (10 minutes, an hour) count from the word: also when b confirms the
 // step only after it, so the wait is first read then (CodeRabbit 4830363053).
-// No look after them is needed (4882727858). The word asks the next turn
-// (4871737989).
+// The look after them ends the step though the parent still holds what leaves
+// (4882727858). The word asks the next turn (4871737989).
 func TestTheWordEndsTheWatchAndCountsTheTTLsFromItself(t *testing.T) {
 	for i, tc := range []struct {
 		watch, next string
@@ -382,7 +386,6 @@ func TestTheWordEndsTheWatchAndCountsTheTTLsFromItself(t *testing.T) {
 		if line := r.conf.thawLine(r.zone); !asked || watching(line) {
 			t.Errorf("%q: the word asked a turn %v; %q", tc.watch, asked, line)
 		}
-		r.parentErr = errors.New("no answer") // no look after the TTLs
 		r.aged(tc.under)
 		if r.next(); slices.Contains(r.taken(), tc.next) {
 			t.Fatalf("%q: went on before the TTLs: %v", tc.watch, r.taken())
@@ -394,32 +397,41 @@ func TestTheWordEndsTheWatchAndCountsTheTTLsFromItself(t *testing.T) {
 	}
 }
 
-// The word ends a watch whose parent cannot be read: the parent's TTL counts
-// as an hour, and the step goes on with the parent still not read (GAP).
-func TestTheWordPassesAParentThatCannotBeRead(t *testing.T) {
+// The word passes what the parent still holds, never a parent that cannot be
+// read (the project owner, 2026-12-22). Not read yet: refused, with the reason.
+// Read once, the word is taken, though later looks fail; past the TTLs the step
+// waits until a look succeeds, and ends though the parent still holds what leaves.
+func TestTheWordDoesNotPassAParentThatCannotBeRead(t *testing.T) {
 	for _, tc := range []struct {
-		watch, next string
-		to          func(r *leaverRig)
+		watch, look, next string
+		to                func(r *leaverRig)
 	}{
-		{"until the parent's NS RRset is known", "confirmers", func(r *leaverRig) { r.next(); r.next(); r.unread(); r.next() }},
-		{"until the parent's DS RRset is known", "dnskey", func(r *leaverRig) { r.toDSStep(); r.unread(); r.next() }},
+		{"until the parent's NS RRset is known", "until a look at the parent after the NS TTL", "confirmers", toNSWatch},
+		{"until the parent's DS RRset is known", "until a look at the parent after the DS and DNSKEY TTLs", "dnskey", (*leaverRig).toDSStep},
 	} {
 		r := newLeaverRig(t, "unread"+tc.next+".word.example.", "agent")
 		tc.to(r)
-		if line := r.conf.thawLine(r.zone); !strings.Contains(line, tc.watch) {
-			t.Fatalf("the watch: %q", line)
+		r.unread()
+		_, err := r.conf.goOnPastParent(r.zone)
+		if line := r.conf.thawLine(r.zone); !strings.Contains(line, tc.watch) || err == nil || !strings.Contains(err.Error(), "has not read the parent") {
+			t.Fatalf("the parent not read: %q, the word %v", line, err)
 		}
+		r.parentErr = nil
+		r.served(r.parent)
+		r.next()
+		r.parentErr = errors.New("no answer")
+		r.aged(time.Minute)
+		r.next() // a look that fails
 		r.goOn()
-		r.aged(50 * time.Minute)
-		if r.next(); slices.Contains(r.taken(), tc.next) {
-			t.Fatalf("%q: went on before the hour: %v", tc.watch, r.taken())
+		r.aged(3 * time.Hour) // past every TTL
+		r.next()
+		if line := r.conf.thawLine(r.zone); !strings.Contains(line, tc.look) || slices.Contains(r.taken(), tc.next) {
+			t.Fatalf("no look after the TTLs: %q, steps %v", line, r.taken())
 		}
-		r.aged(time.Hour)
+		r.parentErr = nil
+		r.aged(time.Minute) // a look is due
 		if r.next(); !slices.Contains(r.taken(), tc.next) {
-			t.Errorf("%q: the word did not pass the parent not read: %v, %q", tc.watch, r.taken(), r.conf.thawLine(r.zone))
-		}
-		if _, read := r.conf.parentNow(r.zone); read {
-			t.Errorf("%q: the parent was read", tc.watch)
+			t.Errorf("a look after the TTLs did not end the step: %q", r.conf.thawLine(r.zone))
 		}
 	}
 }
@@ -465,7 +477,7 @@ func TestTheWordStandsThroughStatusReadsTurnsAndARepeat(t *testing.T) {
 	wg.Wait()
 	at, _ = d.wordAt("ns")
 	slices.Sort(msgs) // "...: step ..." before "...: the word ..."
-	if !strings.Contains(msgs[0], "watches the parent no more") || !strings.Contains(msgs[1], "was given at "+removalTime(at)) {
+	if !strings.Contains(msgs[0], "goes on, whatever the parent still holds") || !strings.Contains(msgs[1], "was given at "+removalTime(at)) {
 		t.Errorf("two words at once: %q", msgs)
 	}
 }
@@ -484,20 +496,20 @@ var wordStates = []struct {
 	{"no removal's step watches", func(r *leaverRig) string { r.next(); r.next(); r.toNSGone(); return r.zone }},
 	{"no removal's step watches", func(r *leaverRig) string { r.toDSStep(); r.toDSGone(); return r.zone }},
 	{"no removal's step watches", func(r *leaverRig) string {
-		r.next()
-		r.next()
-		r.served(parentSeen{ns: []string{"ns1.a.example.", "ns1.b.example."}, nsTTL: 600, ds: r.parent.ds, dsTTL: 900})
+		toNSWatch(r)
+		r.served(parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 600})
 		r.next()
 		return r.zone
 	}},
 	{"", func(r *leaverRig) string { toNSWatch(r); return strings.ToUpper(r.zone) }},
-	{"", func(r *leaverRig) string { r.toDSStep(); r.unread(); r.next(); return r.zone }},
+	{"has not read the parent", func(r *leaverRig) string { r.toDSStep(); r.unread(); r.next(); return r.zone }},
+	{"", func(r *leaverRig) string { r.toDSStep(); return r.zone }},
 }
 
 // The word is the leader's, while a step watches the parent: refused without
 // a transition, after "done", before the withdrawal is confirmed, at the
-// names, confirmers and DNSKEY steps, and after the parent has moved
-// (CodeRabbit 4484387722, 4859568738, 4871738014). The zone named in any case.
+// names, confirmers and DNSKEY steps, after the parent has moved, and before it
+// has been read (CodeRabbit 4484387722, 4859568738, 4871738014). The zone named in any case.
 func TestTheWordIsRefused(t *testing.T) {
 	for i, st := range wordStates {
 		r := newLeaverRig(t, fmt.Sprintf("r%d.refused.word.example.", i), "agent")
@@ -570,7 +582,7 @@ func TestTheWordIsBoundToItsStepTransitionAndHold(t *testing.T) {
 }
 
 // In each state of TestTheWordIsRefused, the word is taken exactly when the
-// status shows a watch.
+// status shows a watch of a parent that was read.
 func TestTheWordIsTakenExactlyWhenTheStatusShowsAWatch(t *testing.T) {
 	for i, st := range wordStates {
 		r := newLeaverRig(t, fmt.Sprintf("s%d.shows.word.example.", i), "agent")

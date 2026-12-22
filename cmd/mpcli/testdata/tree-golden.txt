@@ -2402,21 +2402,19 @@ inherited: |
 use: go-on
 short: Go on with a removal past a parent that does not move (the leader only)
 long: |
-  Tell the zone's leader to stop watching the parent at the step of a provider's
-  removal that waits for it: until the parent no longer names the provider's
-  nameservers, or no longer serves its DS, or until the parent can be read. Use it
-  when nothing will move the parent, for example one that refuses the zone's SIG(0)
-  key. "parentsync status" shows what the step waits for.
+  Go on with the step of a provider's removal that waits until the parent no
+  longer names the provider's nameservers, or no longer serves its DS, though the
+  parent still does. Use it when nothing will move the parent, for example one
+  that refuses the zone's SIG(0) key. "parentsync status" shows what it waits for.
   
-  The watch ends whether the parent was read or not. The step's TTLs count from
-  now, and a parent TTL not seen by the leader counts as an hour. Once they pass,
-  the step goes on, the parent read or not. The parent may still hold what leaves:
-  the leaving provider's status says which of its names it still serves beside
-  "safe to remove".
+  The step's TTLs count from now. After them the leader looks at the parent once
+  more, and the step ends whatever the parent still holds; while the parent cannot
+  be read, it waits. The leaving provider's status says which of its names the
+  parent still serves beside "safe to remove".
   
-  Refused unless this agent leads the zone's transition and a removal's step there
-  watches the parent. The word lasts while this agent leads: after a restart or
-  another agent's lead, give it again if the step still waits.
+  Refused unless this agent leads the zone's transition, a removal's step there
+  watches the parent, and the parent has been read. The word is in memory only:
+  after a restart or a change of lead, give it again if the step still waits.
   
   Example:
     tdns-mpcli agent parentsync go-on --zone example.com.

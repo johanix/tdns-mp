@@ -126,7 +126,7 @@ func (r *leaverRig) tellsNS(id string, names ...string) {
 		id: {Identity: id, Timestamp: time.Now(), Epoch: 1, Seq: r.seq, Crypto: true, Nameservers: names, Instr: map[string]InstrStamp{}}}}, id, "DNS")
 }
 
-// aged moves every wait's start back by d.
+// aged moves every wait's start and the last look back by d.
 func (r *leaverRig) aged(d time.Duration) {
 	rb := &r.conf.InternalMp.reconciles
 	rb.mu.Lock()
@@ -137,6 +137,9 @@ func (r *leaverRig) aged(d time.Duration) {
 	}
 	if zr.word != nil {
 		zr.word.at = zr.word.at.Add(-d)
+	}
+	if !zr.parent.at.IsZero() {
+		zr.parent.at, zr.lookedAt = zr.parent.at.Add(-d), zr.lookedAt.Add(-d)
 	}
 }
 
