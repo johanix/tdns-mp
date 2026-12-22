@@ -1360,7 +1360,8 @@ The membership plan's step 10 (#158), under this design.
     - The word never gets a step past a parent that cannot be read. The reading "it also ends a watch whose parent cannot be read" was wrong. An earlier read is enough to take the word, since the step still needs a look after the TTLs; if the parent becomes unreadable after the word, the step waits until it can be read again. Every parent TTL that counts for the NS step is then one this agent has read.
 
     *For the project owner, the readings this build takes (each the one recommended):*
-    - A held sync with no NOTIFY target is owed for the key; one whose offer cannot be read is owed plainly. This replaces the reading of 2026-11-03, "counts as a failed sync and is asked again".
+    - A held sync with no NOTIFY target is owed for the key; one whose offer cannot be read is owed plainly. This replaces the reading of 2026-11-03, "counts as a failed sync and is asked again". A NOTIFY target whose address does not resolve counts as none, and a parent that takes a NOTIFY only later is not told by it until the sync is asked again: at the hold's end, at the zone's next change, or by a removal's step, every minute.
+    - "By it, alone" leaves nothing owed for the UPDATE. When a parent that takes both does nothing on the NOTIFY, and later trusts the key, no UPDATE goes for that alone: the NOTIFY's own checks, the zone's next change, or a removal's step asks the sync again.
     - The word is refused before the step's withdrawal is confirmed and after the parent has moved, and the refusal points to `parentsync status`.
     - The warning counts `leaving-timeout` from the step's start (`StepAt`), with no timer of its own: a refusal first seen late in a long watch warns at once.
     - The warning is for a refused key only. A parent that ignores a good sync watches as long, and has the same word, with no warning.
