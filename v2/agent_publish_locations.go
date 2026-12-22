@@ -10,8 +10,9 @@ import "github.com/miekg/dns"
 
 // publishLocations is where the leader's SIG(0) KEY goes for the parent's
 // key bootstrap: the zone's apex always (at-apex), and the RFC 9615 signal
-// names under each of the zone's nameservers (at-ns) only when the zone's
-// HSYNCPARAM carries the pubkey flag and it has HSYNC3 (pubkeyHere). The
+// names under each of the zone's nameservers (at-ns) only when the sets at
+// the zone's step carry the pubkey flag, not when the copy does (design 3.5,
+// plan S21), and the zone's instructions carry HSYNC3 (pubkeyHere). The
 // flag is the customer's word that its providers may publish the zone's key
 // in zones of their own; without it the combiners publish nothing there. A
 // parent that requires DNSSEC of a child cannot validate the apex KEY of a

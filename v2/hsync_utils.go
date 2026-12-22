@@ -1098,6 +1098,13 @@ func (mpzd *MPZoneData) hasPubkey() bool {
 	return mpzd.roles().Pubkey
 }
 
+// hasPubcds: the zone's instructions carry the pubcds flag: the customer's
+// word that its providers may publish the zone's CDS and CDNSKEY in zones of
+// their own (combiner_signal_cds.go).
+func (mpzd *MPZoneData) hasPubcds() bool {
+	return mpzd.roles().Pubcds
+}
+
 // pubkeyHere: the zone says pubkey and its instructions carry HSYNC3, so
 // its providers' agents publish its key in zones of their own. A zone with
 // no HSYNC3 is not a multi-provider zone: tdns's use-hsyncparam publishes
@@ -1791,6 +1798,12 @@ func (mpzd *MPZoneData) PostRefresh(tm *MPTransportBridge, msgQs *MsgQs) {
 			lg.Error("failed to load publish instructions; the zone's at-ns publication is not checked against the customer's consent until the provider zone's next refresh",
 				"zone", mpzd.ZoneName, "err", err)
 		}
+	}
+	// A refresh can change the apex the _dsboot names carry, and the
+	// nameservers they sit under. The sync runs on the combiner's message
+	// loop, one at a time with its updates and hand-overs.
+	if tdns.Globals.App.Type == AppTypeMPCombiner {
+		mpzd.postDsbootSync("the refresh")
 	}
 
 	// Delegation sync notification

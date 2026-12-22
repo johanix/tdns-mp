@@ -218,6 +218,15 @@ var HsyncTables = map[string]string{
 		UNIQUE (zonename)
 	)`,
 
+	// CombinerHandedNone is the zones whose agent handed the combiner no
+	// instructions since its last hand-over of some (combiner_acting.go,
+	// handedNone): their _dsboot names go, also after a restart.
+	"CombinerHandedNone": `CREATE TABLE IF NOT EXISTS 'CombinerHandedNone' (
+		zonename TEXT NOT NULL,
+		since    TEXT DEFAULT '',
+		UNIQUE (zonename)
+	)`,
+
 	// CombinerContributions is a snapshot of the current per-agent contributions.
 	// One row per RR. Used to restore AgentContributions on restart.
 	"CombinerContributions": `CREATE TABLE IF NOT EXISTS 'CombinerContributions' (
@@ -330,8 +339,9 @@ var HsyncTables = map[string]string{
 	// active serial and its digest, the phase and whether the active serial
 	// is enforced, in columns of their own; and all of it, the newer
 	// serials held, the from-serial, the last thaw, an owner error, the
-	// step and its sets among them, as JSON in state. Read at the start,
-	// before the first load; written before a change is told.
+	// step, its sets and an upstream's floor among them, as JSON in state.
+	// Read at the start, before the first load; written before a change is
+	// told.
 	"MPZoneInstructions": `CREATE TABLE IF NOT EXISTS 'MPZoneInstructions' (
 		zonename  TEXT NOT NULL,
 		active    INTEGER,
@@ -778,6 +788,7 @@ func (hdb *HsyncDB) InitCombinerEditTables() error {
 		"CombinerPublishInstructions",
 		"CombinerReplaceOrigin",
 		"MPActingSerial",
+		"CombinerHandedNone",
 	}
 
 	for _, name := range combinerTables {
