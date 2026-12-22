@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -36,6 +37,9 @@ type parentOffer struct {
 	usable  bool   // at least one configured scheme this child can use
 	update  bool   // the parent advertises a usable UPDATE target (the SIG(0) bootstrap's)
 	schemes string // the schemes the parent advertises, for the bootstrap's warning
+	// notify is the plan's first NOTIFY target, nil with none: a sync that
+	// needs no key (keyHeldSend)
+	notify *tdns.DsyncTarget
 }
 
 // errNoResolver: the parent's DSYNC records cannot be looked at, because
@@ -72,6 +76,9 @@ func (conf *Config) parentOfferOf(ctx context.Context, zd *tdns.ZoneData, kdb *t
 		return parentOffer{}, err
 	}
 	off := parentOffer{parent: plan.Parent, found: plan.Summary(), usable: plan.Usable()}
+	if i := slices.IndexFunc(plan.Candidates, func(c tdns.SyncCandidate) bool { return c.Scheme == "NOTIFY" }); i >= 0 {
+		off.notify = plan.Candidates[i].Target
+	}
 	var names []string
 	for _, d := range res.Rdata {
 		if d == nil || !d.Usable() {
