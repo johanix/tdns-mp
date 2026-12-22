@@ -53,6 +53,13 @@ func (r *leaverRig) wordAt(part string) (time.Time, bool) {
 	return r.conf.wordAt(r.zone, removalKey("n", part), sd(r.v))
 }
 
+// holdStarts has this agent's hold of the lead start at h.
+func (r *leaverRig) holdStarts(h uint64) {
+	r.lem.mu.Lock()
+	defer r.lem.mu.Unlock()
+	r.lem.elections[ZoneName(r.zone)].holdStart = h
+}
+
 // stepAged moves the step's start back by d.
 func (r *leaverRig) stepAged(d time.Duration) {
 	r.t.Helper()
@@ -393,22 +400,21 @@ func TestTheWordIsRefused(t *testing.T) {
 func TestTheWordIsBoundToItsStepTransitionAndHold(t *testing.T) {
 	r := newLeaverRig(t, "bound.word.example.", "agent")
 	r.dsThere = func(seen parentSeen) bool { return !slices.Contains(seen.ds, 2) }
-	hold := func(h uint64) {
-		r.lem.mu.Lock()
-		defer r.lem.mu.Unlock()
-		r.lem.elections[ZoneName(r.zone)].holdStart = h
-	}
 	toNSWatch(r)
-	hold(7)
+	r.holdStarts(0) // the lead goes while the word is given (CodeRabbit 5023236247)
+	if msg, err := r.conf.goOnPastParent(r.zone); err == nil || !strings.Contains(err.Error(), "does not lead") {
+		t.Errorf("the word with no hold of the lead: %q, %v", msg, err)
+	}
+	r.holdStarts(7)
 	r.goOn()
 	r.lead(roleA, time.Now().Add(2*time.Hour)) // renewed
-	hold(7)
+	r.holdStarts(7)
 	if _, ok := r.wordAt("ns"); !ok {
 		t.Fatal("a renewal ended the word")
 	}
 	r.lead(roleB, time.Now().Add(time.Hour))
 	r.lead(roleA, time.Now().Add(time.Hour))
-	hold(8)
+	r.holdStarts(8)
 	if _, ok := r.wordAt("ns"); ok || !watching(r.conf.thawLine(r.zone)) {
 		t.Fatalf("the word of an earlier hold counts: %q", r.conf.thawLine(r.zone))
 	}
@@ -435,6 +441,31 @@ func TestTheWordIsBoundToItsStepTransitionAndHold(t *testing.T) {
 	r.goOn()
 	if at, ok := r.wordAt("ds"); !ok || time.Since(at) > time.Minute {
 		t.Errorf("the new word counts from %v, %v", at, ok)
+	}
+}
+
+// In a zone with one voting member nobody else can lead, and it goes on with a
+// lapsed lease. Its word outlives the lapse, given during it or before it (the
+// external review of tdns-mp #452).
+func TestTheOnlyVotersWordOutlivesALapsedLease(t *testing.T) {
+	for _, lapsed := range []bool{true, false} {
+		r := newLeaverRigAt(t, fmt.Sprintf("lone%v.word.example.", lapsed), removalAt(t, 41, "agent", "a,n", "a,n"), removalAt(t, 42, "agent", "a", "a"),
+			parentSeen{ns: []string{"ns1.a.example.", "ns1.n.example."}, nsTTL: 600, ds: []uint16{1, 2}, dsTTL: 900})
+		lease := func(ends time.Time) { r.lead(roleA, ends); r.holdStarts(7) }
+		lapse, back := time.Now().Add(-time.Minute), time.Now().Add(time.Hour)
+		toNSWatch(r)
+		lease(map[bool]time.Time{true: lapse, false: back}[lapsed])
+		r.goOn()
+		for _, ends := range []time.Time{lapse, back} {
+			lease(ends)
+			if _, ok := r.wordAt("ns"); !ok || watching(r.conf.thawLine(r.zone)) {
+				t.Errorf("given with the lease lapsed %v, the lease now ends %v: %q", lapsed, ends, r.conf.thawLine(r.zone))
+			}
+		}
+		r.aged(2 * time.Hour)
+		if r.next(); !slices.Contains(r.taken(), "confirmers") {
+			t.Errorf("lapsed %v: the step did not end after its TTLs: %v, %q", lapsed, r.taken(), r.conf.thawLine(r.zone))
+		}
 	}
 }
 

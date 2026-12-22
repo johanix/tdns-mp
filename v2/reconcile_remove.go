@@ -926,8 +926,9 @@ func (conf *Config) parentWatch(in reconcileInputs) (step, id string, read, ok b
 
 // parentWord is the word of the leader's operator: step, in the transition of,
 // goes on though the parent still holds what leaves, while this agent's hold of
-// the lead is hold; the TTLs count from at. Written once (goOnPastParent), in
-// memory only.
+// the lead is hold; the TTLs count from at. hold is 0 in a zone with one voting
+// member, where nobody else can lead: its word outlives a lapsed lease. Written
+// once (goOnPastParent), in memory only.
 type parentWord struct {
 	step string
 	of   SerialDigest
@@ -943,7 +944,7 @@ func (conf *Config) wordAt(zone, step string, of SerialDigest) (time.Time, bool)
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
 	zr := rb.zones[canonicalName(zone)]
-	if zr == nil || zr.word == nil || zr.word.step != step || zr.word.of != of || zr.word.hold != hold {
+	if zr == nil || zr.word == nil || zr.word.step != step || zr.word.of != of || zr.word.hold != 0 && zr.word.hold != hold {
 		return time.Time{}, false
 	}
 	return zr.word.at, true
@@ -963,9 +964,13 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 	if !ok || !in.enforced || !in.reconciling || !in.hasStep || len(in.step.Taken) == 0 || conf.MpConfig() == nil {
 		return "", fmt.Errorf("zone %s: no transition here", zone)
 	}
-	hold := conf.holdOf(in.name)
-	if !conf.leadsReconciliation(in) || conf.holdOf(in.name) != hold { // the lead can move meanwhile
+	_, voters, _ := participantsOf(in.active.Reading)
+	hold, lone := conf.holdOf(in.name), len(voters) == 1 // one voter leads with no lease
+	if !conf.leadsReconciliation(in) || !lone && hold == 0 {
 		return "", fmt.Errorf("zone %s: this agent does not lead the transition", in.name)
+	}
+	if lone {
+		hold = 0
 	}
 	last := in.step.Taken[len(in.step.Taken)-1]
 	if at, ok := conf.wordAt(in.name, last, in.active.SerialDigest); ok {

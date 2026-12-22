@@ -48,7 +48,7 @@ func newThawRig(t *testing.T, zone string, leader string) *thawRig {
 func (r *thawRig) lead(leader string, expiry time.Time) {
 	r.lem.mu.Lock()
 	defer r.lem.mu.Unlock()
-	r.lem.elections[ZoneName(r.zone)] = &LeaderElection{Zone: ZoneName(r.zone), Leader: AgentId(leader), LeaderExpiry: expiry}
+	r.lem.elections[ZoneName(r.zone)] = &LeaderElection{Zone: ZoneName(r.zone), Leader: AgentId(leader), LeaderExpiry: expiry, holdStart: 1}
 }
 
 // hold has this agent's signer confirm the hold, now: it holds the
