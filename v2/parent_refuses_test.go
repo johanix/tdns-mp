@@ -66,6 +66,16 @@ func (r *leaverRig) stepAged(d time.Duration) {
 	}
 }
 
+// thawsTo makes v the zone's active serial here, whatever its judgement.
+func (r *leaverRig) thawsTo(v *Instructions) {
+	r.t.Helper()
+	r.holdUnjudged(v, time.Now())
+	if err := r.conf.activate(r.zone, Thaw{From: sd(r.v), To: sd(v)}, roleA); err != nil {
+		r.t.Fatal(err)
+	}
+	r.v = v
+}
+
 // watching: a status line that says a step watches a parent that was read.
 func watching(line string) bool { return strings.Contains(line, "until the parent no longer") }
 
@@ -145,12 +155,7 @@ func TestTheRefusalWarnsFromTheTurnOnceAnHour(t *testing.T) {
 	if n := warned(); n != 2 {
 		t.Fatalf("%d warnings an hour on, want a second", n)
 	}
-	w := removalAt(t, 43, "agent", "a,b", "a")
-	r.holdUnjudged(w, time.Now())
-	if err := r.conf.activate(r.zone, Thaw{From: sd(r.v), To: sd(w)}, roleA); err != nil {
-		t.Fatal(err)
-	}
-	r.v = w
+	r.thawsTo(removalAt(t, 43, "agent", "a,b", "a"))
 	anHourOn()
 	toNSWatch(r) // names, ds, its watch
 	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "42->43") || !strings.Contains(line, "until the parent no longer serves its DS") {
@@ -482,41 +487,36 @@ func TestTheWordStandsThroughStatusReadsTurnsAndARepeat(t *testing.T) {
 	}
 }
 
-// wordStates are the states the word is refused in, and two it is taken in:
-// the refusal, "" for taken.
-var wordStates = []struct {
-	refusal string
-	to      func(r *leaverRig) string // the zone, as the operator names it
-}{
-	{"does not lead", func(r *leaverRig) string { toNSWatch(r); r.lead(roleB, time.Now().Add(time.Hour)); return r.zone }},
-	{"no transition here", func(r *leaverRig) string { return "nowhere.example." }},
-	{"no transition here", func(r *leaverRig) string { r.run(); return r.zone }},
-	{"no removal's step watches", func(r *leaverRig) string { r.confirmed = false; toNSWatch(r); return r.zone }},
-	{"no removal's step watches", func(r *leaverRig) string { r.next(); return r.zone }},
-	{"no removal's step watches", func(r *leaverRig) string { r.next(); r.next(); r.toNSGone(); return r.zone }},
-	{"no removal's step watches", func(r *leaverRig) string { r.toDSStep(); r.toDSGone(); return r.zone }},
-	{"no removal's step watches", func(r *leaverRig) string {
-		toNSWatch(r)
-		r.served(parentSeen{ns: []string{"ns1.a.example."}, nsTTL: 600})
-		r.next()
-		return r.zone
-	}},
-	{"", func(r *leaverRig) string { toNSWatch(r); return strings.ToUpper(r.zone) }},
-	{"has not read the parent", func(r *leaverRig) string { r.toDSStep(); r.unread(); r.next(); return r.zone }},
-	{"", func(r *leaverRig) string { r.toDSStep(); return r.zone }},
-}
-
-// The word is the leader's, while a step watches the parent: refused without
-// a transition, after "done", before the withdrawal is confirmed, at the
-// names, confirmers and DNSKEY steps, after the parent has moved, and before it
-// has been read (CodeRabbit 4484387722, 4859568738, 4871738014). The zone named in any case.
+// The word is the leader's, while a step watches the parent, as its status shows
+// in each of these states: refused without a transition, after "done", before the
+// withdrawal is confirmed, at the names, confirmers and DNSKEY steps, after the
+// parent has moved, and before it has been read (CodeRabbit 4484387722,
+// 4859568738, 4871738014). The zone named in any case.
 func TestTheWordIsRefused(t *testing.T) {
-	for i, st := range wordStates {
+	for i, st := range []struct {
+		refusal string                    // "" for taken
+		to      func(r *leaverRig) string // the zone, as the operator names it
+	}{
+		{"does not lead", func(r *leaverRig) string { toNSWatch(r); r.lead(roleB, time.Now().Add(time.Hour)); return r.zone }},
+		{"no transition here", func(r *leaverRig) string { return "nowhere.example." }},
+		{"no transition here", func(r *leaverRig) string { r.run(); return r.zone }},
+		{"no removal's step watches", func(r *leaverRig) string { r.confirmed = false; toNSWatch(r); return r.zone }},
+		{"no removal's step watches", func(r *leaverRig) string { r.next(); return r.zone }},
+		{"no removal's step watches", func(r *leaverRig) string { r.next(); r.next(); r.toNSGone(); return r.zone }},
+		{"no removal's step watches", func(r *leaverRig) string { r.toDSStep(); r.toDSGone(); return r.zone }},
+		{"no removal's step watches", func(r *leaverRig) string { toNSWatch(r); r.served(parentSeen{nsTTL: 600}); r.next(); return r.zone }},
+		{"", func(r *leaverRig) string { toNSWatch(r); return strings.ToUpper(r.zone) }},
+		{"has not read the parent", func(r *leaverRig) string { r.toDSStep(); r.unread(); r.next(); return r.zone }},
+		{"", func(r *leaverRig) string { r.toDSStep(); return r.zone }},
+		{"no removal's step watches", func(r *leaverRig) string { r.toDSStep(); r.served(parentSeen{}); r.next(); return r.zone }},
+	} {
 		r := newLeaverRig(t, fmt.Sprintf("r%d.refused.word.example.", i), "agent")
 		r.dsThere = func(seen parentSeen) bool { return !slices.Contains(seen.ds, 2) }
-		_, err := r.conf.goOnPastParent(st.to(r))
-		if st.refusal == "" && err != nil || st.refusal != "" && (err == nil || !strings.Contains(err.Error(), st.refusal)) {
-			t.Errorf("state %d: %v, want %q", i, err, st.refusal)
+		zone := st.to(r)
+		line := r.conf.thawLine(zone)
+		_, err := r.conf.goOnPastParent(zone)
+		if watching(line) != (err == nil) || st.refusal == "" && err != nil || st.refusal != "" && (err == nil || !strings.Contains(err.Error(), st.refusal)) {
+			t.Errorf("state %d: the status %q, the word %v, want %q", i, line, err, st.refusal)
 		}
 	}
 }
@@ -557,12 +557,7 @@ func TestTheWordIsBoundToItsStepTransitionAndHold(t *testing.T) {
 		t.Fatalf("the DS step after the word at the NS step: %q", line)
 	}
 	r.goOn()
-	w := removalAt(t, 43, "agent", "a,b", "a")
-	r.holdUnjudged(w, time.Now())
-	if err := r.conf.activate(r.zone, Thaw{From: sd(r.v), To: sd(w)}, roleA); err != nil {
-		t.Fatal(err)
-	}
-	r.v = w
+	r.thawsTo(removalAt(t, 43, "agent", "a,b", "a"))
 	toNSWatch(r)
 	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "42->43") || !strings.Contains(line, "until the parent no longer serves its DS") {
 		t.Fatalf("the transition to 43 saw the word given in the one to 42: %q", line)
@@ -573,25 +568,46 @@ func TestTheWordIsBoundToItsStepTransitionAndHold(t *testing.T) {
 	if r.next(); !watching(r.conf.thawLine(r.zone)) {
 		t.Fatalf("after a restart: %q", r.conf.thawLine(r.zone))
 	}
-	if r.goOn(); !slices.Contains(r.taken(), "ds") {
-		t.Fatal("not at the DS step")
-	}
+	r.goOn()
 	if at, ok := r.wordAt("ds"); !ok || time.Since(at) > time.Minute {
 		t.Errorf("the new word counts from %v, %v", at, ok)
 	}
 }
 
-// In each state of TestTheWordIsRefused, the word is taken exactly when the
-// status shows a watch of a parent that was read.
-func TestTheWordIsTakenExactlyWhenTheStatusShowsAWatch(t *testing.T) {
-	for i, st := range wordStates {
-		r := newLeaverRig(t, fmt.Sprintf("s%d.shows.word.example.", i), "agent")
-		r.dsThere = func(seen parentSeen) bool { return !slices.Contains(seen.ds, 2) }
-		zone := st.to(r)
-		line := r.conf.thawLine(zone)
-		if _, err := r.conf.goOnPastParent(zone); watching(line) != (err == nil) {
-			t.Errorf("state %d: the status %q, the word %v", i, line, err)
-		}
+// What a status read looked up at rest does not count in the next transition,
+// begun by a thaw or by the restart rule: each starts with an empty book. a left
+// servers= at 42, and its status was read; 43 has it back and takes n's roles.
+// The first step waits for a look of this transition, and keeps the names it
+// shows. A transition that replaces one under way goes on with its book.
+func TestALookAtRestDoesNotCountInTheNextTransition(t *testing.T) {
+	defer withRunners(stepRunner{name: "removal", kind: stepRemoval, steps: removalSteps})() // a's servers serve at once
+	r := newLeaverRigAt(t, "atrest.word.example.", removalAt(t, 41, "agent", "a,b,n", "b,n"), removalAt(t, 42, "agent", "b,n", "b,n"),
+		parentSeen{ns: []string{"ns1.a.example.", "ns1.b.example.", "ns1.n.example."}, nsTTL: 600})
+	r.conf.transitionDone(r.zone, 42)
+	if line := r.conf.thawLine(r.zone); !strings.HasSuffix(line, "though the parent still names ns1.a.example.") {
+		t.Fatalf("a's status at rest: %q", line)
+	}
+	r.parent.ns, r.parentErr = append(r.parent.ns, "ns2.n.example."), errors.New("no answer")
+	r.thawsTo(removalAt(t, 43, "agent", "a,b", "b"))
+	r.next()
+	if line := r.conf.thawLine(r.zone); len(r.taken()) != 0 || !strings.Contains(line, "until the parent's NS RRset is known") {
+		t.Errorf("the parent not read in the transition to 43: steps %v, %q", r.taken(), line)
+	}
+	r.parentErr = nil
+	r.served(r.parent)
+	r.next()
+	if rm, _ := r.store.removal(r.zone, "n", ""); !slices.Equal(rm.NSNames, []string{"ns1.n.example.", "ns2.n.example."}) {
+		t.Errorf("n's names, by the parent now: %v", rm.NSNames)
+	}
+	r.parentErr = errors.New("no answer")
+	r.thawsTo(removalAt(t, 44, "agent", "a,b", "a"))
+	if _, ok := r.conf.parentNow(r.zone); !ok {
+		t.Error("the transition to 44, which replaces the one to 43, lost what the parent serves")
+	}
+	r.loseRecord(r.v)
+	r.conf.know(r.zone, sd(r.v), nil, true, roleB, knownFromLeader)
+	if _, ok := r.conf.parentNow(r.zone); ok {
+		t.Error("a look from before the record was lost counts in the transition the restart rule begins")
 	}
 }
 

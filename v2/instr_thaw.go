@@ -630,8 +630,12 @@ func (conf *Config) thaw(v thawView) {
 func (conf *Config) activate(zone string, th Thaw, by string) error {
 	s := conf.InternalMp.Instructions
 	before := s.activeReading(zone)
+	was, _ := s.reconcileInputs(zone)
 	if err := s.Activate(zone, th); err != nil {
 		return err
+	}
+	if !was.reconciling { // from rest: what a status read looked up there is not this transition's
+		conf.InternalMp.reconciles.forget(canonicalName(zone))
 	}
 	lg.Info("the zone's active instructions are now", "zone", zone, "serial", th.To.Serial, "by", by)
 	conf.InternalMp.CatchUp.activeChanged(ZoneName(zone))
