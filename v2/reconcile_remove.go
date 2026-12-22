@@ -963,7 +963,8 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 	if !ok || !in.enforced || !in.reconciling || !in.hasStep || len(in.step.Taken) == 0 || conf.MpConfig() == nil {
 		return "", fmt.Errorf("zone %s: no transition here", zone)
 	}
-	if !conf.leadsReconciliation(in) {
+	hold := conf.holdOf(in.name)
+	if !conf.leadsReconciliation(in) || conf.holdOf(in.name) != hold { // the lead can move meanwhile
 		return "", fmt.Errorf("zone %s: this agent does not lead the transition", in.name)
 	}
 	last := in.step.Taken[len(in.step.Taken)-1]
@@ -977,10 +978,9 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 	case !read:
 		return "", fmt.Errorf("zone %s: this agent has not read the parent yet, and go-on does not pass a parent that cannot be read", in.name)
 	}
-	hold, now := conf.holdOf(in.name), time.Now()
 	rb := &conf.InternalMp.reconciles
 	rb.mu.Lock()
-	rb.zone(canonicalName(in.name)).word = &parentWord{step: step, of: in.active.SerialDigest, hold: hold, at: now}
+	rb.zone(canonicalName(in.name)).word = &parentWord{step: step, of: in.active.SerialDigest, hold: hold, at: time.Now()}
 	rb.mu.Unlock()
 	lg.Warn("the leader's operator gave the word: a removal's step no longer waits for the parent to move", "zone", in.name, "step", step, "provider", id)
 	conf.askThaw(in.name)
