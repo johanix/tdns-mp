@@ -529,8 +529,9 @@ func (conf *Config) delegationSyncNotifiedWith(ctx context.Context, zone string,
 	types := notifyTypes(leave)
 	// A NOTIFY(CSYNC) is for the CSYNC this leader made and sent to the
 	// zone's providers. It does not leave before each of them has given its
-	// final confirmation, and not at all if one has rejected the record.
-	if cur := c.csyncs[zone]; cur != nil && !own && slices.ContainsFunc(leave, func(req tdns.NotifyRequest) bool { return req.RRtype == dns.TypeCSYNC }) {
+	// final confirmation, and not at all if one has rejected the record. In a
+	// freeze it does not leave at all, and nothing waits for it.
+	if cur := c.csyncs[zone]; cur != nil && len(frozen) == 0 && !own && slices.ContainsFunc(leave, func(req tdns.NotifyRequest) bool { return req.RRtype == dns.TypeCSYNC }) {
 		if cur.failed != nil {
 			// rejected before the sync handed its NOTIFY over: the next
 			// ask makes and distributes a new one

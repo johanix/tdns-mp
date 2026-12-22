@@ -177,7 +177,10 @@ type catchUpTracker struct {
 }
 
 // owedSync is a sync with the parent that is owed. room: it was asked for,
-// and the delegation sync queue was full.
+// and the delegation sync queue was full. key and frozen keep it from being
+// asked. They last until what set one of them ends, or until the sync is owed
+// for another reason (oweLocked): then all marks go, the sync is asked, and what
+// still holds it marks it again.
 type owedSync struct {
 	room bool
 	// key: the sync was held for the zone's SIG(0) key (holdForZoneKey).
@@ -1090,13 +1093,16 @@ func (t *catchUpTracker) holdUnlessCaughtUp(zone ZoneName) (held bool, w catchUp
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if ok, w := t.caughtUpLocked(zone); !ok {
-		if t.owed[zone] == nil {
-			t.owed[zone] = &owedSync{}
-		}
+		t.oweLocked(zone)
 		return true, w
 	}
 	return false, w
 }
+
+// oweLocked owes the zone's sync for a reason other than its key and the freeze,
+// and takes their marks off (owedSync): while the key is held a NOTIFY still goes,
+// and in a freeze the DS does.
+func (t *catchUpTracker) oweLocked(zone ZoneName) { t.owed[zone] = &owedSync{} }
 
 // owe notes that the zone's leader sync with the parent was held: it is
 // asked for once the zone is caught up (design 5.6).
@@ -1107,9 +1113,7 @@ func (t *catchUpTracker) owe(zone ZoneName) {
 	zone = ZoneName(dns.Fqdn(string(zone)))
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.owed[zone] == nil {
-		t.owed[zone] = &owedSync{}
-	}
+	t.oweLocked(zone)
 }
 
 // oweForRoom notes that the zone's sync was asked for and found the
@@ -1122,9 +1126,7 @@ func (t *catchUpTracker) oweForRoom(zone ZoneName) {
 	zone = ZoneName(dns.Fqdn(string(zone)))
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.owed[zone] == nil {
-		t.owed[zone] = &owedSync{}
-	}
+	t.oweLocked(zone)
 	t.owed[zone].room = true
 }
 
@@ -1145,7 +1147,8 @@ func (t *catchUpTracker) oweForKey(zone ZoneName) {
 }
 
 // releaseKeyOwed takes the key off the zone's owed mark, and reports whether
-// it was there. What else holds the sync, the catch-up, holds it still.
+// it was there. The freeze's mark goes too (owedSync). What else holds the
+// sync, the catch-up, holds it still.
 func (t *catchUpTracker) releaseKeyOwed(zone ZoneName) bool {
 	if t == nil {
 		return false
@@ -1157,7 +1160,7 @@ func (t *catchUpTracker) releaseKeyOwed(zone ZoneName) bool {
 	if o == nil || !o.key {
 		return false
 	}
-	o.key = false
+	o.key, o.frozen = false, false
 	return true
 }
 
@@ -1176,7 +1179,8 @@ func (t *catchUpTracker) oweForFreeze(zone ZoneName) {
 }
 
 // releaseFreezeOwed takes the freeze off the zone's owed mark, and reports
-// whether it was there. What else holds the sync holds it still.
+// whether it was there. The key's mark goes too (owedSync). What else holds
+// the sync holds it still.
 func (t *catchUpTracker) releaseFreezeOwed(zone ZoneName) bool {
 	if t == nil {
 		return false
@@ -1188,7 +1192,7 @@ func (t *catchUpTracker) releaseFreezeOwed(zone ZoneName) bool {
 	if o == nil || !o.frozen {
 		return false
 	}
-	o.frozen = false
+	o.key, o.frozen = false, false
 	return true
 }
 
@@ -1269,9 +1273,7 @@ func (t *catchUpTracker) oweAfterFailedAnalysis(zone ZoneName, err error) (logIt
 	zone = ZoneName(dns.Fqdn(string(zone)))
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.owed[zone] == nil {
-		t.owed[zone] = &owedSync{}
-	}
+	t.oweLocked(zone)
 	now := time.Now()
 	pd := t.parentDown[zone]
 	if pd == nil {

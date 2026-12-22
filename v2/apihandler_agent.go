@@ -589,7 +589,7 @@ func (conf *Config) APIagent(ctx context.Context, refreshZoneCh chan<- tdns.Zone
 			// beside the catch-up's hold: its own line
 			if lem.IsLeader(amp.Zone) {
 				if why := conf.keyHoldReason(ctx, amp.Zone); why != "" {
-					status.KeyHold = "held until the zone's SIG(0) key is held and bootstrapped (" + why + ")"
+					status.KeyHold = "held until the zone's SIG(0) key is held and bootstrapped (" + why + "), but for a NOTIFY, which needs no key"
 				}
 				status.ZoneKey = conf.zoneKeyLine(ctx, amp.Zone)
 			}
