@@ -1075,8 +1075,8 @@ func (conf *Config) transitionDone(zone string, serial uint32) {
 		conf.onSetsChanged(mpzd, true)
 	}
 	conf.lookAgainAtDnskeyWaitsOf(ZoneName(zone), leavers)
-	// by V, also when Done just followed a serial not built (sweep), and before
-	// a newer serial that waited is agreed on, at the next turn
+	// by V, the active serial's instructions, which Done keeps; and before a
+	// newer serial that waited is agreed on, at the next turn
 	askSweep(conf, zone, reading)
 	conf.askThaw(zone)
 }
