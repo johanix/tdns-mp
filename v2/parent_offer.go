@@ -38,7 +38,7 @@ type parentOffer struct {
 	update  bool   // the parent advertises a usable UPDATE target (the SIG(0) bootstrap's)
 	schemes string // the schemes the parent advertises, for the bootstrap's warning
 	// notify is the plan's first NOTIFY target, nil with none: a sync that
-	// needs no key (keyHeldSend)
+	// needs no key (sendDelegationSync)
 	notify *tdns.DsyncTarget
 }
 

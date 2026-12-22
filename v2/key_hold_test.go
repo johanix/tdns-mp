@@ -351,8 +351,7 @@ func TestLeadStartFindsTheElectionIsLeaderFinds(t *testing.T) {
 // key": the leader's sync is held as for a parent that takes UPDATE, here
 // while an old key the zone does not publish is active too, and the
 // leader's set-up runs. Read as "no key", the sync went out signed by the
-// old key, and BADKEY uploaded it. The set-up asks the same test. The sync is
-// owed plainly, and asked again (decision 110).
+// old key, and BADKEY uploaded it. The set-up asks the same test.
 func TestAnUnreadableParentHoldsTheSync(t *testing.T) {
 	r := newKeyHoldRig(t, "unread.hold.example.")
 	testSig0Key(t, r.mpzd.KeyDB, string(r.zone)) // an old key, active too
@@ -363,11 +362,11 @@ func TestAnUnreadableParentHoldsTheSync(t *testing.T) {
 	if !r.conf.zoneUsesKey(r.ctx, r.zone) {
 		t.Fatal("a parent not read is taken as one that takes no UPDATE")
 	}
-	if got := r.explicit(t); !strings.Contains(got.Msg, "(signing key differs; what the parent offers could not be read") {
+	if got := r.explicit(t); !strings.Contains(got.Msg, "(signing key differs)") {
 		t.Errorf("with the parent not read and two active keys, the explicit sync's answer: %q", got.Msg)
 	}
-	if r.keyOwed() || !r.owed() {
-		t.Errorf("owed for the key %v, owed %v; want owed plainly", r.keyOwed(), r.owed())
+	if !r.keyOwed() {
+		t.Error("the sync is not owed for the key")
 	}
 	if uses, known := r.conf.zoneKeyUse(r.ctx, r.zone); uses || known {
 		t.Errorf("the rounds read the parent as uses %v, known %v; want not known", uses, known)

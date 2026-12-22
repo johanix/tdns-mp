@@ -82,8 +82,8 @@ func watching(line string) bool { return strings.Contains(line, "until the paren
 func toNSWatch(r *leaverRig) { r.next(); r.next(); r.next() }
 
 // Each watch says when the parent refuses the zone's key, refused or invalid,
-// and not when it trusts it; go-on, only of a parent that was read. With several KEYs at the apex the one active key
-// is the one read (CodeRabbit 4830363008).
+// and go-on only of a parent that was read. With several KEYs at the apex the
+// one active key is the one read (CodeRabbit 4830363008).
 func TestAWatchOnARefusedKeySaysSo(t *testing.T) {
 	for i, tc := range []struct {
 		want string
@@ -120,9 +120,9 @@ func TestAWatchOnARefusedKeySaysSo(t *testing.T) {
 }
 
 // The warning is the turn's, from leaving-timeout after the step was taken,
-// once an hour; a status read never warns. A replacement transition's step
-// counts its own timeout (CodeRabbit 4871737996). Of a parent not read, it
-// does not name go-on.
+// once an hour, until the word; a status read never warns. A replacement
+// transition's step counts its own timeout (CodeRabbit 4871737996). Of a parent
+// not read, it does not name go-on.
 func TestTheRefusalWarnsFromTheTurnOnceAnHour(t *testing.T) {
 	r := newLeaverRig(t, "warns.refused.example.", "agent")
 	logbuf := &lockedBuffer{}
@@ -137,9 +137,8 @@ func TestTheRefusalWarnsFromTheTurnOnceAnHour(t *testing.T) {
 	timeout := leavingTimeoutFor(r.conf.MpConfig())
 	keyid := r.refusesKey(edns0.KeyStateRefused)
 	r.toDSStep()
-	r.next()
-	if n := warned(); n != 0 {
-		t.Fatalf("%d warnings before leaving-timeout", n)
+	if r.next(); warned() != 0 {
+		t.Fatal("a warning before leaving-timeout")
 	}
 	r.stepAged(timeout + time.Minute)
 	if r.conf.thawLine(r.zone); warned() != 0 {
@@ -155,8 +154,12 @@ func TestTheRefusalWarnsFromTheTurnOnceAnHour(t *testing.T) {
 	if n := warned(); n != 2 {
 		t.Fatalf("%d warnings an hour on, want a second", n)
 	}
-	r.thawsTo(removalAt(t, 43, "agent", "a,b", "a"))
 	anHourOn()
+	r.goOn()
+	if r.next(); warned() != 2 {
+		t.Fatal("the turn warned after the word")
+	}
+	r.thawsTo(removalAt(t, 43, "agent", "a,b", "a"))
 	toNSWatch(r) // names, ds, its watch
 	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "42->43") || !strings.Contains(line, "until the parent no longer serves its DS") {
 		t.Fatalf("the DS watch of the transition to 43: %q", line)
@@ -243,63 +246,69 @@ func offering(conf *Config, port uint16) *atomic.Int32 {
 	return &mode
 }
 
-// While the key holds an UPDATE, the sync goes by what the parent offers
-// (CodeRabbit 4830362998). A NOTIFY target: by NOTIFY alone, nothing owed. Read
-// with none: owed for the key, released at the hold's end. Not read, also after
-// a look that read none: owed plainly, asked by the ticker. A parent that takes
-// both, by tdns's own plan, with UPDATE preferred: the NOTIFY goes alone.
-func TestASyncTheKeyHoldsGoesByWhatTheParentOffers(t *testing.T) {
+// The UPDATE the key holds is owed whatever the parent offers, and goes at the
+// hold's end if the parent has not moved. A NOTIFY goes meanwhile, alone, to a
+// parent that takes one (CodeRabbit 4830362998). With no target, or an offer not
+// read, the sync is held. A parent not analysed is asked again, key or no key.
+func TestTheUpdateTheKeyHoldsStaysOwedWhateverTheParentOffers(t *testing.T) {
 	for _, mode := range []int32{1, 0, -1} {
 		r := newKeyHoldRig(t, fmt.Sprintf("o%d.offers.example.", mode+1))
-		offers := offering(r.conf, r.parent.port)
+		offering(r.conf, r.parent.port).Store(mode)
 		tdns.UpdateParentState(r.mpzd.KeyDB, string(r.zone), r.key.keyid, edns0.KeyStateRefused)
-		if mode == -1 {
-			r.explicit(t) // a look before it read none
-		}
-		offers.Store(mode)
 		got := r.explicit(t)
-		if held := strings.Contains(got.Msg, "waits for the zone's SIG(0) key"); held != (mode != 1) || r.keyOwed() != (mode == 0) || r.owed() != (mode != 1) {
-			t.Fatalf("offer %d: held %v (%q), owed for the key %v, owed %v", mode, held, got.Msg, r.keyOwed(), r.owed())
+		if held := strings.Contains(got.Msg, "waits for the zone's SIG(0) key"); held != (mode != 1) || !r.keyOwed() {
+			t.Fatalf("offer %d: held %v (%q), owed for the key %v", mode, held, got.Msg, r.keyOwed())
 		}
-		switch mode {
-		case 0:
-			trustKey(r.mpzd.KeyDB, string(r.zone), r.key.keyid)
-			r.conf.releaseKeyHold(r.ctx, r.zone)
-			waitUntil(t, "the sync owed for the key did not go at the hold's end", func() bool { return r.parent.updatesSeen() > 0 })
-			continue
-		case -1:
-			r.tr.askAllOwed(r.ctx, false)
-			waitUntil(t, "the ticker did not ask again", func() bool { return !r.owed() })
-			waitUntil(t, "held again", r.owed)
-			offers.Store(1)
-			r.tr.askAllOwed(r.ctx, false)
+		if mode == 1 {
+			r.notified(t, "past the key's hold", dns.TypeCSYNC)
+			r.parent.quiet(true)
+			if got := r.explicit(t); !got.Error || r.keyOwed() || !r.owed() {
+				t.Errorf("the parent not analysed: %q, owed for the key %v, owed %v; want owed plainly", got.ErrorMsg, r.keyOwed(), r.owed())
+			}
+			r.parent.quiet(false)
+			r.explicit(t)
 		}
-		r.notified(t, fmt.Sprintf("offer %d", mode), dns.TypeCSYNC)
-		if n := r.parent.updatesSeen(); n != 0 || r.owed() {
-			t.Errorf("offer %d: %d UPDATEs, owed %v", mode, n, r.owed())
+		if n := r.parent.updatesSeen(); n != 0 {
+			t.Errorf("offer %d: %d UPDATEs while the key holds them", mode, n)
 		}
+		trustKey(r.mpzd.KeyDB, string(r.zone), r.key.keyid)
+		r.conf.releaseKeyHold(r.ctx, r.zone)
+		waitUntil(t, fmt.Sprintf("offer %d: no UPDATE at the hold's end\n%s", mode, r.log), func() bool { return r.parent.updatesSeen() > 0 && !r.owed() })
 	}
+}
 
+// A parent that takes both, by tdns's own plan, UPDATE preferred. The NOTIFY goes
+// alone once every provider has confirmed the CSYNC. If one never does, no NOTIFY
+// leaves, and the UPDATE goes at the hold's end.
+func TestAParentThatTakesBothIsToldThoughNoNotifyLeaves(t *testing.T) {
 	awaitedEvery(t, time.Hour)
-	h := newHoldRig(t, "both.refused.example.", "BOTH", true, repeat(time.Hour, 4)...)
-	cs, ps, prev := *tdns.ChildSyncConfig(), *tdns.ParentSyncConfig(), *tdns.ParentSyncConfig()
-	t.Cleanup(func() { _ = tdns.SetDelegationSyncConfig(cs, prev) })
-	ps.Schemes = []string{"update", "notify"}
-	if err := tdns.SetDelegationSyncConfig(cs, ps); err != nil {
-		t.Fatal(err)
-	}
-	z := h.mpzd.ZoneName
-	k := testSig0Key(t, h.mpzd.KeyDB, z)
-	tdns.UpdateParentState(h.mpzd.KeyDB, z, k.keyid, edns0.KeyStateRefused)
-	h.parent.holdsNS("ns1."+z, h.oldNS)
-	h.caughtUp()
-	h.ask()
-	info, _ := h.csync(t, "")
-	h.confirms(rigCombiner, info.DistributionID, info.RR)
-	h.confirms(h.peer.Identity, info.DistributionID, info.RR)
-	h.notified(t, "the sync by NOTIFY, past the key's hold", dns.TypeCSYNC)
-	if n := h.parent.updatesSeen(); n != 0 || h.owed() {
-		t.Errorf("%d UPDATEs went before the NOTIFY, owed %v\n%s", n, h.owed(), h.log)
+	for _, confirmed := range []bool{true, false} {
+		h := newHoldRig(t, fmt.Sprintf("both%v.refused.example.", confirmed), "BOTH", true, repeat(time.Hour, 4)...)
+		cs, ps, prev := *tdns.ChildSyncConfig(), *tdns.ParentSyncConfig(), *tdns.ParentSyncConfig()
+		t.Cleanup(func() { _ = tdns.SetDelegationSyncConfig(cs, prev) })
+		ps.Schemes = []string{"update", "notify"}
+		if err := tdns.SetDelegationSyncConfig(cs, ps); err != nil {
+			t.Fatal(err)
+		}
+		z := h.mpzd.ZoneName
+		k := testSig0Key(t, h.mpzd.KeyDB, z)
+		tdns.UpdateParentState(h.mpzd.KeyDB, z, k.keyid, edns0.KeyStateRefused)
+		h.parent.holdsNS("ns1."+z, h.oldNS)
+		h.caughtUp()
+		h.ask()
+		info, _ := h.csync(t, "")
+		if confirmed {
+			h.confirms(rigCombiner, info.DistributionID, info.RR)
+			h.confirms(h.peer.Identity, info.DistributionID, info.RR)
+			h.notified(t, "the sync by NOTIFY, past the key's hold", dns.TypeCSYNC)
+		}
+		waitUntil(t, "the UPDATE is not owed for the key", func() bool { return h.tr.owedForKey(ZoneName(z)) })
+		if n := h.parent.updatesSeen(); n != 0 {
+			t.Errorf("confirmed %v: %d UPDATEs while the key holds them\n%s", confirmed, n, h.log)
+		}
+		trustKey(h.mpzd.KeyDB, z, k.keyid)
+		h.conf.releaseKeyHold(h.ctx, ZoneName(z))
+		waitUntil(t, fmt.Sprintf("confirmed %v: no UPDATE at the hold's end\n%s", confirmed, h.log), func() bool { return h.parent.updatesSeen() > 0 })
 	}
 }
 
@@ -517,7 +526,7 @@ func TestTheWordIsRefused(t *testing.T) {
 		zone := st.to(r)
 		line := r.conf.thawLine(zone)
 		_, err := r.conf.goOnPastParent(zone)
-		if watching(line) != (err == nil) || st.refusal == "" && err != nil || st.refusal != "" && (err == nil || !strings.Contains(err.Error(), st.refusal)) {
+		if after := r.conf.thawLine(r.zone); watching(line) != (err == nil) || err == nil && watching(after) || st.refusal == "" && err != nil || st.refusal != "" && (err == nil || !strings.Contains(err.Error(), st.refusal)) {
 			t.Errorf("state %d: the status %q, the word %v, want %q", i, line, err, st.refusal)
 		}
 	}
