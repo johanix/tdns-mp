@@ -206,8 +206,14 @@ func TestAStepHeldByARefusedKeyGoesOnWhenTheNamesLeaveTheParentByHand(t *testing
 	waitUntil(t, "the step did not go on once the names had left the parent\n"+r.log.String(), func() bool {
 		return strings.HasPrefix(wait(), "for the NS TTL until ")
 	})
-	if n := r.parent.updatesSeen(); n != 0 {
-		t.Fatalf("%d UPDATEs reached a parent that refuses the key\n%s", n, r.log)
+	rb := &r.conf.InternalMp.reconciles
+	rb.mu.Lock()
+	for k, at := range rb.zone(canonicalName(z)).since {
+		rb.zone(canonicalName(z)).since[k] = at.Add(-2 * time.Hour) // the NS TTL passes
+	}
+	rb.mu.Unlock()
+	if got := wait(); got != "" || r.parent.updatesSeen() != 0 {
+		t.Errorf("after the NS TTL the step waits %q, %d UPDATEs\n%s", got, r.parent.updatesSeen(), r.log)
 	}
 }
 
