@@ -319,9 +319,9 @@ tdns-mpcli agent parentsync go-on --zone example.com.
 The step's TTLs count from then. The step ends when the
 leader looks at the parent after them, whatever the parent
 still holds. The command is refused at an agent that does
-not lead, while no step watches the parent (a step waits for
-every provider to take it first), and until the leader has
-read the parent. It never passes a parent that
+not lead, while no step watches the parent (a step first
+waits for the providers that stay to take it), and until the
+leader has read the parent. It never passes a parent that
 cannot be read: something else is wrong then, at the parent
 or on the way to it. After a restart or a change of leader,
 give the command again if the step still waits.

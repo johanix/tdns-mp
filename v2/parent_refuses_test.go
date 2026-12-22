@@ -357,8 +357,8 @@ func TestTheWordStandsThroughStatusReadsTurnsAndARepeat(t *testing.T) {
 }
 
 // The word is the leader's, while a step watches the parent, as its status shows
-// in each of these states: refused without a transition, after "done", before b
-// holds the step (the parent has not been asked to change), before the withdrawal
+// in each of these states: refused without a transition, after "done", before the
+// first step (the parent's NS RRset is not known yet), before b holds the step (the parent has not been asked to change), before the withdrawal
 // is confirmed, at the names, confirmers and DNSKEY steps, after the
 // parent has moved, and before it has been read (CodeRabbit 4484387722,
 // 4859568738, 4871738014). The zone named in any case.
@@ -371,6 +371,7 @@ func TestTheWordIsRefused(t *testing.T) {
 		{"no transition here", func(r *leaverRig) string { return "nowhere.example." }},
 		{"no transition here", func(r *leaverRig) string { r.run(); return r.zone }},
 		{"no removal's step watches", func(r *leaverRig) string { r.confirmed = false; toNSWatch(r); return r.zone }},
+		{"no removal's step watches", func(r *leaverRig) string { r.unread(); r.turn(time.Now()); return r.zone }},
 		{"no removal's step watches", func(r *leaverRig) string { r.next(); r.next(); r.partsTake(); r.turn(time.Now()); return r.zone }},
 		{"no removal's step watches", func(r *leaverRig) string { r.next(); return r.zone }},
 		{"no removal's step watches", func(r *leaverRig) string { r.next(); r.next(); r.toNSGone(); return r.zone }},

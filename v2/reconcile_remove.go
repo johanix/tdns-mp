@@ -894,6 +894,14 @@ func (conf *Config) warnParentRefusal(in reconcileInputs) {
 	}
 }
 
+// lastTaken is the key of the step taken last, "" with none.
+func (in reconcileInputs) lastTaken() string {
+	if n := len(in.step.Taken); in.hasStep && n > 0 {
+		return in.step.Taken[n-1]
+	}
+	return ""
+}
+
 // parentWatch: the step held is a removal's NS or DS step whose wait has come to
 // the parent, with no word given for it, and the parent not read or still
 // serving what leaves. The wait has come there once it has asked the step's sync
@@ -901,9 +909,7 @@ func (conf *Config) warnParentRefusal(in reconcileInputs) {
 // It reads the store's step and the book, and starts no look. step is its key, id
 // its provider.
 func (conf *Config) parentWatch(in reconcileInputs) (step, id string, read, ok bool) {
-	if n := len(in.step.Taken); in.hasStep && n > 0 {
-		step = in.step.Taken[n-1]
-	}
+	step = in.lastTaken()
 	label, part, _ := removalKeyParts(step)
 	i := slices.IndexFunc(in.removals, func(r Removal) bool { return r.Label == label })
 	if part != "ns" && part != "ds" || i < 0 {
@@ -963,7 +969,7 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 	b.turn.Lock()
 	defer b.turn.Unlock()
 	in, ok := conf.InternalMp.Instructions.reconcileInputs(zone)
-	if !ok || !in.enforced || !in.reconciling || !in.hasStep || len(in.step.Taken) == 0 || conf.MpConfig() == nil {
+	if !ok || !in.enforced || !in.reconciling || conf.MpConfig() == nil {
 		return "", fmt.Errorf("zone %s: no transition here", zone)
 	}
 	_, voters, _ := participantsOf(in.active.Reading)
@@ -974,7 +980,7 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 	if lone {
 		hold = 0
 	}
-	last := in.step.Taken[len(in.step.Taken)-1]
+	last := in.lastTaken()
 	if at, ok := conf.wordAt(in.name, last, in.active.SerialDigest); ok {
 		return fmt.Sprintf("Zone %s: the word for step %q was given at %s; its TTLs count from then, and it ends at a look at the parent after them", in.name, last, removalTime(at)), nil
 	}
