@@ -302,9 +302,8 @@ while resolvers are still sent to it. A step goes on when the
 parent is changed, by the leader's sync or by hand.
 
 When the parent refuses the zone's SIG(0) key, no UPDATE
-goes until the parent takes the key. A parent that takes a
-NOTIFY is told by it meanwhile, since a NOTIFY needs no key.
-The status says that the parent refuses the key, and after
+goes until the parent takes the key. The status says that the
+parent refuses the key, and after
 `multi-provider.transitions.leaving-timeout` the leader's
 log says so once an hour.
 

@@ -5,7 +5,6 @@ package tdnsmp
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -43,10 +42,6 @@ import (
 // The held sync is owed, and asked for when the hold ends: when the last
 // poll of the zone's key ends (keyPollEnded), when the key is retired to one,
 // and from the 30 s ticker (retestKeyHolds).
-//
-// Every hold is for the UPDATE, which stays owed until the hold ends. A NOTIFY
-// needs no key, so a parent that takes one is told by it meanwhile, alone
-// (sendDelegationSync, decision 110).
 
 // trustWord is a key the parent said it trusts, and the lead that heard it.
 type trustWord struct {
@@ -707,26 +702,17 @@ func (conf *Config) zoneKeyLine(ctx context.Context, zone ZoneName) string {
 // bootstrapped: it marks the sync owed for the key, logs why (when the reason
 // is new, and then once an hour), and reports that nothing is to be sent. The
 // syncher calls it after the hold for the catch-up, in both arms; the
-// explicit arm answers its caller at once. Never waits. For a parent that takes a
-// NOTIFY the sync passes, and what it finds is owed at the send.
+// explicit arm answers its caller at once. Never waits.
 func (conf *Config) holdForZoneKey(ctx context.Context, ds tdns.DelegationSyncRequest) (held bool, why string) {
 	if !mpLeaderSync(conf, ds) {
 		return false, ""
 	}
 	zone := ZoneName(ds.ZoneName)
-	if why = conf.syncKeyHold(ctx, zone); why == "" {
-		return false, ""
+	uses, why := conf.keyHold(ctx, zone)
+	if uses && why == "" && !conf.signingKeyCached(zone) {
+		why = "signing key differs"
 	}
-	off, _ := conf.parentOfferOf(ctx, ds.ZoneData, conf.zoneKeyDB(zone)) // not read: held, as with no NOTIFY
-	// the look asks the parent, and the hold can end during it: a release
-	// then finds nothing owed, so the hold is read again before owing
-	if why = conf.syncKeyHold(ctx, zone); why == "" {
-		return false, ""
-	}
-	if off.notify != nil {
-		// this sync is the one owed; with the mark left, one whose analysis
-		// fails would wait for the key, not for the parent
-		conf.InternalMp.CatchUp.releaseKeyOwed(zone)
+	if why == "" {
 		return false, ""
 	}
 	conf.oweSyncForKey(zone)
@@ -759,46 +745,6 @@ func (conf *Config) oweSyncForKey(zone ZoneName) {
 	defer b.mu.Unlock()
 	b.init()
 	b.owed[canonZone(zone)] = true
-}
-
-// syncKeyHold says why an UPDATE of the leader's waits for the zone's key, or
-// "". Called on the syncher's goroutine only (signingKeyCached).
-func (conf *Config) syncKeyHold(ctx context.Context, zone ZoneName) string {
-	uses, why := conf.keyHold(ctx, zone)
-	if uses && why == "" && !conf.signingKeyCached(zone) {
-		why = "signing key differs"
-	}
-	return why
-}
-
-// sendDelegationSync is tdns's walk of the schemes, unless the zone's key holds
-// the UPDATE, which the walk would sign first (a BADKEY bootstraps the key).
-// The UPDATE is then owed for the key, and asked when the hold ends. Meanwhile a
-// NOTIFY goes, alone, to a parent that takes one. With none nothing goes, which
-// is no failed sync (syncOwedForKey).
-func (conf *Config) sendDelegationSync(ctx context.Context, kdb *tdns.KeyDB, notifyq chan tdns.NotifyRequest, ds tdns.DelegationSyncRequest,
-	syncstate tdns.DelegationSyncStatus, imr *tdns.Imr) (string, uint8, tdns.UpdateResult, error) {
-	var held error
-	if !syncstate.InSync && mpLeaderSync(conf, ds) {
-		if why := conf.syncKeyHold(ctx, ZoneName(ds.ZoneName)); why != "" {
-			conf.oweSyncForKey(ZoneName(ds.ZoneName))
-			held = syncOwedForKey{errors.New(why)}
-		} else {
-			held = conf.trustBeforeSigning(ctx, ds) // owes it too
-		}
-	}
-	if held == nil {
-		return ds.ZoneData.SyncZoneDelegation(ctx, kdb, notifyq, syncstate, imr)
-	}
-	off, _ := conf.parentOfferOf(ctx, ds.ZoneData, kdb)
-	if off.notify == nil {
-		return "", 0, tdns.UpdateResult{}, held
-	}
-	if conf.InternalMp.keyLogs.due("notify past " + ds.ZoneName) {
-		lgAgent.Info("an UPDATE waits for the zone's SIG(0) key; a NOTIFY, which needs no key, goes meanwhile", "zone", ds.ZoneName, "reason", held)
-	}
-	msg, rcode, err := ds.ZoneData.SyncZoneDelegationViaNotify(ctx, kdb, notifyq, syncstate, off.notify)
-	return msg, rcode, tdns.UpdateResult{}, err
 }
 
 // parentRefusesKey: the parent's last word on the zone's key this agent holds
