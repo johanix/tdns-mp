@@ -244,17 +244,19 @@ func offering(conf *Config, port uint16) *atomic.Int32 {
 }
 
 // While the key holds an UPDATE, the sync goes by what the parent offers
-// (CodeRabbit 4830362998). A NOTIFY target: the sync goes, by NOTIFY alone,
-// nothing owed. Read with none: owed for the key, released at the hold's end.
-// Not read: owed plainly, asked again by the ticker, by NOTIFY once the parent
-// gives a target. A parent that takes both, from tdns's own plan, with UPDATE
-// preferred: the NOTIFY goes alone.
+// (CodeRabbit 4830362998). A NOTIFY target: by NOTIFY alone, nothing owed. Read
+// with none: owed for the key, released at the hold's end. Not read, also after
+// a look that read none: owed plainly, asked by the ticker. A parent that takes
+// both, by tdns's own plan, with UPDATE preferred: the NOTIFY goes alone.
 func TestASyncTheKeyHoldsGoesByWhatTheParentOffers(t *testing.T) {
 	for _, mode := range []int32{1, 0, -1} {
 		r := newKeyHoldRig(t, fmt.Sprintf("o%d.offers.example.", mode+1))
 		offers := offering(r.conf, r.parent.port)
-		offers.Store(mode)
 		tdns.UpdateParentState(r.mpzd.KeyDB, string(r.zone), r.key.keyid, edns0.KeyStateRefused)
+		if mode == -1 {
+			r.explicit(t) // a look before it read none
+		}
+		offers.Store(mode)
 		got := r.explicit(t)
 		if held := strings.Contains(got.Msg, "waits for the zone's SIG(0) key"); held != (mode != 1) || r.keyOwed() != (mode == 0) || r.owed() != (mode != 1) {
 			t.Fatalf("offer %d: held %v (%q), owed for the key %v, owed %v", mode, held, got.Msg, r.keyOwed(), r.owed())

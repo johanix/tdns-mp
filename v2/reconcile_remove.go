@@ -877,7 +877,7 @@ func (conf *Config) parentRefusalNote(zone string, read bool) string {
 	}
 	waysOn := ""
 	if read {
-		waysOn = ": it must move by another route, or the leader's operator gives the word (agent parentsync go-on), and the step then ends at a look at the parent after the TTLs"
+		waysOn = ": it must move by another route (a NOTIFY goes, if it takes one), or the leader's operator gives the word (agent parentsync go-on), and the step then ends at a look at the parent after the TTLs"
 	}
 	return fmt.Sprintf(" (the parent refuses the zone's SIG(0) key %d (%s), so no UPDATE goes%s)", keyid, state, waysOn)
 }

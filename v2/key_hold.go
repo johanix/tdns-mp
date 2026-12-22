@@ -769,6 +769,7 @@ func (conf *Config) syncKeyHold(ctx context.Context, zone ZoneName) string {
 func (conf *Config) keyHeldSend(zone ZoneName, why string, off parentOffer, offErr error) (*tdns.DsyncTarget, error) {
 	switch {
 	case offErr != nil:
+		conf.InternalMp.CatchUp.releaseKeyOwed(zone) // an earlier look may have read none
 		conf.InternalMp.CatchUp.owe(zone)
 		return nil, syncOwedForKey{fmt.Errorf("%s; what the parent offers could not be read, so the sync is owed and asked again: %w", why, offErr)}
 	case off.notify == nil:
