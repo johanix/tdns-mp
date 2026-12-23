@@ -204,6 +204,23 @@ func TestTheUpdateGoesAtTheHoldsEndInAFrozenZone(t *testing.T) {
 	waitUntil(t, "no UPDATE at the hold's end\n"+h.log.String(), func() bool { return h.parent.updatesSeen() > 0 })
 }
 
+// The same with a propagation wait: the hold that awaited the CSYNC becomes one
+// with an end, though the difference is the same (CodeRabbit 5031488009).
+func TestAHoldThatAwaitedACsyncEndsInAFreeze(t *testing.T) {
+	h, _ := newBothRig(t, "wait.refused.example.", repeat(time.Hour, 4)...)
+	h.propagation(300 * time.Millisecond)
+	h.caughtUp()
+	h.inventory(h.ksk)
+	h.owedForKey(t, "in step")
+	h.parent.holdsDS()
+	h.parent.holdsNS("ns1."+h.mpzd.ZoneName, h.oldNS)
+	h.ask()
+	h.logged(t, 1, `msg="a NOTIFY to the parent waits for the providers' confirmations of the zone's CSYNC"`)
+	freezeServed(t, h.conf, h.mpzd)
+	h.ask()
+	h.notified(t, "the DS, after the wait", dns.TypeCDS)
+}
+
 // A sync that passes the gate is owed before the parent is compared: a DS query
 // that gets no answer reads as in step (tdns), and the change must not be
 // forgotten.

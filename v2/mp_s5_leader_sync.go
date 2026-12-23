@@ -570,8 +570,9 @@ func (conf *Config) delegationSyncNotifiedWith(ctx context.Context, zone string,
 		// difference as the one the hold is for brings no change (an
 		// election, an operator's request), and the hold ends when it was
 		// going to: a wait that every such sync started anew would never
-		// end where they come more often than the wait is long.
-		restart := ch.hold == nil || ch.hold.diff != sent.diff
+		// end where they come more often than the wait is long. A hold that
+		// awaits a CSYNC has no wait of its own yet: it starts here.
+		restart := ch.hold == nil || ch.hold.awaiting || ch.hold.diff != sent.diff
 		ch.hold = &delegationNotifyHold{notifies: leave, diff: sent.diff, retimed: retimed}
 		if !restart {
 			c.mu.Unlock()
