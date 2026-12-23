@@ -20,6 +20,7 @@ import (
 // A leader sync this agent stopped on purpose, at the thaw's turn, when the
 // group's leader is invalidated, or because another agent took the lead, is
 // logged at WARN: the end of the freeze, or the new leader, sends it again.
+// So is one held for the zone's key right before the send, which is owed.
 // Every other failure stays an ERROR: the parent's refusals ran out, a
 // timeout, a network error, a cancel that is not this agent's. The errors
 // have the shapes tdns returns (its UPDATE retry loop, its exchange, its
@@ -48,6 +49,11 @@ func TestASyncStoppedOnPurposeIsAWarnAndAFailureAnError(t *testing.T) {
 		{"the group's leader invalidated, in the UPDATE's retries", stopped(invalidated, cancelledRetry), true},
 		{"the lead lost, mid-exchange", stopped(leadLost{}, cancelledExchange), true},
 		{"the lead lost, in the UPDATE's retries", stopped(leadLost{}, cancelledRetry), true},
+
+		// trustBeforeSigning's two: no cancel ended them
+		{"owed for the key, the parent does not trust it", syncOwedForKey{errors.New("the parent does not trust key 4711 now")}, true},
+		{"owed for the key, the inquiry timed out", syncOwedForKey{fmt.Errorf("the parent's KeyState could not be asked (%w)", context.DeadlineExceeded)}, true},
+		{"owed for the key, the lead lost after", stopped(leadLost{}, syncOwedForKey{errors.New("the parent does not trust key 4711 now")}), true},
 
 		{"the parent refused to the end, the thaw's cancel came after", stopped(thaw, walk(refused)), false},
 		{"a timeout, the lead lost after", stopped(leadLost{}, walk(fmt.Errorf("UPDATE timed out: %w", context.DeadlineExceeded))), false},
@@ -80,6 +86,38 @@ func TestASyncStoppedOnPurposeIsAWarnAndAFailureAnError(t *testing.T) {
 				t.Errorf("a failed sync, want the ERROR:\n%s", l)
 			}
 		})
+	}
+}
+
+// A sync held for the zone's key right before the send, owed and not failed
+// (trustBeforeSigning), is one WARN and no ERROR in both of the syncher's
+// arms: the explicit sync's, and a refresh's.
+func TestASyncOwedForTheKeyIsAWarnInBothArms(t *testing.T) {
+	const (
+		stopped = "DelegationSyncher: the sync with the parent was stopped on purpose, not failed"
+		failed  = "DelegationSyncher: error from SyncZoneDelegation"
+	)
+	r := newSeveralRig(t, "level.owed.example.")
+	if _, sent := r.explicitSync(t); !sent {
+		t.Fatal("no UPDATE went out while the parent answered")
+	}
+	r.parent.mu.Lock()
+	r.parent.stateErr = errors.New("the parent does not answer")
+	r.parent.mu.Unlock()
+	logs := zonesLog(t)
+
+	if got, sent := r.explicitSync(t); sent || !strings.Contains(got, "could not be asked") {
+		t.Fatalf("the explicit sync was not held for the key at the send: sent %v, %q", sent, got)
+	}
+	waitLines(t, logs, "WARN", stopped, 1)
+
+	r.q <- tdns.DelegationSyncRequest{Command: "SYNC-DELEGATION", ZoneName: string(r.zone), ZoneData: r.mpzd.ZoneData,
+		SyncStatus: tdns.DelegationSyncStatus{ZoneName: string(r.zone)}}
+	waitUntil(t, "the refresh's sync logged no outcome", func() bool {
+		return logLines(t, logs, "WARN", stopped)+logLines(t, logs, "ERROR", failed) >= 2
+	})
+	if warns, errs := logLines(t, logs, "WARN", stopped), logLines(t, logs, "ERROR", ""); warns != 2 || errs != 0 {
+		t.Errorf("%d WARN and %d ERROR lines for the two owed syncs, want 2 and 0\n%s", warns, errs, logs)
 	}
 }
 

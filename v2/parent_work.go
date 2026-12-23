@@ -45,16 +45,22 @@ func (r delegationRun) stop(cause error) {
 }
 
 // syncStoppedOnPurpose says whether err, from a leader sync, is that sync
-// stopped on purpose by this agent, and why. Both must hold: its run was
-// cancelled with a cause of this agent's (cancelParentWork at the thaw's
-// turn or when the group's leader is invalidated; a lost lead), which
-// syncDelegation puts on the error, and what ended the sync is that cancel
-// (context.Canceled: tdns's UPDATE retry loop, or its exchange, stopped on
-// it). Nothing is lost: the end of the freeze, or the new leader, sends the
-// sync again. A sync that ended on its own is no stop, even when its run
-// was cancelled after: the parent's refusals ran out, a timeout, a network
-// error. Nor is a cancel that is not this agent's, a shutdown.
+// stopped on purpose by this agent, and why. One held for the zone's key
+// right before the send is (syncOwedForKey): it is owed, and asked for when
+// the hold ends. For any other, both must hold: its run was cancelled with a
+// cause of this agent's (cancelParentWork at the thaw's turn or when the
+// group's leader is invalidated; a lost lead), which syncDelegation puts on
+// the error, and what ended the sync is that cancel (context.Canceled:
+// tdns's UPDATE retry loop, or its exchange, stopped on it). Nothing is
+// lost: the end of the freeze, or the new leader, sends the sync again. A
+// sync that ended on its own is no stop, even when its run was cancelled
+// after: the parent's refusals ran out, a timeout, a network error. Nor is a
+// cancel that is not this agent's, a shutdown.
 func syncStoppedOnPurpose(err error) (why string, stopped bool) {
+	var owed syncOwedForKey
+	if errors.As(err, &owed) {
+		return "it is owed, held for the zone's SIG(0) key", true
+	}
 	if !errors.Is(err, context.Canceled) {
 		return "", false
 	}
