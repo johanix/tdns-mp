@@ -1164,7 +1164,8 @@ func (t *catchUpTracker) releaseKeyOwed(zone ZoneName) bool {
 	return true
 }
 
-// oweForFreeze marks the zone's sync owed, held while the zone is frozen.
+// oweForFreeze marks the zone's sync owed, held while the zone is frozen. It can
+// come late, as a NOTIFY that waited leaves (heldForFreeze).
 func (t *catchUpTracker) oweForFreeze(zone ZoneName) {
 	if t == nil {
 		return
@@ -1172,10 +1173,14 @@ func (t *catchUpTracker) oweForFreeze(zone ZoneName) {
 	zone = ZoneName(dns.Fqdn(string(zone)))
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.owed[zone] == nil {
-		t.owed[zone] = &owedSync{}
+	o := t.owed[zone]
+	if o == nil {
+		o = &owedSync{}
+		t.owed[zone] = o
+	} else if !o.key && !o.frozen {
+		return // owed for another reason, so asked anyway, and marked then
 	}
-	t.owed[zone].frozen = true
+	o.frozen = true
 }
 
 // releaseFreezeOwed takes the freeze off the zone's owed mark, and reports

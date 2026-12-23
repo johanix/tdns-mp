@@ -170,8 +170,11 @@ func TestASyncOwedForAnotherReasonDoesNotWaitForTheKey(t *testing.T) {
 		tr.oweForKey(zone)
 		tr.oweForFreeze(zone)
 		owe(tr)
-		if owed, _ := tr.owedState(zone); !owed || tr.owedForKey(zone) || tr.freezeOwed(zone) {
-			t.Errorf("%s: owed %v, for the key %v, for the freeze %v; want owed alone", reason, owed, tr.owedForKey(zone), tr.freezeOwed(zone))
+		for _, after := range []string{"", ", then a late mark of the freeze"} {
+			if owed, _ := tr.owedState(zone); !owed || tr.owedForKey(zone) || tr.freezeOwed(zone) {
+				t.Errorf("%s%s: owed %v, for the key %v, for the freeze %v; want owed alone", reason, after, owed, tr.owedForKey(zone), tr.freezeOwed(zone))
+			}
+			tr.oweForFreeze(zone) // a NOTIFY that waited leaves only now
 		}
 	}
 }
