@@ -382,6 +382,13 @@ func TestTheWordIsRefused(t *testing.T) {
 			r.conf.removalNSWait(r.zone, "n", roleN, true, sd(r.v))
 			return r.zone
 		}},
+		{"no removal's step watches", func(r *leaverRig) string { // the DS step of 43, after that of 42 watched
+			r.toDSStep()
+			r.thawsTo(removalAt(t, 43, "agent", "a,b", "a"))
+			r.next()
+			r.next()
+			return r.zone
+		}},
 		{"no removal's step watches", func(r *leaverRig) string { r.next(); return r.zone }},
 		{"no removal's step watches", func(r *leaverRig) string { r.next(); r.next(); r.toNSGone(); return r.zone }},
 		{"no removal's step watches", func(r *leaverRig) string { r.toDSStep(); r.toDSGone(); return r.zone }},
