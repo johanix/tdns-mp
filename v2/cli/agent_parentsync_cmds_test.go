@@ -230,6 +230,11 @@ func TestParentSyncSubcommandsPostWhatTheAgentSwitchesOn(t *testing.T) {
 	}
 	wantLines(t, "bootstrap", out,
 		fmt.Sprintf("Bootstrap triggered for zone %s (keyid %d), running async", zone, keyid))
+
+	// No transition here: the word past the parent is refused.
+	if out, err := run("go-on", "-z", zone); err == nil || !strings.Contains(err.Error(), "no transition here") {
+		t.Errorf("go-on with no transition: error %v, output %q; want the handler's refusal", err, out)
+	}
 }
 
 // The status command prints what the agent's handler reports of the zone:

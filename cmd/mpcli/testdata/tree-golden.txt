@@ -2398,6 +2398,35 @@ inherited: |
   -v, --verbose         verbose output
   -z, --zone string     zone name
 
+=== tdns-mpcli agent parentsync go-on
+use: go-on
+short: Go on with a removal past a parent that does not move (the leader only)
+long: |
+  Go on with the step of a provider's removal that waits until the parent no
+  longer names the provider's nameservers, or no longer serves its DS, though the
+  parent still does. Use it when nothing will move the parent, for example one
+  that refuses the zone's SIG(0) key and takes no NOTIFY. "parentsync status"
+  shows what it waits for.
+  
+  The step's TTLs count from now. After them the leader looks at the parent, and
+  the step ends whatever it still holds; while the parent cannot be read, the step
+  waits. The leaving provider's status says what the parent still names.
+  
+  Refused unless this agent leads the zone's transition, a removal's step there
+  watches the parent, and the parent has been read. The word is in memory only:
+  after a restart or a change of lead, give it again if the step still waits.
+  
+  Example:
+    tdns-mpcli agent parentsync go-on --zone example.com.
+inherited: |
+      --config string   config file (default is $TDNS_MPCLI_CONFIG, then /etc/tdns/tdns-mpcli.yaml)
+  -d, --debug           debug output
+  -H, --headers         show headers
+  -Z, --pzone string    parent zone name
+      --tcp             reach daemons over TCP even where their local admin socket can be used
+  -v, --verbose         verbose output
+  -z, --zone string     zone name
+
 === tdns-mpcli agent parentsync inquire
 use: inquire
 short: Ask the parent for the state of the zone's SIG(0) key

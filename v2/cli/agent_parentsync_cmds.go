@@ -32,7 +32,7 @@ which agent leads it among the zone's providers, and where the parent stands
 on the SIG(0) key that signs the UPDATEs. All take the zone with --zone.`,
 	}
 	c.AddCommand(newAgentParentSyncStatusCmd(kind), newAgentParentSyncElectionCmd(kind),
-		newAgentParentSyncInquireCmd(kind), newAgentParentSyncBootstrapCmd(kind))
+		newAgentParentSyncInquireCmd(kind), newAgentParentSyncBootstrapCmd(kind), newAgentParentSyncGoOnCmd(kind))
 	// A refusal from the agent comes back from the leaf as an error. The
 	// caller of Execute prints it, once, and it is no reason to print the
 	// usage.
@@ -189,6 +189,38 @@ Example:
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			amr, err := sendAgentParentSyncCmd(cmd, "parentsync-bootstrap")
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), amr.Msg)
+			return nil
+		},
+	}
+}
+
+func newAgentParentSyncGoOnCmd(kind string) *cobra.Command {
+	return &cobra.Command{
+		Use:   "go-on",
+		Short: "Go on with a removal past a parent that does not move (the leader only)",
+		Long: `Go on with the step of a provider's removal that waits until the parent no
+longer names the provider's nameservers, or no longer serves its DS, though the
+parent still does. Use it when nothing will move the parent, for example one
+that refuses the zone's SIG(0) key and takes no NOTIFY. "parentsync status"
+shows what it waits for.
+
+The step's TTLs count from now. After them the leader looks at the parent, and
+the step ends whatever it still holds; while the parent cannot be read, the step
+waits. The leaving provider's status says what the parent still names.
+
+Refused unless this agent leads the zone's transition, a removal's step there
+watches the parent, and the parent has been read. The word is in memory only:
+after a restart or a change of lead, give it again if the step still waits.
+
+Example:
+  tdns-mpcli agent parentsync go-on --zone example.com.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			amr, err := sendAgentParentSyncCmd(cmd, "parentsync-go-on")
 			if err != nil {
 				return err
 			}

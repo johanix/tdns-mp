@@ -747,6 +747,23 @@ func (conf *Config) oweSyncForKey(zone ZoneName) {
 	b.owed[canonZone(zone)] = true
 }
 
+// parentRefusesKey: the parent's last word on the zone's key this agent holds
+// is a refusal; with several KEYs at the apex, on its one active key, the one
+// the parent is asked about (severalKEYsHold). It reads the keystore only.
+func (conf *Config) parentRefusesKey(zone ZoneName) (uint16, string, bool) {
+	var zk *zoneKey
+	if kdb := conf.zoneKeyDB(zone); kdb != nil {
+		zk, _ = readZoneKey(kdb, zone)
+	}
+	if zk != nil && zk.several() && len(zk.active) == 1 {
+		zk.held = &zk.active[0]
+	}
+	if zk == nil || zk.held == nil || zk.held.parentState != edns0.KeyStateRefused && zk.held.parentState != edns0.KeyStateInvalid {
+		return 0, "", false
+	}
+	return zk.held.keyid, edns0.KeyStateToString(zk.held.parentState), true
+}
+
 // signingKeyCached: the key tdns signs the zone's UPDATE with, read through
 // its cache as tdns reads it (GetSig0Keys), is the zone's only active key. A
 // cache that still holds a retired key (tdns #943) is cleared once, and read

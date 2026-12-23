@@ -269,6 +269,14 @@ When the last step is done, charlie's
 `safe to remove`. Charlie's operator, not the software,
 then takes the zone out of service.
 
+If the removal went on past a parent that does not move
+(4.7), the status says `safe to remove, though the parent
+still names ns1.charlie.example.`: resolvers are still sent
+there. When the parent stops naming it after that, its NS TTL
+still has to pass before the zone can be taken out of
+service. Until charlie's agent has read the parent, the
+status says that this is not known yet. Ask it again.
+
 If charlie's agent was running and stopped answering, or
 was stopped, it is excused after
 `multi-provider.transitions.leaving-timeout`, with a log
@@ -287,6 +295,36 @@ needs `nsmgmt="agent"` and the origin in `servers=`;
 DNSKEY and CDS the origin in `signers=`; KEY and CSYNC
 are the leader's. No purge by hand is needed after a
 removal.
+
+### 4.7 A parent that does not move
+
+The steps that watch the parent (4.2, and item 2 of 4.4)
+have no time-out: charlie would be told `safe to remove`
+while resolvers are still sent to it. A step goes on when the
+parent is changed, by the leader's sync or by hand.
+
+When the parent refuses the zone's SIG(0) key, no UPDATE
+goes until the parent takes the key. The status says that the
+parent refuses the key, and after
+`multi-provider.transitions.leaving-timeout` the leader's
+log says so once an hour.
+
+When nothing will move the parent, the operator of the
+zone's leader can go on past it:
+
+```
+tdns-mpcli agent parentsync go-on --zone example.com.
+```
+
+The step's TTLs count from then. The step ends when the
+leader looks at the parent after them, whatever the parent
+still holds. The command is refused at an agent that does
+not lead, while no step watches the parent (a step first
+waits for the providers that stay to take it), and until the
+leader has read the parent. It never passes a parent that
+cannot be read: something else is wrong then, at the parent
+or on the way to it. After a restart or a change of leader,
+give the command again if the step still waits.
 
 ## 5. Changing a Provider's Role
 

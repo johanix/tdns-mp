@@ -215,11 +215,14 @@ Role-specific commands include:
 - **`agent peer resync`** — push/pull resync against
   peers and combiner.
 - **`agent parentsync status / election / inquire /
-  bootstrap`** — a zone's delegation sync towards the
-  parent, as this agent sees it: show the leader and the
+  bootstrap / go-on`** — a zone's delegation sync towards
+  the parent, as this agent sees it: show the leader and the
   SIG(0) key, start a leader election, ask the parent for
   the state of the key, bootstrap the key with the parent
-  (leader only). `election` and `bootstrap` change state;
+  (leader only), go on with a provider's removal past a
+  parent that does not move (leader only; see
+  [Changing the Set of Providers](provider-changes.md),
+  4.7). `election`, `bootstrap` and `go-on` change state;
   `-h` on each says what it refuses.
 - **`combiner zone edits list / approve / reject /
   clear / reapply / purge`** — combiner contribution

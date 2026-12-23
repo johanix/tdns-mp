@@ -126,7 +126,7 @@ func (r *leaverRig) tellsNS(id string, names ...string) {
 		id: {Identity: id, Timestamp: time.Now(), Epoch: 1, Seq: r.seq, Crypto: true, Nameservers: names, Instr: map[string]InstrStamp{}}}}, id, "DNS")
 }
 
-// aged moves every wait's start back by d.
+// aged moves every wait's start and the last look back by d.
 func (r *leaverRig) aged(d time.Duration) {
 	rb := &r.conf.InternalMp.reconciles
 	rb.mu.Lock()
@@ -134,6 +134,12 @@ func (r *leaverRig) aged(d time.Duration) {
 	zr := rb.zone(canonicalName(r.zone))
 	for k, at := range zr.since {
 		zr.since[k] = at.Add(-d)
+	}
+	if zr.word != nil {
+		zr.word.at = zr.word.at.Add(-d)
+	}
+	if !zr.parent.at.IsZero() {
+		zr.parent.at, zr.lookedAt = zr.parent.at.Add(-d), zr.lookedAt.Add(-d)
 	}
 }
 
@@ -1488,6 +1494,7 @@ func TestTheLeavingProviderIsToldSafeToRemove(t *testing.T) {
 	mp := r.conf.MpConfig()
 	id := mp.Identity
 	mp.Identity = roleN
+	mp.Local.Nameservers = []string{"ns1.n.example."}
 	defer func() { mp.Identity = id }()
 	if !r.conf.safeToRemove(r.zone) {
 		t.Fatal("n is not told safe to remove")
@@ -1593,6 +1600,7 @@ func TestALeaverOutOfWordOfDoneFollowsTheThawThatTakesItsRecord(t *testing.T) {
 	mp := n.conf.MpConfig()
 	id := mp.Identity
 	mp.Identity = roleN
+	mp.Local.Nameservers = []string{"ns1.n.example."}
 	defer func() { mp.Identity = id }()
 	n.holdUnjudged(n43, time.Now())
 

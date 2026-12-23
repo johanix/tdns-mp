@@ -631,6 +631,7 @@ func (conf *Config) know(zone string, sd SerialDigest, th *Thaw, reconciling boo
 	}
 	lg.Info("the zone's active instructions are known", "zone", zone, "serial", sd.Serial, "from", from, "by", by)
 	conf.InternalMp.thaws.restartWaitDone(zone)
+	conf.InternalMp.reconciles.forget(canonicalName(zone)) // as activate does, from rest
 	conf.InternalMp.CatchUp.activeChanged(ZoneName(zone))
 	if mpzd, ok := Zones.Get(zone); ok && mpzd != nil && mpzd.Ready {
 		after := s.activeReading(zone)
