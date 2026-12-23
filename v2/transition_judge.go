@@ -76,6 +76,10 @@ const (
 // kind adds it here; the judge reads no config. A server that moves into
 // signers= is none of these: it is refused by decision, whatever is built
 // (RefusedServerToSigner).
+//
+// kindRolesTaken is built here (S17b) but not yet in builtKinds: a removal's DS
+// step reads the parent as design 3.9 says only with the every-server,
+// validated look that comes later in S17b (#373), which adds it.
 const (
 	builtKinds   changeKind = kindServerRole | kindSignerRole | kindNSmgmt
 	carriedKinds changeKind = kindRolesTaken | kindServerRole | kindSignerRole | kindNSmgmt | kindParentSync | kindPubkey
