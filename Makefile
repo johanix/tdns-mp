@@ -55,16 +55,17 @@ bump-johanix-deps:
 # Run the Go test suite (transport-boundary harness + SDE/API regression
 # tests), and tdns-mpcli's own (its command tree, the daemon each tree
 # reaches, its root). GOROOT is taken from the environment, as with the
-# build.
+# build. The v2 package alone takes 8 to 10 minutes, and go test's default
+# limit per package is 10, so both v2 targets set their own.
 test: check
-	cd v2 && CGO_ENABLED=1 go test -cover ./...
+	cd v2 && CGO_ENABLED=1 go test -timeout 30m -cover ./...
 	$(MAKE) -C cmd/mpcli version
 	cd cmd/mpcli && CGO_ENABLED=1 go test ./...
 
 # Same, with the race detector. Slower, but catches concurrency
 # regressions in the engines/handlers.
 test-race: check
-	cd v2 && CGO_ENABLED=1 go test -race ./...
+	cd v2 && CGO_ENABLED=1 go test -timeout 30m -race ./...
 
 # check-no-mutators is tdns's gate over this tree: no direct write into a
 # zone's owner store outside the staging API. The served zone is a projection
