@@ -490,6 +490,7 @@ type zoneReconcile struct {
 	withdrawn map[string]bool      // by provider and type: the data engine says it is done
 	stepSync  bool                 // the step held asks the leader's sync (syncCauseFor)
 	syncAt    time.Time
+	watched   watchedStep // the step whose wait came to the parent last (watchSaid)
 	word      *parentWord // the leader's operator's word past the parent (goOnPastParent)
 }
 

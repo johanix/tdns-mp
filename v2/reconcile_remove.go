@@ -695,7 +695,7 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 	}
 	seen, ok := conf.parentNow(zone)
 	if !ok {
-		return conf.watchSaid(zone, id, "2 (its NS)", "a removal's NS step", "until the parent's NS RRset is known", false)
+		return conf.watchSaid(zone, id, watchedStep{removalKey(label, "ns"), in}, "until the parent's NS RRset is known", false)
 	}
 	rb := &conf.InternalMp.reconciles
 	key := canonicalName(zone)
@@ -713,7 +713,7 @@ func (conf *Config) removalNSWait(zone, label, id string, agentNS bool, in Seria
 		if !agentNS && slices.ContainsFunc(named, func(n string) bool { return slices.Contains(zoneNames, canonicalName(n)) }) {
 			text += " (the owner's NS RRset still names it)"
 		}
-		return conf.watchSaid(zone, id, "2 (its NS)", "a removal's NS step", text, true)
+		return conf.watchSaid(zone, id, watchedStep{removalKey(label, "ns"), in}, text, true)
 	}
 	delay, largest := conf.delegationNotifyWait(zone)
 	since := word
@@ -748,7 +748,7 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	}
 	seen, ok := conf.parentNow(zone)
 	if !ok {
-		return conf.watchSaid(zone, id, "3 (its DS)", "a removal's DS step", "until the parent's DS RRset is known", false)
+		return conf.watchSaid(zone, id, watchedStep{removalKey(label, "ds"), in}, "until the parent's DS RRset is known", false)
 	}
 	rb := &conf.InternalMp.reconciles
 	key := canonicalName(zone)
@@ -756,7 +756,7 @@ func (conf *Config) removalDSWait(zone, label, id string, in SerialDigest) strin
 	word, worded := conf.wordAt(zone, removalKey(label, "ds"), in)
 	if !worded && !dsLeft(conf, zone, seen) {
 		rb.forgetWait(key, wait)
-		return conf.watchSaid(zone, id, "3 (its DS)", "a removal's DS step", "until the parent no longer serves its DS", true)
+		return conf.watchSaid(zone, id, watchedStep{removalKey(label, "ds"), in}, "until the parent no longer serves its DS", true)
 	}
 	ttl := removalTTLUnknown
 	if seen.dsTTL != 0 {
@@ -849,9 +849,25 @@ func removalTime(t time.Time) string { return t.UTC().Format("2006-01-02 15:04")
 
 // --- A parent that does not move (decision 110) ---
 
-// watchSaid is every watch's end: it asks the step's sync, logs text once, and
-// says whether the parent, read or not, refuses the key.
-func (conf *Config) watchSaid(zone, id, step, why, text string, read bool) string {
+// watchedStep is a removal's step in the transition of. A status read that is
+// late can note a step already passed, so the note names its step.
+type watchedStep struct {
+	step string
+	of   SerialDigest
+}
+
+// watchSaid is every watch's end: it notes the step w as one that watches the
+// parent, asks its sync, logs text once, and says whether the parent, read or
+// not, refuses the key.
+func (conf *Config) watchSaid(zone, id string, w watchedStep, text string, read bool) string {
+	step, why := "2 (its NS)", "a removal's NS step"
+	if _, part, _ := removalKeyParts(w.step); part == "ds" {
+		step, why = "3 (its DS)", "a removal's DS step"
+	}
+	rb := &conf.InternalMp.reconciles
+	rb.mu.Lock()
+	rb.zone(canonicalName(zone)).watched = w
+	rb.mu.Unlock()
 	conf.askStepSync(zone, why)
 	return removalWaitSaid(conf, zone, id, step, text+conf.parentRefusalNote(zone, read))
 }
@@ -904,7 +920,7 @@ func (in reconcileInputs) lastTaken() string {
 
 // parentWatch: the step held is a removal's NS or DS step whose wait has come to
 // the parent, with no word given for it, and the parent not read or still
-// serving what leaves. The wait has come there once it has asked the step's sync
+// serving what leaves. The wait has come there once it has noted the step
 // (watchSaid): every member holds the step then, and its withdrawal is confirmed.
 // It reads the store's step and the book, and starts no look. step is its key, id
 // its provider.
@@ -921,10 +937,10 @@ func (conf *Config) parentWatch(in reconcileInputs) (step, id string, read, ok b
 	rm, rb := in.removals[i], &conf.InternalMp.reconciles
 	rb.mu.Lock()
 	zr := cmp.Or(rb.zones[canonicalName(in.name)], &zoneReconcile{})
-	asked, seen := zr.stepSync, zr.parent
+	watched, seen := zr.watched == watchedStep{step, in.active.SerialDigest}, zr.parent
 	rb.mu.Unlock()
 	switch {
-	case !asked:
+	case !watched:
 		return "", "", false, false
 	case seen.at.IsZero(), part == "ns" && len(namedAt(rm.NSNames, seen.ns)) > 0, part == "ds" && !dsLeft(conf, in.name, seen):
 		return step, rm.Identity, !seen.at.IsZero(), true

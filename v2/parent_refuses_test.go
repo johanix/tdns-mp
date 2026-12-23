@@ -373,6 +373,15 @@ func TestTheWordIsRefused(t *testing.T) {
 		{"no removal's step watches", func(r *leaverRig) string { r.confirmed = false; toNSWatch(r); return r.zone }},
 		{"no removal's step watches", func(r *leaverRig) string { r.unread(); r.turn(time.Now()); return r.zone }},
 		{"no removal's step watches", func(r *leaverRig) string { r.next(); r.next(); r.partsTake(); r.turn(time.Now()); return r.zone }},
+		{"no removal's step watches", func(r *leaverRig) string { // a status read of the NS step, ended late (CodeRabbit 5025783546)
+			r.next()
+			r.next()
+			r.toNSGone()
+			r.next()
+			r.served(parentSeen{ns: []string{"ns1.n.example."}, nsTTL: 600, ds: []uint16{1, 2}, dsTTL: 900})
+			r.conf.removalNSWait(r.zone, "n", roleN, true, sd(r.v))
+			return r.zone
+		}},
 		{"no removal's step watches", func(r *leaverRig) string { r.next(); return r.zone }},
 		{"no removal's step watches", func(r *leaverRig) string { r.next(); r.next(); r.toNSGone(); return r.zone }},
 		{"no removal's step watches", func(r *leaverRig) string { r.toDSStep(); r.toDSGone(); return r.zone }},
