@@ -990,8 +990,9 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 	}
 	_, voters, _ := participantsOf(in.active.Reading)
 	hold, lone := conf.holdOf(in.name), len(voters) == 1 // one voter leads with no lease
-	if !conf.leadsReconciliation(in) || !lone && hold == 0 {
-		return "", fmt.Errorf("zone %s: this agent does not lead the transition", in.name)
+	notLeader := fmt.Errorf("zone %s: this agent does not lead the transition", in.name)
+	if !conf.leadsReconciliation(in) {
+		return "", notLeader
 	}
 	if lone {
 		hold = 0
@@ -1006,6 +1007,8 @@ func (conf *Config) goOnPastParent(zone string) (string, error) {
 		return "", fmt.Errorf("zone %s: no removal's step watches the parent now; parentsync status says what the step waits for", in.name)
 	case !read:
 		return "", fmt.Errorf("zone %s: this agent has not read the parent yet, and go-on does not pass a parent that cannot be read", in.name)
+	case !lone && (hold == 0 || conf.holdOf(in.name) != hold): // the lead went since it was checked
+		return "", notLeader
 	}
 	rb := &conf.InternalMp.reconciles
 	rb.mu.Lock()

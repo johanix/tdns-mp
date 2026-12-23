@@ -436,6 +436,14 @@ func TestTheWordIsBoundToItsStepTransitionAndHold(t *testing.T) {
 	if line := r.conf.thawLine(r.zone); !strings.Contains(line, "until the parent no longer serves its DS") {
 		t.Fatalf("the DS step after the word at the NS step: %q", line)
 	}
+	there := r.dsThere
+	r.dsThere = func(seen parentSeen) bool { r.lead(roleB, time.Now().Add(time.Hour)); return there(seen) } // read after the lead was checked
+	if msg, err := r.conf.goOnPastParent(r.zone); err == nil || !strings.Contains(err.Error(), "does not lead") {
+		t.Errorf("the lead went while the word was given: %q, %v", msg, err)
+	}
+	r.dsThere = there
+	r.lead(roleA, time.Now().Add(time.Hour))
+	r.holdStarts(8)
 	r.goOn()
 	r.thawsTo(removalAt(t, 43, "agent", "a,b", "a"))
 	toNSWatch(r)
